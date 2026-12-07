@@ -83,9 +83,13 @@ import {
 import {
   accumulateNodeDamage,
   accumulateNodeDamageScalars,
+  clipWindow,
+  computeClipWindow,
   evaluateAABBCull,
+  isOutsideClipWindow,
   isolatesSubtree,
   damageRectForLayoutTransition,
+  traversalFacts,
 } from "./pipeline-damage"
 
 export { damageRectForLayoutTransition } from "./pipeline-damage"
@@ -97,7 +101,25 @@ export type TraversalResult = {
   layerBuckets: LayerOpBucket[]
   hasAnyTransforms: boolean
   error?: unknown
+  /**
+   * True when the traversal met a node floating relative to another element by
+   * id. Such a traversal cannot be reused by retained scroll frames.
+   */
+  elementAttach?: boolean
 }
+
+/**
+ * Contract between the frame coordinator and `traverseFrame` for retained
+ * scroll-container bookkeeping (see "Retained scroll-container children").
+ *
+ * - `epoch`: identifies one generation of layout / props / structure. The
+ *   coordinator changes it whenever any input of the traversal may have
+ *   changed for a reason other than scrolling.
+ * - `seq`: strictly increasing per traversal; retained data is only trusted if
+ *   it was produced by the immediately preceding traversal.
+ * - `reuse`: the previous traversal ran in this same `epoch` and completed.
+ */
+export type TraversalRetention = { epoch: number; seq: number; reuse: boolean }
 
 // ── Module Constants & Singletons ──────────────────────────────────────────
 
@@ -192,6 +214,134 @@ function recordCulledSubtreeExtents(node: TGENode, parentAbsX: number, parentAbs
       recordCulledSubtreeExtents(child, cAbsX, cAbsY)
     }
   }
+}
+
+// ── Retained scroll-container children ─────────────────────────────────────
+//
+// A scroll frame changes nothing about layout: every node keeps the same
+// content-space rect and only the scroll offset moves. The traversal still has
+// to re-emit the visible rows, but the (typically thousands of) rows outside the
+// viewport used to be walked, re-registered and re-measured on every frame just
+// to be culled again.
+//
+// While the retention epoch is unchanged (no layout, structure, prop, theme,
+// viewport or interactive-state change since the traversal that recorded it),
+// a direct child of a scroll container that was culled and fully registered by
+// that traversal can only change status by crossing the visible window. For
+// those children we keep, per container: the content-space rect, and the
+// extents contribution the culled visit produced. A later frame recomputes the
+// cull from those numbers with the SAME predicate as `evaluateAABBCull`; a
+// still-culled child is accounted for in O(1) (counters and extents) without
+// touching the node, its subtree, or `nodeRefById` (which the coordinator keeps
+// across such frames). Anything else is visited exactly as before.
+
+const CHILD_PLAIN = 0
+const CHILD_CULLED = 1
+
+type ScrollRetention = {
+  epoch: number
+  seq: number
+  layerKey: string
+  sorted: TGENode[]
+  state: Uint8Array
+  left: Float64Array
+  top: Float64Array
+  width: Float64Array
+  height: Float64Array
+  extRight: Float64Array
+  extBottom: Float64Array
+}
+
+const _retained = new WeakMap<TGENode, ScrollRetention>()
+let _retention: TraversalRetention | null = null
+let _acquiredReusable = false
+/** Id of the node whose visit ended in an AABB cull (0 = none since reset). */
+let _culledNodeId = 0
+
+/** Counters for the current traversal; exposed for tests and profiling. */
+export const retentionStats = { skippedChildren: 0 }
+
+/**
+ * True when `node` is a direct child that the retained bookkeeping of its scroll
+ * container currently treats as culled-and-registered. A prop change on such a
+ * node (transform, scroll flags, ...) can change whether it is culled, so the
+ * coordinator must not trust the retained state after one. Changes to any other
+ * node cannot: ancestors are evaluated live every frame, visited nodes are
+ * revisited, and a culled child's descendants are never examined.
+ */
+export function isRetainedCulledChild(node: TGENode): boolean {
+  const parent = node.parent
+  if (!parent) return false
+  const rec = _retained.get(parent)
+  if (rec === undefined) return false
+  const sorted = rec.sorted
+  let index = sorted === parent.children ? node._siblingIndex : -1
+  if (sorted[index] !== node) index = sorted.indexOf(node)
+  return index >= 0 && rec.state[index] === CHILD_CULLED
+}
+
+// Batched accounting of skipped children. Module-level on purpose: a visit
+// always flushes before it descends, so nested containers never see (or
+// clobber) a pending batch of their parent.
+let _skipped = 0
+let _skippedRight = 0
+let _skippedBottom = 0
+
+function flushSkipped(d: number, ctx: PipelineContext, state: WalkTreeState): void {
+  ctx.dfsIndex += _skipped
+  if (state.nodeCount) state.nodeCount.value += _skipped
+  if (state.culledCount) state.culledCount.value += _skipped
+  if (_skippedRight > _extentMaxRight[d]) _extentMaxRight[d] = _skippedRight
+  if (_skippedBottom > _extentMaxBottom[d]) _extentMaxBottom[d] = _skippedBottom
+  retentionStats.skippedChildren += _skipped
+  _skipped = 0
+  _skippedRight = 0
+  _skippedBottom = 0
+}
+
+function acquireRetention(container: TGENode, layerKey: string): ScrollRetention | null {
+  const token = _retention
+  if (token === null) return null
+  const prev = _retained.get(container)
+  if (
+    prev !== undefined &&
+    token.reuse &&
+    prev.epoch === token.epoch &&
+    prev.seq === token.seq - 1 &&
+    prev.layerKey === layerKey &&
+    prev.sorted.length === container.children.length
+  ) {
+    prev.seq = token.seq
+    _acquiredReusable = true
+    return prev
+  }
+  const sorted = sortChildrenByStackingOrder(container.children)
+  const n = sorted.length
+  let rec = prev
+  if (rec === undefined || rec.state.length !== n) {
+    rec = {
+      epoch: token.epoch,
+      seq: token.seq,
+      layerKey,
+      sorted,
+      state: new Uint8Array(n),
+      left: new Float64Array(n),
+      top: new Float64Array(n),
+      width: new Float64Array(n),
+      height: new Float64Array(n),
+      extRight: new Float64Array(n),
+      extBottom: new Float64Array(n),
+    }
+    _retained.set(container, rec)
+  } else {
+    rec.state.fill(CHILD_PLAIN)
+  }
+  rec.epoch = token.epoch
+  rec.seq = token.seq
+  rec.layerKey = layerKey
+  rec.sorted = sorted
+  _acquiredReusable = false
+  return rec
 }
 
 function claimEffect(): EffectConfig {
@@ -372,6 +522,7 @@ export function visitNode(
   const isScroll = !!(props.scrollX || props.scrollY)
   const hasTransformProp = props.transform !== undefined && props.transform !== null
 
+  let pushedExtents = false
   if (isScroll) {
     if (_extentDepth < MAX_SCROLL_DEPTH) {
       _extentContainerAbsX[_extentDepth] = absX
@@ -379,6 +530,7 @@ export function visitNode(
       _extentMaxRight[_extentDepth] = 0
       _extentMaxBottom[_extentDepth] = 0
       _extentDepth++
+      pushedExtents = true
     }
   }
 
@@ -404,6 +556,7 @@ export function visitNode(
     } else if (_extentDepth > 0 && node.children.length > 0) {
       recordCulledSubtreeExtents(node, absX, absY)
     }
+    _culledNodeId = node.id
     return
   }
 
@@ -891,40 +1044,28 @@ export function visitNode(
   const childInsideTransform = insideTransform || hasTransformProp
   const childInsideIsolation = insideIsolation || isolatesSubtree(node, props)
 
-  const sortedChildren = sortChildrenByStackingOrder(node.children)
-  for (let i = 0; i < sortedChildren.length; i++) {
-    const child = sortedChildren[i]
-    if (child.props.floating === "root") {
-      deferredRootFloats.push(child)
-      continue
-    }
-    if (typeof child.props.floating === "object" && child.props.floating.attachTo) {
-      const target = findElementTarget(child.props.floating.attachTo, state)
-      if (!target) {
-        deferredElementFloats.push(child)
-        continue
-      }
-    }
-    visitNode(
-      child,
-      absX,
-      absY,
-      nodeAbsForward,
-      parentDepth + 1,
-      childScrollContainerId,
-      childInsideScroll,
-      childInsideTransform,
-      childInsideIsolation,
-      activeLayerKey,
-      ctx,
-      state,
-      viewportW,
-      viewportH,
-      deferredRootFloats,
-      deferredElementFloats,
-      traversalContext,
-    )
-  }
+  const rec = isScroll && pushedExtents ? acquireRetention(node, activeLayerKey) : null
+  visitChildren(
+    rec !== null ? rec.sorted : sortChildrenByStackingOrder(node.children),
+    rec,
+    rec !== null && _acquiredReusable,
+    absX,
+    absY,
+    nodeAbsForward,
+    parentDepth + 1,
+    childScrollContainerId,
+    childInsideScroll,
+    childInsideTransform,
+    childInsideIsolation,
+    activeLayerKey,
+    ctx,
+    state,
+    viewportW,
+    viewportH,
+    deferredRootFloats,
+    deferredElementFloats,
+    traversalContext,
+  )
 
   if (isScroll) {
     popScrollClip(ctx)
@@ -981,6 +1122,167 @@ export function visitNode(
   }
 }
 
+/**
+ * Visit the children of one node in stacking order. For a scroll container
+ * with retained bookkeeping (`rec`), culled children whose status is provably
+ * unchanged are accounted for without being visited (see "Retained
+ * scroll-container children"); every other child is visited normally and, when
+ * recording, its outcome is stored for the next frame.
+ */
+function visitChildren(
+  sortedChildren: TGENode[],
+  rec: ScrollRetention | null,
+  reusable: boolean,
+  parentAbsX: number,
+  parentAbsY: number,
+  parentAbsForward: Matrix3 | null,
+  childDepth: number,
+  scrollContainerId: number,
+  insideScroll: boolean,
+  insideTransform: boolean,
+  insideIsolation: boolean,
+  layerKey: string,
+  ctx: PipelineContext,
+  state: WalkTreeState,
+  viewportW: number,
+  viewportH: number,
+  deferredRootFloats: TGENode[],
+  deferredElementFloats: TGENode[],
+  traversalContext: { hasAnyTransforms: boolean },
+): void {
+  // Extents slot of this scroll container (valid only when `rec !== null`).
+  const d = _extentDepth - 1
+  let scanCulled = false
+  let offX = 0
+  let offY = 0
+  let clipLeft = 0
+  let clipTop = 0
+  let clipRight = 0
+  let clipBottom = 0
+  if (rec !== null && reusable && state.cullingEnabled && !insideTransform && scrollContainerId !== 0) {
+    const offset = ctx.scrollOffsets?.get(scrollContainerId)
+    offX = offset ? offset.x : 0
+    offY = offset ? offset.y : 0
+    computeClipWindow(ctx, state, viewportW, viewportH)
+    clipLeft = clipWindow.left
+    clipTop = clipWindow.top
+    clipRight = clipWindow.right
+    clipBottom = clipWindow.bottom
+    scanCulled = true
+  }
+  const kinds = rec !== null ? rec.state : null
+  const lefts = rec !== null ? rec.left : null
+  const tops = rec !== null ? rec.top : null
+  const widths = rec !== null ? rec.width : null
+  const heights = rec !== null ? rec.height : null
+  const extRights = rec !== null ? rec.extRight : null
+  const extBottoms = rec !== null ? rec.extBottom : null
+
+  // Skipped children are accounted for in batches (see flushSkipped).
+
+  for (let i = 0; i < sortedChildren.length; i++) {
+    // Retained, still-culled children are handled before the node is even
+    // dereferenced: a child recorded as culled was plain (not floating), so the
+    // floating checks below cannot apply to it, and the scan stays on the typed
+    // arrays instead of chasing one node and props object per row. The effects
+    // are those of the culled visit minus its idempotent re-registration: dfs
+    // slot, node / culled counters, extents contribution.
+    if (
+      scanCulled &&
+      kinds![i] === CHILD_CULLED &&
+      isOutsideClipWindow(lefts![i] + offX, tops![i] + offY, widths![i], heights![i], clipLeft, clipTop, clipRight, clipBottom)
+    ) {
+      _skipped++
+      if (extRights![i] > _skippedRight) _skippedRight = extRights![i]
+      if (extBottoms![i] > _skippedBottom) _skippedBottom = extBottoms![i]
+      continue
+    }
+
+    const child = sortedChildren[i]
+    if (child.props.floating === "root") {
+      deferredRootFloats.push(child)
+      continue
+    }
+    if (typeof child.props.floating === "object" && child.props.floating.attachTo) {
+      traversalFacts.elementAttach = true
+      const target = findElementTarget(child.props.floating.attachTo, state)
+      if (!target) {
+        deferredElementFloats.push(child)
+        continue
+      }
+    }
+
+    if (_skipped !== 0) flushSkipped(d, ctx, state)
+    if (rec === null) {
+      visitNode(
+        child,
+        parentAbsX,
+        parentAbsY,
+        parentAbsForward,
+        childDepth,
+        scrollContainerId,
+        insideScroll,
+        insideTransform,
+        insideIsolation,
+        layerKey,
+        ctx,
+        state,
+        viewportW,
+        viewportH,
+        deferredRootFloats,
+        deferredElementFloats,
+        traversalContext,
+      )
+      continue
+    }
+
+    // Isolate this child's extents contribution so it can be retained.
+    const savedRight = _extentMaxRight[d]
+    const savedBottom = _extentMaxBottom[d]
+    _extentMaxRight[d] = 0
+    _extentMaxBottom[d] = 0
+    _culledNodeId = 0
+    visitNode(
+      child,
+      parentAbsX,
+      parentAbsY,
+      parentAbsForward,
+      childDepth,
+      scrollContainerId,
+      insideScroll,
+      insideTransform,
+      insideIsolation,
+      layerKey,
+      ctx,
+      state,
+      viewportW,
+      viewportH,
+      deferredRootFloats,
+      deferredElementFloats,
+      traversalContext,
+    )
+    const childRight = _extentMaxRight[d]
+    const childBottom = _extentMaxBottom[d]
+    _extentMaxRight[d] = childRight > savedRight ? childRight : savedRight
+    _extentMaxBottom[d] = childBottom > savedBottom ? childBottom : savedBottom
+
+    // Only a plainly positioned child that ended in an AABB cull (hence was
+    // registered as a culled subtree) may be skipped later.
+    if (_culledNodeId === child.id && resolveProps(child).floating == null) {
+      rec.state[i] = CHILD_CULLED
+      rec.left[i] = child.layout.x
+      rec.top[i] = child.layout.y
+      rec.width[i] = child.layout.width
+      rec.height[i] = child.layout.height
+      rec.extRight[i] = childRight
+      rec.extBottom[i] = childBottom
+    } else {
+      rec.state[i] = CHILD_PLAIN
+    }
+  }
+  if (_skipped !== 0) flushSkipped(d, ctx, state)
+}
+
 // ── Main Traversal Entry Point ──────────────────────────────────────────────
 
 /**
@@ -998,10 +1300,19 @@ export function traverseFrame(
   viewportW: number,
   viewportH: number,
   scrollOffsets?: Map<number, { x: number; y: number }>,
+  retention?: TraversalRetention,
 ): TraversalResult {
   effectPoolIdx = 0
   autoLayerCount = 0
   _journalCount = 0
+  _retention = retention ?? null
+  _acquiredReusable = false
+  _culledNodeId = 0
+  traversalFacts.elementAttach = false
+  retentionStats.skippedChildren = 0
+  _skipped = 0
+  _skippedRight = 0
+  _skippedBottom = 0
 
   const activeScrollOffsets = scrollOffsets ?? (state as any).scrollOffsets ?? new Map<number, { x: number; y: number }>()
   const ctx = createPipelineContext(activeScrollOffsets)
@@ -1090,40 +1401,28 @@ export function traverseFrame(
       _extentDepth = 0
     }
 
-    const sortedChildren = sortChildrenByStackingOrder(root.children)
-    for (let i = 0; i < sortedChildren.length; i++) {
-      const child = sortedChildren[i]
-      if (child.props.floating === "root") {
-        deferredRootFloats.push(child)
-        continue
-      }
-      if (typeof child.props.floating === "object" && child.props.floating.attachTo) {
-        const target = findElementTarget(child.props.floating.attachTo, state)
-        if (!target) {
-          deferredElementFloats.push(child)
-          continue
-        }
-      }
-      visitNode(
-        child,
-        0,
-        0,
-        rootAbsForward,
-        1,
-        rootIsScroll ? root.id : 0,
-        rootIsScroll,
-        rootHasTransform,
-        false,
-        "root",
-        ctx,
-        state,
-        viewportW,
-        viewportH,
-        deferredRootFloats,
-        deferredElementFloats,
-        traversalContext,
-      )
-    }
+    const rootRec = rootIsScroll ? acquireRetention(root, "root") : null
+    visitChildren(
+      rootRec !== null ? rootRec.sorted : sortChildrenByStackingOrder(root.children),
+      rootRec,
+      rootRec !== null && _acquiredReusable,
+      0,
+      0,
+      rootAbsForward,
+      1,
+      rootIsScroll ? root.id : 0,
+      rootIsScroll,
+      rootHasTransform,
+      false,
+      "root",
+      ctx,
+      state,
+      viewportW,
+      viewportH,
+      deferredRootFloats,
+      deferredElementFloats,
+      traversalContext,
+    )
 
     if (rootIsScroll) {
       popScrollClip(ctx)
@@ -1228,6 +1527,7 @@ export function traverseFrame(
       success: true,
       layerBuckets: ctx.layer.allBuckets,
       hasAnyTransforms: traversalContext.hasAnyTransforms,
+      elementAttach: traversalFacts.elementAttach,
     }
   } catch (error) {
     _extentDepth = 0

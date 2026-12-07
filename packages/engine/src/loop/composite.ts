@@ -30,9 +30,10 @@ import { resetFrameTracking } from "../animation/compositor-path"
 import type { DamageRect } from "../ffi/damage"
 import type { Layer, LayerStoreHandle } from "../ffi/layers"
 import type { RendererBackend } from "../ffi/renderer-backend"
-import { traverseFrame } from "./pipeline-traverse"
+import { traverseFrame, isRetainedCulledChild } from "./pipeline-traverse"
 import type { LayerOpBucket } from "./pipeline-types"
-import { isLayoutDirty, clearLayoutDirty } from "../reconciler/dirty"
+import { isLayoutDirty, clearLayoutDirty, onGlobalDirty, DIRTY_KIND } from "../reconciler/dirty"
+import { getThemeEpoch } from "../styling/theme-context"
 import { routeScrollDeltas } from "./composite-scroll"
 import { getEffectivePosition } from "../reconciler/hit-test"
 import { createScrollHandle } from "./scroll"
@@ -52,6 +53,96 @@ import {
   assignSlotsFromBuckets,
   reportCompositeDebugStats,
 } from "./composite-schedule"
+
+// ── Scroll-frame retention bookkeeping ────────────────────────────────────
+//
+// Scrolling changes no layout: nodes keep their content-space rects and only
+// the scroll offset moves. A frame whose only news is a new scroll offset
+// therefore skips the layout pass and lets the traversal reuse per-container
+// bookkeeping (see pipeline-traverse "Retained scroll-container children").
+// That reuse is valid only while nothing else changed since the traversal that
+// recorded it. A "retention epoch" counts those generations: it is advanced
+// whenever layout, structure, props, theme or the viewport may have changed.
+//
+// Dirty marks are classified by what they can invalidate:
+//   - pointer / scroll interaction marks and frame requests: nothing;
+//   - structural marks (anything but a per-node visual mark): everything;
+//   - per-node visual marks (the reconciler's prop writes, and hover / focus
+//     feedback): only if the node is a direct child the retained state treats
+//     as culled. Every other node is either evaluated live on each frame
+//     (ancestors of a scroll container), revisited (anything visible), or
+//     never examined while its culled ancestor stays culled. Those marks are
+//     seen through the loop's pending node damage queue (checked on every
+//     frame, so a mark made on a frame that did not traverse is not lost).
+// Layout-affecting prop writes additionally set the layout-dirty flag.
+
+let mutationSeq = 0
+onGlobalDirty((scope) => {
+  if (scope.kind === DIRTY_KIND.INTERACTION || scope.kind === DIRTY_KIND.FRAME_REQUEST) return
+  if (scope.kind === DIRTY_KIND.NODE_VISUAL && scope.nodeId !== undefined) return
+  mutationSeq++
+})
+
+type RetentionBook = {
+  epoch: number
+  /** Epoch whose traversal completed and recorded retained data (-1: none). */
+  recordedEpoch: number
+  seq: number
+  mutationSeq: number
+  themeEpoch: number
+  viewportWidth: number
+  viewportHeight: number
+  /** A prop of a retained culled child changed since the last traversal. */
+  pendingInvalidate: boolean
+  /** Last traversal met an element-attached float (never reusable). */
+  elementAttach: boolean
+  /** Flat [containerId, x, y, ...] offsets the last traversal ran with. */
+  offsets: number[]
+}
+
+const retentionBooks = new WeakMap<CompositeFrameState, RetentionBook>()
+
+function retentionBook(s: CompositeFrameState): RetentionBook {
+  let book = retentionBooks.get(s)
+  if (!book) {
+    book = {
+      epoch: 0,
+      recordedEpoch: -1,
+      seq: 0,
+      mutationSeq: -1,
+      themeEpoch: -1,
+      viewportWidth: -1,
+      viewportHeight: -1,
+      pendingInvalidate: false,
+      elementAttach: false,
+      offsets: [],
+    }
+    retentionBooks.set(s, book)
+  }
+  return book
+}
+
+/** True when the scroll offsets differ from the ones the last traversal used. */
+function scrollOffsetsChanged(book: RetentionBook, offsets: Map<number, { x: number; y: number }>): boolean {
+  const prev = book.offsets
+  if (prev.length !== offsets.size * 3) return true
+  let at = 0
+  for (const [id, offset] of offsets) {
+    if (prev[at] !== id || prev[at + 1] !== offset.x || prev[at + 2] !== offset.y) return true
+    at += 3
+  }
+  return false
+}
+
+function recordScrollOffsets(book: RetentionBook, offsets: Map<number, { x: number; y: number }>): void {
+  const out = book.offsets
+  out.length = 0
+  for (const [id, offset] of offsets) out.push(id, offset.x, offset.y)
+}
+
+// Stand-in map handed to resetWalkAccumulators when `nodeRefById` must survive
+// the reset (clearing it is the only part of the reset retained frames skip).
+const retainedNodeRefs = new Map<number, TGENode>()
 
 export {
   bindLayerDirtyStore,
@@ -160,6 +251,20 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     || layoutChanged
     || s.forceLayerRepaint
 
+  // A scroll offset that differs from the one the last traversal ran with needs
+  // a fresh traversal (visual positions, culling, clips) but no layout pass.
+  const book = retentionBook(s)
+  if (!book.pendingInvalidate) {
+    for (const pending of s.pendingNodeDamageRects) {
+      const node = s.nodeRefById.get(pending.nodeId)
+      if (node && isRetainedCulledChild(node)) {
+        book.pendingInvalidate = true
+        break
+      }
+    }
+  }
+  const scrollMoved = s.lastLayerBuckets !== undefined && scrollOffsetsChanged(book, s.scrollOffsets)
+
   let layerBuckets: LayerOpBucket[] | null = null
   let boundaries: LayerBoundary[] = []
   let bgSlot: LayerSlot
@@ -167,11 +272,11 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
   let slotBoundaryByKey: Map<string, LayerBoundary>
   let needsGraphRebuild = false
 
-  if (!layoutDirty && s.lastLayerBuckets) {
+  if (!layoutDirty && !scrollMoved && s.lastLayerBuckets) {
     needsGraphRebuild = syncVisualPropsToOps(s.lastLayerBuckets, s.nodeRefById, s.boxNodes, s.dirty)
   }
 
-  if (!layoutDirty && s.lastLayerBuckets && !needsGraphRebuild) {
+  if (!layoutDirty && !scrollMoved && s.lastLayerBuckets && !needsGraphRebuild) {
     layerBuckets = s.lastLayerBuckets
     boundaries = s.lastBoundaries ?? []
     bgSlot = s.lastBgSlot!
@@ -187,7 +292,29 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
       profile.dirtyBefore = dirtyBeforeFrame
     }
   } else {
-    resetWalkAccumulators(s)
+    // Retention epoch: anything but a pure scroll since the traversal that
+    // recorded retained data starts a new generation (and a full walk).
+    const themeEpoch = getThemeEpoch()
+    const invalidated = layoutDirty
+      || needsGraphRebuild
+      || mutationSeq !== book.mutationSeq
+      || book.pendingInvalidate
+      || themeEpoch !== book.themeEpoch
+      || s.viewportWidth !== book.viewportWidth
+      || s.viewportHeight !== book.viewportHeight
+      || book.recordedEpoch !== book.epoch
+    if (invalidated) book.epoch++
+    const reuseRetained = !invalidated && !book.elementAttach
+    book.mutationSeq = mutationSeq
+    book.themeEpoch = themeEpoch
+    book.viewportWidth = s.viewportWidth
+    book.viewportHeight = s.viewportHeight
+    book.pendingInvalidate = false
+    book.seq++
+    recordScrollOffsets(book, s.scrollOffsets)
+    // A retained frame keeps `nodeRefById`: culled children it does not revisit
+    // stay registered exactly as the traversal that recorded them left them.
+    resetWalkAccumulators(reuseRetained ? { ...s, nodeRefById: retainedNodeRefs } : s)
     if (layoutDirty) {
       s.layoutAdapter.beginLayout()
       if (profile) profile.walkTreeMs = 0
@@ -196,6 +323,8 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
       if (profile) profile.layoutComputeMs = performance.now() - layoutComputeStart
       const layoutError = s.layoutAdapter.getLastLayoutError()
       if (layoutError) {
+        book.recordedEpoch = -1
+        book.offsets.length = 0
         if (profile) profile.layoutMs = performance.now() - layoutStart
         return
       }
@@ -207,11 +336,22 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     // Single unified DFS traversal pass
     const layoutWritebackStart = profile ? performance.now() : 0
     const walkState = buildWalkState(s)
-    const traversalResult = traverseFrame(s.root, walkState, s.viewportWidth, s.viewportHeight, s.scrollOffsets)
+    const traversalResult = traverseFrame(
+      s.root,
+      walkState,
+      s.viewportWidth,
+      s.viewportHeight,
+      s.scrollOffsets,
+      { epoch: book.epoch, seq: book.seq, reuse: reuseRetained },
+    )
     if (!traversalResult.success) {
+      book.recordedEpoch = -1
+      book.offsets.length = 0
       if (profile) profile.layoutMs = performance.now() - layoutStart
       return
     }
+    book.recordedEpoch = book.epoch
+    book.elementAttach = traversalResult.elementAttach === true
     s.walkCounters.scrollSpeedCap = walkState.scrollSpeedCap.value
     s.hasAnyTransforms = traversalResult.hasAnyTransforms
 

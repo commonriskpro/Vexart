@@ -88,10 +88,21 @@ export function collectAllNodes(node: TGENode, out: TGENode[] = []): TGENode[] {
 }
 
 /**
+ * Facts gathered while a traversal walks the tree (visited or culled nodes).
+ * `elementAttach` records that some node floats relative to another element by
+ * id: resolving such a target depends on the order in which nodes were
+ * registered during THIS traversal, so a traversal that saw one can never be
+ * reused by a later scroll-only frame. Reset by `traverseFrame`.
+ */
+export const traversalFacts = { elementAttach: false }
+
+/**
  * Registers a culled subtree into WalkTreeState so node refs and scroll container IDs remain consistent.
  */
 export function registerCulledSubtree(node: TGENode, state: WalkTreeState): void {
   state.nodeRefById.set(node.id, node)
+  const floating = node.props.floating
+  if (typeof floating === "object" && floating !== null && floating.attachTo) traversalFacts.elementAttach = true
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i]
     child._scrollContainerId = node._scrollContainerId
@@ -110,6 +121,53 @@ export function isolatesSubtree(node: TGENode, props: TGEProps): boolean {
     (props.filter !== undefined ||
       (typeof props.opacity === "number" && props.opacity < 1))
   )
+}
+
+/**
+ * True when the visual rect lies fully outside the clip window (or the window
+ * is empty). Single definition shared by the per-node cull and the retained
+ * scroll-container scan, so both always agree.
+ */
+export function isOutsideClipWindow(
+  visualX: number,
+  visualY: number,
+  width: number,
+  height: number,
+  clipLeft: number,
+  clipTop: number,
+  clipRight: number,
+  clipBottom: number,
+): boolean {
+  return (
+    clipRight <= clipLeft ||
+    clipBottom <= clipTop ||
+    visualX + width <= clipLeft ||
+    visualX >= clipRight ||
+    visualY + height <= clipTop ||
+    visualY >= clipBottom
+  )
+}
+
+/** Scratch result of `computeClipWindow` (single-threaded, read immediately). */
+export const clipWindow = { left: 0, top: 0, right: 0, bottom: 0 }
+
+/**
+ * Visible window for culling: the active scissor clip intersected with the
+ * viewport. Result is left in `clipWindow`.
+ */
+export function computeClipWindow(
+  ctx: PipelineContext,
+  state: WalkTreeState,
+  viewportW: number,
+  viewportH: number,
+): void {
+  const clipBounds = getCurrentClipBounds(ctx)
+  const vpW = state.viewportWidth ?? viewportW
+  const vpH = state.viewportHeight ?? viewportH
+  clipWindow.left = clipBounds ? Math.max(0, clipBounds.x) : 0
+  clipWindow.top = clipBounds ? Math.max(0, clipBounds.y) : 0
+  clipWindow.right = clipBounds ? Math.min(vpW, clipBounds.x + clipBounds.width) : vpW
+  clipWindow.bottom = clipBounds ? Math.min(vpH, clipBounds.y + clipBounds.height) : vpH
 }
 
 /**
@@ -149,27 +207,13 @@ export function evaluateAABBCull(
   const visualX = absX + (scrollOffset ? scrollOffset.x : 0)
   const visualY = absY + (scrollOffset ? scrollOffset.y : 0)
 
-  const clipBounds = getCurrentClipBounds(ctx)
-  const vpW = state.viewportWidth ?? viewportW
-  const vpH = state.viewportHeight ?? viewportH
-  const clipLeft = clipBounds ? Math.max(0, clipBounds.x) : 0
-  const clipTop = clipBounds ? Math.max(0, clipBounds.y) : 0
-  const clipRight = clipBounds ? Math.min(vpW, clipBounds.x + clipBounds.width) : vpW
-  const clipBottom = clipBounds ? Math.min(vpH, clipBounds.y + clipBounds.height) : vpH
+  computeClipWindow(ctx, state, viewportW, viewportH)
+  const clipLeft = clipWindow.left
+  const clipTop = clipWindow.top
+  const clipRight = clipWindow.right
+  const clipBottom = clipWindow.bottom
 
-  const fullyLeft = visualX + width <= clipLeft
-  const fullyRight = visualX >= clipRight
-  const fullyAbove = visualY + height <= clipTop
-  const fullyBelow = visualY >= clipBottom
-
-  if (
-    clipRight <= clipLeft ||
-    clipBottom <= clipTop ||
-    fullyLeft ||
-    fullyRight ||
-    fullyAbove ||
-    fullyBelow
-  ) {
+  if (isOutsideClipWindow(visualX, visualY, width, height, clipLeft, clipTop, clipRight, clipBottom)) {
     if (state.culledCount) state.culledCount.value++
     registerCulledSubtree(node, state)
     return true
