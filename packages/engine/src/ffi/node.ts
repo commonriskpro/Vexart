@@ -121,6 +121,9 @@ export function createPressEvent(): PressEvent {
 
 let nextNodeId = 1
 
+/** `_idxStaleFrom` value meaning every child's stored sibling index is current. */
+const SIBLING_INDEX_CLEAN = 0x3fffffff
+
 /** Retained scene graph node implementation with prototype accessors for lazy extras. */
 export class TGENodeImpl implements TGENode {
   kind: TGENodeKind
@@ -140,7 +143,18 @@ export class TGENodeImpl implements TGENode {
   _vp: TGEProps | null = null
   _vpDirty: boolean = true
   _vpEpoch: number = 0
-  _siblingIndex: number = 0
+  /**
+   * Raw stored sibling position. Only valid while `_idx < parent._idxStaleFrom`;
+   * always read it through the `_siblingIndex` accessor.
+   */
+  _idx: number = 0
+  /**
+   * Lowest child position whose stored `_idx` may be stale. Every child at a
+   * position below this value has `_idx === position`. Child-list mutations
+   * only lower it (O(1)); the next `_siblingIndex` read that needs a stale
+   * position repairs the tail once and resets it to SIBLING_INDEX_CLEAN.
+   */
+  _idxStaleFrom: number = SIBLING_INDEX_CLEAN
   _focusableCount: number = 0
   _dfsIndex: number = 0
   _depth: number = 0
@@ -204,6 +218,20 @@ export class TGENodeImpl implements TGENode {
   set _accTransformInverse(val: Float64Array | null) {
     if (!this._transforms && val === null) return
     ensureTransformExtra(this).accInverse = val
+  }
+
+  /**
+   * Position of this node in `parent.children`, always current. Mutations only
+   * record a stale watermark on the parent; the tail is renumbered here, at
+   * most once per batch of mutations, so N removals cost O(N) not O(N^2).
+   */
+  get _siblingIndex(): number {
+    const parent = this.parent as TGENodeImpl | null
+    if (parent !== null && this._idx >= parent._idxStaleFrom) refreshSiblingIndices(parent)
+    return this._idx
+  }
+  set _siblingIndex(val: number) {
+    this._idx = val
   }
 
   get _stableFrameCount(): number {
@@ -580,14 +608,14 @@ function detachChild(parent: TGENode, child: TGENode): boolean {
   // A remove call for a stale/wrong parent must not free a live node.  This is
   // especially important while Solid is moving Grid items between parents.
   if (child.parent !== parent) return false
-  const index = parent.children.indexOf(child)
+  const index = indexOfChild(parent, child)
   if (index < 0) return false
 
   const childFlex = child._flexNode
   const nativeParent = childFlex?.getParent()
   if (nativeParent && childFlex) nativeParent.removeChild(childFlex)
   parent.children.splice(index, 1)
-  updateSiblingIndices(parent, index)
+  invalidateSiblingIndices(parent, index)
   adjustFocusableAncestors(parent, -child._focusableCount)
   child.parent = null
   child._siblingIndex = 0
@@ -651,12 +679,12 @@ export function insertChild(parent: TGENode, child: TGENode, anchor?: TGENode) {
     child.destroyed = false
     let insertIndex = parent.children.length
     if (anchor) {
-      const idx = parent.children.indexOf(anchor)
+      const idx = indexOfChild(parent, anchor)
       if (idx >= 0) {
         parent.children.splice(idx, 0, child)
         insertIndex = idx
         child._siblingIndex = insertIndex
-        updateSiblingIndices(parent, insertIndex)
+        invalidateSiblingIndices(parent, insertIndex)
         adjustFocusableAncestors(parent, child._focusableCount)
         setSubtreeDestroyed(child, false)
         parent._flexNode?.markDirty()
@@ -678,13 +706,13 @@ export function insertChild(parent: TGENode, child: TGENode, anchor?: TGENode) {
   child.destroyed = false
   let insertIndex = parent.children.length
   if (anchor) {
-    const idx = parent.children.indexOf(anchor)
+    const idx = indexOfChild(parent, anchor)
     if (idx >= 0) {
       parent.children.splice(idx, 0, child)
       insertIndex = idx
       child._siblingIndex = insertIndex
       insertFlexChild(parent, child, insertIndex)
-      updateSiblingIndices(parent, insertIndex)
+      invalidateSiblingIndices(parent, insertIndex)
       adjustFocusableAncestors(parent, child._focusableCount)
       setSubtreeDestroyed(child, false)
       syncAllLayoutProps(parent)
@@ -718,10 +746,26 @@ function freeFlexSubtree(node: TGENode) {
   for (const child of node.children) freeFlexSubtree(child)
 }
 
-function updateSiblingIndices(parent: TGENode, start: number) {
-  for (let i = start; i < parent.children.length; i++) {
-    parent.children[i]._siblingIndex = i
-  }
+/** Record that children at positions >= `from` may carry a stale `_idx`. O(1). */
+function invalidateSiblingIndices(parent: TGENode, from: number) {
+  const impl = parent as TGENodeImpl
+  if (from < impl._idxStaleFrom) impl._idxStaleFrom = from
+}
+
+function refreshSiblingIndices(parent: TGENodeImpl) {
+  const children = parent.children
+  for (let i = parent._idxStaleFrom; i < children.length; i++) (children[i] as TGENodeImpl)._idx = i
+  parent._idxStaleFrom = SIBLING_INDEX_CLEAN
+}
+
+/**
+ * Position of `child` in `parent.children`, or -1. The stored index is used as
+ * a hint and verified by identity, so a stale hint only costs a linear search.
+ */
+function indexOfChild(parent: TGENode, child: TGENode): number {
+  const hint = (child as TGENodeImpl)._idx
+  if (parent.children[hint] === child) return hint
+  return parent.children.indexOf(child)
 }
 
 export function adjustFocusableAncestors(node: TGENode | null, delta: number) {
