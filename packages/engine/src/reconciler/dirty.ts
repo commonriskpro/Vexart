@@ -9,6 +9,12 @@ export const DIRTY_KIND = {
   FULL: "full",
   INTERACTION: "interaction",
   NODE_VISUAL: "node-visual",
+  /**
+   * Wake the render loop and guarantee a frame, invalidating nothing: no
+   * layout, no layer damage. Whatever actually changed must have been marked
+   * by its own writer (setProp emits NODE_VISUAL / layout scopes itself).
+   */
+  FRAME_REQUEST: "frame-request",
 } as const
 
 /** @public */
@@ -73,6 +79,7 @@ export function createDirtyTracker(): DirtyTracker {
 const defaultDirtyTracker = createDirtyTracker()
 
 const DEFAULT_FULL_SCOPE: DirtyScope = Object.freeze({ kind: DIRTY_KIND.FULL }) as DirtyScope
+const FRAME_REQUEST_SCOPE: DirtyScope = Object.freeze({ kind: DIRTY_KIND.FRAME_REQUEST }) as DirtyScope
 
 /** Callbacks invoked whenever markDirty() is called.
  *  Used by render loops to also mark all layers dirty. */
@@ -103,6 +110,14 @@ export function markDirty(scope?: DirtyScope, tracker?: DirtyTracker) {
     markLayoutDirty(tracker)
   }
   for (const cb of _onDirtyCallbacks) cb(s)
+}
+
+/**
+ * Ask the render loop for a frame without invalidating layout or any layer.
+ * @public
+ */
+export function requestFrame(tracker?: DirtyTracker) {
+  markDirty(FRAME_REQUEST_SCOPE, tracker)
 }
 
 /** @public */

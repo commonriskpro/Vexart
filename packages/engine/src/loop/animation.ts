@@ -1,6 +1,6 @@
 import { batch, createSignal, getOwner, onCleanup } from "solid-js"
 import { deregisterAnimationDescriptor, registerAnimationDescriptor, type CompositorProperty } from "../animation/compositor-path"
-import { markDirty } from "../reconciler/dirty"
+import { requestFrame } from "../reconciler/dirty"
 
 type AnimationDriver = (now: number) => boolean // returns true if continues, false if finished
 const activeDrivers = new Set<AnimationDriver>()
@@ -52,6 +52,11 @@ export function setLoopAnimationDriver(active: boolean): void {
   }
 }
 
+// Ticks need no dirty marking of their own: while a driver is active the loop
+// keeps scheduling frames (hasActiveAnimations) and steps drivers at frame
+// start, and whatever consumes the animated signal marks its own precise
+// damage (setProp -> NODE_VISUAL / layout). Only the idle -> active edge needs
+// an explicit wake, because an idle loop has no timer armed.
 function ensureAnimationStepScheduled() {
   if (loopDriving) return
   if (fallbackTimer === null && activeDrivers.size > 0) {
@@ -194,7 +199,6 @@ export function createTransition(initial: number, config?: TransitionConfig): An
     }
     const t = ease(elapsed / duration)
     setValue(from + (to - from) * t)
-    markDirty()
     return true
   }
 
@@ -210,7 +214,7 @@ export function createTransition(initial: number, config?: TransitionConfig): An
       activeDrivers.add(driver)
     }
     syncDescriptor()
-    markDirty()
+    requestFrame()
     ensureAnimationStepScheduled()
   }
 
@@ -298,7 +302,6 @@ export function createSpring(initial: number, config?: SpringConfig): AnimationS
       return false
     }
     setValue(current)
-    markDirty()
     return true
   }
 
@@ -312,7 +315,7 @@ export function createSpring(initial: number, config?: SpringConfig): AnimationS
       activeDrivers.add(driver)
     }
     syncDescriptor()
-    markDirty()
+    requestFrame()
     ensureAnimationStepScheduled()
   }
 

@@ -351,7 +351,6 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
   function feedScroll(dx: number, dy: number) {
     scroll.x += dx; scroll.y += dy
     markInteractionActive("scroll")
-    globalMarkLayoutDirty(dirtyTracker)
     markDirty({ kind: DIRTY_KIND.INTERACTION })
   }
 
