@@ -245,8 +245,21 @@ export function resetNode(node: Node): void {
   node._flex.ownTop = NaN
   node._flex.ownWidth = NaN
   node._flex.ownHeight = NaN
+  node._flex.fpValid = false
+  node._flex.fpUsedMain = 0
+  node._flex.fpUnsafe = 0
+  node._flex.fpAbsUnsafe = 0
+  node._flex.mainPosStart = 0
+  node._flex.usedMain = 0
+  node._flex.shiftSafe = false
+  node._flex.absSafe = false
+  node._flex.intSafe = false
 
   node._isDirty = true
+  node._selfDirty = true
+  node._dirtyKids.length = 0
+  node._dirtyKidCount = 0
+  node._dirtyOverflow = false
   node._hasNewLayout = false
   node._lastCalcW = NaN
   node._lastCalcH = NaN
@@ -312,6 +325,10 @@ export function restoreGridState(snapshots: readonly GridStateSnapshot[]): void 
     current._layout.width = snapshot.width
     current._layout.height = snapshot.height
     Object.assign(current._flex, snapshot.flex)
+    // The aborted pass may have consumed the dirty bookkeeping; force the next
+    // pass of every restored node to be a full one.
+    current._flex.fpValid = false
+    current._selfDirty = true
     current._isDirty = snapshot.dirty
     current._hasNewLayout = snapshot.hasNewLayout
     current._lastCalcW = snapshot.lastCalcW

@@ -15,9 +15,101 @@ export type FocusEntry = {
   node?: TGENode
 }
 
+/**
+ * Tab order is registration order. Removal must be O(1) because clearing N
+ * focusables would otherwise cost O(N^2) (indexOf + splice per entry), so a
+ * scope keeps removed entries as holes in `slots` and compacts them once, the
+ * next time order is read. `byId` keeps id lookups O(1); the list per id only
+ * has more than one entry when ids are duplicated, and the earliest slot wins.
+ */
 type FocusScope = {
-  entries: FocusEntry[]
+  slots: (FocusEntry | null)[]
+  slotOf: Map<FocusEntry, number>
+  byId: Map<string, FocusEntry[]>
+  keyOf: Map<FocusEntry, string>
+  holes: number
   previousFocusId: string | null
+}
+
+function createScope(previousFocusId: string | null): FocusScope {
+  return { slots: [], slotOf: new Map(), byId: new Map(), keyOf: new Map(), holes: 0, previousFocusId }
+}
+
+function scopeSize(scope: FocusScope): number {
+  return scope.slotOf.size
+}
+
+function scopeIndex(scope: FocusScope, id: string, entry: FocusEntry) {
+  const list = scope.byId.get(id)
+  if (list) list.push(entry)
+  else scope.byId.set(id, [entry])
+}
+
+function scopeAdd(scope: FocusScope, entry: FocusEntry) {
+  scope.slotOf.set(entry, scope.slots.length)
+  scope.slots.push(entry)
+  scope.keyOf.set(entry, entry.id)
+  scopeIndex(scope, entry.id, entry)
+}
+
+function scopeUnindex(scope: FocusScope, id: string, entry: FocusEntry) {
+  const list = scope.byId.get(id)
+  if (!list) return
+  if (list.length === 1) {
+    scope.byId.delete(id)
+    return
+  }
+  list.splice(list.indexOf(entry), 1)
+}
+
+function scopeFind(scope: FocusScope, id: string): FocusEntry | undefined {
+  const list = scope.byId.get(id)
+  if (!list) return undefined
+  if (list.length === 1) return list[0]
+  return list.reduce((best, entry) => (scope.slotOf.get(entry)! < scope.slotOf.get(best)! ? entry : best))
+}
+
+/**
+ * Removes an entry. Returns its position among the entries that preceded the
+ * removal, or -1 when absent. The position costs O(N) while holes are pending,
+ * so it is only computed when `position` is set (the removed entry held focus).
+ */
+function scopeRemove(scope: FocusScope, entry: FocusEntry, position: boolean): number {
+  const slot = scope.slotOf.get(entry)
+  if (slot === undefined) return -1
+  const index = !position ? 0 : scope.slots.reduce((count, other, i) => (i < slot && other ? count + 1 : count), 0)
+  scope.slotOf.delete(entry)
+  scopeUnindex(scope, scope.keyOf.get(entry)!, entry)
+  scope.keyOf.delete(entry)
+  scope.slots[slot] = null
+  scope.holes++
+  return index
+}
+
+/** Entries in tab order; compacts holes left by removals. */
+function scopeEntries(scope: FocusScope): FocusEntry[] {
+  if (scope.holes === 0) return scope.slots as FocusEntry[]
+  const live = scope.slots.filter((entry): entry is FocusEntry => entry !== null)
+  live.forEach((entry, index) => scope.slotOf.set(entry, index))
+  scope.slots = live
+  scope.holes = 0
+  return live
+}
+
+function scopeRename(scope: FocusScope, entry: FocusEntry, id: string) {
+  scopeUnindex(scope, scope.keyOf.get(entry)!, entry)
+  entry.id = id
+  scope.keyOf.set(entry, id)
+  scopeIndex(scope, id, entry)
+}
+
+function scopeClear(scope: FocusScope) {
+  scope.slots = []
+  scope.slotOf.clear()
+  scope.byId.clear()
+  scope.keyOf.clear()
+  scope.holes = 0
+  scope.previousFocusId = null
 }
 
 /** @public */
@@ -51,7 +143,7 @@ export type FocusManager = {
  * @public
  */
 export function createFocusManager(inputManager?: InputManager): FocusManager {
-  const scopes: FocusScope[] = [{ entries: [], previousFocusId: null }]
+  const scopes: FocusScope[] = [createScope(null)]
   const [focusedIdSignal, setFocusedIdSignal] = createSignal<string | null>(null)
   let pendingFocusRepair: number | null = null
   let focusRepairQueued = false
@@ -62,7 +154,7 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
   let focusInputUnsub: (() => void) | null = null
 
   function activeScope(): FocusScope { return scopes[scopes.length - 1] }
-  function activeRegistry(): FocusEntry[] { return activeScope().entries }
+  function activeRegistry(): FocusEntry[] { return scopeEntries(activeScope()) }
 
   function ensureFocusInput() {
     if (focusInputConnected) return
@@ -76,26 +168,32 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
 
   function registerFocusable(entry: FocusEntry): () => void {
     const scope = activeScope()
-    scope.entries.push(entry)
-    if (scope.entries.length === 1 && !focusedIdSignal()) setFocusedIdSignal(entry.id)
+    scopeAdd(scope, entry)
+    if (scopeSize(scope) === 1 && !focusedIdSignal()) setFocusedIdSignal(entry.id)
     return () => {
-      const idx = scope.entries.indexOf(entry)
-      if (idx >= 0) {
-        scope.entries.splice(idx, 1)
-        if (focusedIdSignal() === entry.id) {
-          const reg = activeRegistry()
-          if (reg.length > 0) queueFocusRepair(idx)
-          else setFocusedIdSignal(null)
-        }
+      const held = focusedIdSignal() === entry.id
+      const idx = scopeRemove(scope, entry, held)
+      if (idx >= 0 && held) {
+        if (scopeSize(activeScope()) > 0) queueFocusRepair(idx)
+        else setFocusedIdSignal(null)
       }
     }
+  }
+
+  /** Tab-order position of the focused entry in the active scope, or -1. */
+  function focusedIndex(): number {
+    const current = focusedIdSignal()
+    const scope = activeScope()
+    const entry = current === null ? undefined : scopeFind(scope, current)
+    if (!entry) return -1
+    scopeEntries(scope)
+    return scope.slotOf.get(entry) ?? -1
   }
 
   function focusNext() {
     const reg = activeRegistry()
     if (reg.length === 0) return
-    const current = focusedIdSignal()
-    const idx = reg.findIndex((e) => e.id === current)
+    const idx = focusedIndex()
     const next = (idx + 1) % reg.length
     setFocusedIdSignal(reg[next].id)
   }
@@ -103,15 +201,14 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
   function focusPrev() {
     const reg = activeRegistry()
     if (reg.length === 0) return
-    const current = focusedIdSignal()
-    const idx = reg.findIndex((e) => e.id === current)
+    const idx = focusedIndex()
     const prev = idx <= 0 ? reg.length - 1 : idx - 1
     setFocusedIdSignal(reg[prev].id)
   }
 
   function repairFocus() {
     const current = focusedIdSignal()
-    if (current && activeRegistry().some((entry) => entry.id === current)) {
+    if (current && scopeFind(activeScope(), current)) {
       pendingFocusRepair = null
       return
     }
@@ -148,7 +245,7 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
       return
     }
     for (const scope of scopes) {
-      if (scope.entries.some((e) => e.id === id)) {
+      if (scopeFind(scope, id)) {
         setFocusedIdSignal(id)
         return
       }
@@ -156,7 +253,7 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
   }
 
   function pushFocusScope(): () => void {
-    const scope: FocusScope = { entries: [], previousFocusId: focusedIdSignal() }
+    const scope = createScope(focusedIdSignal())
     scopes.push(scope)
     setFocusedIdSignal(null)
     return () => {
@@ -165,10 +262,10 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
         scopes.splice(idx, 1)
         const prevId = scope.previousFocusId
         const targetScope = activeScope()
-        if (prevId && targetScope.entries.some((e) => e.id === prevId)) {
+        if (prevId && scopeFind(targetScope, prevId)) {
           setFocusedIdSignal(prevId)
         } else {
-          setFocusedIdSignal(targetScope.entries[0]?.id ?? null)
+          setFocusedIdSignal(scopeEntries(targetScope)[0]?.id ?? null)
         }
       }
     }
@@ -177,10 +274,10 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
   function getFocusedEntry(): FocusEntry | undefined {
     const current = focusedIdSignal()
     if (!current) return undefined
-    const entry = activeRegistry().find((e) => e.id === current)
+    const entry = scopeFind(activeScope(), current)
     if (entry) return entry
     for (const scope of scopes) {
-      const found = scope.entries.find((e) => e.id === current)
+      const found = scopeFind(scope, current)
       if (found) return found
     }
     return undefined
@@ -242,7 +339,7 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
     const focusId = nodeFocusMap.get(node.id)
     if (!focusId) return
     for (const scope of scopes) {
-      const entry = scope.entries.find((e) => e.id === focusId)
+      const entry = scopeFind(scope, focusId)
       if (entry) {
         entry.onKeyDown = node.props.onKeyDown
         entry.onPress = node.props.onPress ?? node.props.onClick
@@ -256,9 +353,9 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
     if (!oldFocusId || oldFocusId === newFocusId) return
     nodeFocusMap.set(node.id, newFocusId)
     for (const scope of scopes) {
-      const entry = scope.entries.find((e) => e.id === oldFocusId)
+      const entry = scopeFind(scope, oldFocusId)
       if (entry) {
-        entry.id = newFocusId
+        scopeRename(scope, entry, newFocusId)
         break
       }
     }
@@ -272,12 +369,12 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
     if (!focusId) return
     nodeFocusMap.delete(node.id)
     for (const scope of scopes) {
-      const idx = scope.entries.findIndex((e) => e.id === focusId)
-      if (idx >= 0) {
-        scope.entries.splice(idx, 1)
-        if (focusedIdSignal() === focusId) {
-          const reg = activeRegistry()
-          if (reg.length > 0) queueFocusRepair(idx)
+      const entry = scopeFind(scope, focusId)
+      if (entry) {
+        const held = focusedIdSignal() === focusId
+        const idx = scopeRemove(scope, entry, held)
+        if (held) {
+          if (scopeSize(activeScope()) > 0) queueFocusRepair(idx)
           else setFocusedIdSignal(null)
         }
         return
@@ -291,13 +388,8 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
 
   function resetFocus() {
     focusResetGeneration++
-    for (const scope of scopes) {
-      scope.entries.length = 0
-      scope.previousFocusId = null
-    }
+    scopes.forEach(scopeClear)
     scopes.length = 1
-    scopes[0].entries.length = 0
-    scopes[0].previousFocusId = null
     setFocusedIdSignal(null)
     // Unsubscribe the existing input handler before resetting the flag,
     // otherwise the next ensureFocusInput() adds a SECOND subscriber.

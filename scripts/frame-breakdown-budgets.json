@@ -1,0 +1,223 @@
+{
+  "rule": "budget = 1 ms if best < 0.1 ms, else best x 1.3 rounded up to 0.1 ms, where best is the lowest totalMs min (fastest frame) over the reference runs; compared with a strict <",
+  "references": {
+    "direct": {
+      "generatedAt": "2026-12-07T19:02:39.589Z",
+      "machine": {
+        "cpu": "Apple M1",
+        "cores": 8,
+        "memoryGB": 8,
+        "os": "darwin 27.2.0",
+        "arch": "arm64",
+        "bun": "1.4.5"
+      },
+      "runs": 3,
+      "frames": 300,
+      "warmup": 60,
+      "note": "Re-recorded 2026-12-07 for the floor (min) rule: 3 consecutive 300-frame runs, 60 warmup, desktop with background apps (load 3-5)"
+    },
+    "shm": {
+      "generatedAt": "2026-12-07T19:02:39.647Z",
+      "machine": {
+        "cpu": "Apple M1",
+        "cores": 8,
+        "memoryGB": 8,
+        "os": "darwin 27.2.0",
+        "arch": "arm64",
+        "bun": "1.4.5"
+      },
+      "runs": 3,
+      "frames": 60,
+      "warmup": 5,
+      "note": "Re-recorded 2026-12-07 for the floor (min) rule: 3 consecutive 60-frame runs, 5 warmup (the perf:transport:shm command), desktop with background apps"
+    }
+  },
+  "budgets": {
+    "direct": {
+      "minFrames": 50,
+      "scenarios": {
+        "dashboard-800x600": {
+          "maxMs": 1.3,
+          "referenceMinMs": [
+            0.992,
+            1.013,
+            0.971
+          ]
+        },
+        "dashboard-1080p": {
+          "maxMs": 3.5,
+          "referenceMinMs": [
+            2.631,
+            2.667,
+            2.657
+          ]
+        },
+        "noop-retained": {
+          "maxMs": 1,
+          "referenceMinMs": [
+            0,
+            0,
+            0
+          ]
+        },
+        "dirty-region": {
+          "maxMs": 4.2,
+          "referenceMinMs": [
+            3.206,
+            3.226,
+            3.164
+          ]
+        },
+        "compositor-only": {
+          "maxMs": 3.7,
+          "referenceMinMs": [
+            2.846,
+            2.799,
+            2.858
+          ]
+        },
+        "hover-transition": {
+          "maxMs": 4.3,
+          "referenceMinMs": [
+            3.312,
+            3.269,
+            3.345
+          ]
+        },
+        "scroll-heavy": {
+          "maxMs": 5.5,
+          "referenceMinMs": [
+            4.174,
+            4.205,
+            4.255
+          ]
+        },
+        "dashboard-1080p-animated": {
+          "maxMs": 8.2,
+          "referenceMinMs": [
+            6.472,
+            6.295,
+            6.412
+          ]
+        },
+        "long-list-5000-color": {
+          "maxMs": 6.7,
+          "referenceMinMs": [
+            5.135,
+            5.222,
+            5.213
+          ]
+        },
+        "long-list-5000-height": {
+          "maxMs": 10.1,
+          "referenceMinMs": [
+            7.716,
+            7.809,
+            7.776
+          ]
+        },
+        "text-heavy-40": {
+          "maxMs": 8.2,
+          "referenceMinMs": [
+            6.299,
+            6.329,
+            6.443
+          ]
+        }
+      }
+    },
+    "shm": {
+      "minFrames": 50,
+      "scenarios": {
+        "dashboard-800x600": {
+          "maxMs": 1.4,
+          "referenceMinMs": [
+            1.041,
+            1.045,
+            1.063
+          ]
+        },
+        "dashboard-1080p": {
+          "maxMs": 3.6,
+          "referenceMinMs": [
+            2.938,
+            2.781,
+            2.765
+          ]
+        },
+        "noop-retained": {
+          "maxMs": 1,
+          "referenceMinMs": [
+            0.001,
+            0.001,
+            0.001
+          ]
+        },
+        "dirty-region": {
+          "maxMs": 3.6,
+          "referenceMinMs": [
+            2.87,
+            2.91,
+            2.769
+          ]
+        },
+        "compositor-only": {
+          "maxMs": 3,
+          "referenceMinMs": [
+            2.339,
+            2.365,
+            2.293
+          ]
+        },
+        "hover-transition": {
+          "maxMs": 3.8,
+          "referenceMinMs": [
+            2.912,
+            2.866,
+            2.862
+          ]
+        },
+        "scroll-heavy": {
+          "maxMs": 4.9,
+          "referenceMinMs": [
+            3.738,
+            3.756,
+            3.704
+          ]
+        },
+        "dashboard-1080p-animated": {
+          "maxMs": 5,
+          "referenceMinMs": [
+            3.81,
+            3.985,
+            4.149
+          ]
+        },
+        "long-list-5000-color": {
+          "maxMs": 4.9,
+          "referenceMinMs": [
+            3.725,
+            3.783,
+            3.793
+          ]
+        },
+        "long-list-5000-height": {
+          "maxMs": 8.3,
+          "referenceMinMs": [
+            6.38,
+            6.526,
+            6.497
+          ]
+        },
+        "text-heavy-40": {
+          "maxMs": 4.2,
+          "referenceMinMs": [
+            3.205,
+            3.334,
+            3.2
+          ]
+        }
+      }
+    }
+  }
+}

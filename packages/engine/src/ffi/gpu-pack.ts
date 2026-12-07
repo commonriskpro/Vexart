@@ -72,6 +72,8 @@ export const CMD_SHAPE_RECT = 1
 export const STRIDE_SHAPE_RECT = 80
 
 export const CMD_SHAPE_RECT_CORNERS = 2
+/** shape_rect with clip-chain emulation (same instance layout as CMD_SHAPE_RECT). */
+export const CMD_SHAPE_RECT_EMULATED = 22
 export const STRIDE_SHAPE_RECT_CORNERS = 96
 
 export const CMD_GLOW = 6

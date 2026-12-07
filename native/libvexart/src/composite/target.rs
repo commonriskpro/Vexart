@@ -49,6 +49,12 @@ pub struct ActiveLayerRecord {
     /// RGBA8 packed clear color (used when first_load_mode == 0).
     pub clear_rgba: u32,
     pub scissor: Option<[u32; 4]>,
+    /// Source targets consumed by `composite_render_clipped_region`. A pass
+    /// recorded in `encoder` samples them, so their textures must not return to
+    /// the pool (and be overwritten) before the encoder is submitted. Ownership
+    /// moves here at record time and `TargetRegistry::end_layer` hands them back
+    /// after `queue.submit`, so the invariant holds by construction.
+    pub retained_sources: Vec<TargetRecord>,
 }
 
 impl TargetRecord {
@@ -316,6 +322,7 @@ impl ActiveLayerRecord {
             first_load_mode,
             clear_rgba,
             scissor,
+            retained_sources: Vec::new(),
         }
     }
 
@@ -512,7 +519,10 @@ impl TargetRegistry {
 
     /// End a layer: submit the encoder to `queue` and return the target to rested state.
     /// Returns Err if the handle is invalid or no layer is active.
-    pub fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> Result<(), i32> {
+    ///
+    /// Returns the source targets the layer retained; the caller releases them
+    /// to the texture pool now that the encoder that samples them was submitted.
+    pub fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> Result<Vec<TargetRecord>, i32> {
         use crate::ffi::panic::{ERR_INVALID_ARG, ERR_INVALID_HANDLE};
         let rec = self.targets.get_mut(&handle).ok_or(ERR_INVALID_HANDLE)?;
         let mut layer = rec.active_layer.take().ok_or(ERR_INVALID_ARG)?; // no active layer
@@ -520,7 +530,7 @@ impl TargetRegistry {
         layer.finish_pass();
         let cmd = layer.encoder.finish();
         queue.submit(std::iter::once(cmd));
-        Ok(())
+        Ok(std::mem::take(&mut layer.retained_sources))
     }
 }
 

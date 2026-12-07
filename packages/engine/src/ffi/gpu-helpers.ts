@@ -72,6 +72,8 @@ export type BackdropSpriteRecord = {
   handle: VexartImageHandle
   width: number
   height: number
+  /** True when the per-corner mask is already applied to `handle`. */
+  masked?: boolean
 }
 
 export type ImageInstance = {

@@ -7,6 +7,7 @@ pub mod backdrop_blur;
 pub mod backdrop_filter;
 pub mod bezier;
 pub mod circle;
+pub mod clip_fuse;
 pub mod glow;
 pub mod glyph;
 pub mod gradient_conic;
@@ -43,6 +44,8 @@ use wgpu::{BindGroupLayout, ComputePipeline, Device, RenderPipeline, TextureForm
 pub struct PipelineRegistry {
     // ── Slice 5a ──────────────────────────────────────────────────────────────
     pub shape_rect: RenderPipeline,
+    /// `shape_rect` whose fragment output reproduces the offscreen clip chain's roundings (cmd_kind 22).
+    pub shape_rect_emul: RenderPipeline,
     pub shape_rect_corners: RenderPipeline,
     pub circle: RenderPipeline,
     pub polygon: RenderPipeline,
@@ -52,6 +55,8 @@ pub struct PipelineRegistry {
     pub image_transform: RenderPipeline,
     pub image_transform_premultiplied: RenderPipeline,
     pub image_unpremultiply: RenderPipeline,
+    /// Fused replacement of the offscreen clip chain (copy, crop, copy, composite).
+    pub clip_fuse: RenderPipeline,
     pub gradient_linear: RenderPipeline,
     pub gradient_radial: RenderPipeline,
     // ── Slice 5b ──────────────────────────────────────────────────────────────
@@ -85,6 +90,7 @@ impl PipelineRegistry {
         Self {
             // Slice 5a
             shape_rect: shape_rect::create(device, format, cache),
+            shape_rect_emul: shape_rect::create_entry(device, format, cache, "fs_emul"),
             shape_rect_corners: rect_corners::create(device, format, cache),
             circle: circle::create(device, format, cache),
             polygon: polygon::create(device, format, cache),
@@ -96,6 +102,7 @@ impl PipelineRegistry {
                 device, format, image_bgl, cache,
             ),
             image_unpremultiply: image_unpremultiply::create(device, format, image_bgl, cache),
+            clip_fuse: clip_fuse::create(device, format, image_bgl, cache),
             gradient_linear: gradient_linear::create(device, format, cache),
             gradient_radial: gradient_radial::create(device, format, cache),
             // Slice 5b

@@ -36,6 +36,14 @@ export function markSubtreeLayoutSeen(node: Node): void {
     if (!current["_isDirty"] && current !== node) continue
     current["_isDirty"] = false
     current["_hasNewLayout"] = true
+    // A dirty node whose pass never ran (hidden subtree, skipped child) still
+    // holds unconsumed dirty bookkeeping: its per-child records are stale.
+    if (current["_selfDirty"] || current["_dirtyKidCount"] > 0 || current["_dirtyOverflow"]) {
+      current["_flex"].fpValid = false
+      current["_selfDirty"] = false
+      current["_dirtyKidCount"] = 0
+      current["_dirtyOverflow"] = false
+    }
     for (const child of current.children) {
       if (child["_isDirty"]) traversalStack.push(child)
     }

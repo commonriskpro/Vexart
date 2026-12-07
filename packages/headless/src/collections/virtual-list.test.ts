@@ -172,3 +172,72 @@ describe("VirtualList onPostScroll governance", () => {
     expect(tickCount).toBe(3)
   })
 })
+
+describe("VirtualList row stability", () => {
+  afterEach(() => {
+    unbindLoop()
+  })
+
+  test("scrolling re-renders only rows entering the window and keeps absolute indices", () => {
+    let postScrollCb: (() => void) | null = null
+    bindLoop({
+      onPostScroll(cb: () => void) {
+        postScrollCb = cb
+        return () => {
+          postScrollCb = null
+        }
+      },
+      markNodeLayerDamaged() {},
+    } as unknown as RenderLoop)
+
+    const rendered: number[] = []
+    const indexOf = new Map<string, number>()
+    const items = Array.from({ length: 200 }, (_, i) => `item-${i}`)
+    let listNode: TGENode | null = null
+    let dispose: () => void = () => {}
+
+    createRoot((d) => {
+      dispose = d
+      listNode = createComponent(VirtualList as any, {
+        items,
+        itemHeight: 20,
+        height: 100,
+        overscan: 2,
+        renderItem: (item: string, index: number) => {
+          rendered.push(index)
+          indexOf.set(item, index)
+          return createElement("box")
+        },
+      }) as TGENode
+    })
+
+    try {
+      expect(rendered).toEqual([0, 1, 2, 3, 4, 5, 6])
+      const scrollId = (listNode!.props as Record<string, unknown>).scrollId as string
+      updateScrollContainerGeometry(scrollId, 100, 100, 100, 4000)
+      const handle = createScrollHandle(scrollId)
+
+      rendered.length = 0
+      handle.scrollTo(-40)
+      postScrollCb!()
+      // Window moves from [0,7) to [0,9): only items 7 and 8 are new.
+      expect(rendered).toEqual([7, 8])
+
+      rendered.length = 0
+      handle.scrollTo(-400)
+      postScrollCb!()
+      // Window jumps to [18,27): none of the previous rows survive.
+      expect(rendered).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26])
+
+      rendered.length = 0
+      handle.scrollTo(-420)
+      postScrollCb!()
+      // One-row step: exactly one row enters, and every item keeps its index.
+      expect(rendered).toEqual([27])
+      expect(indexOf.get("item-27")).toBe(27)
+      expect(indexOf.get("item-20")).toBe(20)
+    } finally {
+      dispose()
+    }
+  })
+})

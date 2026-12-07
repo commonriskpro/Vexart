@@ -69,6 +69,8 @@ export type RenderLoopInteractionHelpers = {
   pointerMove: (x: number, y: number) => Promise<void>
   keyPress: (key: string, char?: string) => Promise<void>
   frame: () => Promise<void>
+  /** Copy of the composited target after the frames rendered so far. */
+  readPixels?: () => Uint8Array | null
 }
 
 // ── Mock terminal ────────────────────────────────────────────────────────────
@@ -286,7 +288,7 @@ export async function renderNodeToBufferAfterInteractions(
     return () => {
       removeChild(loop.root, node)
     }
-  }, async (loop, engineCtx) => {
+  }, async (loop, engineCtx, readPixels) => {
     const nextFrame = async () => {
       loop.frame()
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
@@ -308,6 +310,7 @@ export async function renderNodeToBufferAfterInteractions(
         await nextFrame()
       },
       frame: nextFrame,
+      readPixels,
     }
     await interact(helpers)
   }, options)
@@ -318,7 +321,7 @@ async function captureToBuffer(
   height: number,
   frames: number,
   mountScene: (loop: LoopInstance, engineCtx: EngineContext) => () => void,
-  interact?: (loop: LoopInstance, engineCtx: EngineContext) => Promise<void> | void,
+  interact?: (loop: LoopInstance, engineCtx: EngineContext, readPixels: () => Uint8Array | null) => Promise<void> | void,
   options: RenderToBufferOptions = {},
 ): Promise<RenderToBufferResult> {
   // Force final-frame strategy so the GPU backend composites all layers
@@ -384,17 +387,25 @@ async function captureToBuffer(
       }
 
       // Image files are read and decoded asynchronously; a capture must not
-      // depend on whether that finished before the last frame.
+      // depend on whether that finished before the last frame. A frame that
+      // follows a publication can itself start a decode (the image generation
+      // is module-wide: any loop destroyed meanwhile discards the in-flight
+      // publication, and the node requests its image again on the next walk),
+      // so settle until a frame leaves nothing in flight.
       const settleImages = async () => {
-        if (!(await settleImageLoads())) return
-        markDirty(undefined, dirtyTracker)
-        loop!.frame()
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        while (await settleImageLoads()) {
+          markDirty(undefined, dirtyTracker)
+          loop!.frame()
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        }
       }
       await settleImages()
 
       if (interact) {
-        await interact(loop, engineCtx)
+        await interact(loop, engineCtx, () => {
+          const copy = readbackPixels(width, height)
+          return copy ? copy.slice() : null
+        })
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
         markDirty(undefined, dirtyTracker)
         loop.frame()

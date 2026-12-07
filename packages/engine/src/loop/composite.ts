@@ -134,6 +134,15 @@ function scrollOffsetsChanged(book: RetentionBook, offsets: Map<number, { x: num
   return false
 }
 
+/** True when `recorded` (stride-3 id, x, y) holds a non-origin offset for the container. */
+function offsetRecordedAsMoved(recorded: number[] | null, id: number): boolean {
+  if (!recorded) return false
+  for (let at = 0; at < recorded.length; at += 3) {
+    if (recorded[at] === id) return recorded[at + 1] !== 0 || recorded[at + 2] !== 0
+  }
+  return false
+}
+
 function recordScrollOffsets(book: RetentionBook, offsets: Map<number, { x: number; y: number }>): void {
   const out = book.offsets
   out.length = 0
@@ -311,6 +320,9 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     book.viewportHeight = s.viewportHeight
     book.pendingInvalidate = false
     book.seq++
+    // Offsets the previous traversal used, needed below to damage containers that
+    // moved back to the origin (their rect shows other content than before).
+    const previousOffsets = scrollMoved ? book.offsets.slice() : null
     recordScrollOffsets(book, s.scrollOffsets)
     // A retained frame keeps `nodeRefById`: culled children it does not revisit
     // stay registered exactly as the traversal that recorded them left them.
@@ -355,11 +367,13 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     s.walkCounters.scrollSpeedCap = walkState.scrollSpeedCap.value
     s.hasAnyTransforms = traversalResult.hasAnyTransforms
 
-    // Mark damage on layers for any scrolled containers
+    // Mark damage on layers for any scrolled containers: a container that is
+    // scrolled now, or that was scrolled by the previous traversal and is back at
+    // the origin (its clip rect shows different rows than the layer last painted).
     for (let i = 0; i < s.scrollContainers.length; i++) {
       const container = s.scrollContainers[i]
       const total = s.scrollOffsets.get(container.id)
-      if (total && (total.x !== 0 || total.y !== 0)) {
+      if (total && (total.x !== 0 || total.y !== 0 || offsetRecordedAsMoved(previousOffsets, container.id))) {
         const layerKey = container._layerKey ?? "bg"
         const pos = getEffectivePosition(container, s.scrollOffsets)
         const containerRect: DamageRect = {

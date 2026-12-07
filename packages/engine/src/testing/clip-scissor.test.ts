@@ -1,16 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { resolve } from "node:path"
 import { createNode, createTextNode, insertChild, type TGENode, type TGENodeKind } from "../ffi/node"
-import { setScissorClipEnabledForTesting } from "../ffi/gpu-op-packer"
+import { getClipPathStats, resetClipPathStats, setClipPathForTesting, type ClipPathMode } from "../ffi/gpu-op-packer"
 import { createScrollHandle, resetScrollHandles } from "../loop/scroll"
 import { setProp } from "../reconciler/reconciler"
+import type { CanvasContext } from "../ffi/canvas"
 import { renderNodeToBufferAfterInteractions } from "./render-to-buffer"
 
-// Ops that straddle a scroll clip take one of two paths: an in-stream hardware
-// scissor, or an offscreen crop-and-composite. The scissor path is only allowed
-// where it is byte-identical, so every scene here must render the same bytes
-// with the scissor path enabled and force-disabled, including the scenes whose
-// ops must stay on the offscreen path (translucent, rounded, text, images).
+// Ops that straddle a scroll clip take one of three paths: the legacy offscreen
+// chain (temp target, copy, crop, copy, composite), a fused native composite of
+// the temp target, or, for opaque square ops and (when the native self-test
+// proves it exact) single-shape rounded/translucent rectangles, an in-stream
+// hardware scissor. All three must render the same bytes for every scene here,
+// at several scroll offsets, with a check that each path was really taken.
 
 const imagePath = resolve(import.meta.dir, "../../../../scripts/visual-test/tmux-scenes/fixtures/quadrants.png")
 const WIDTH = 340
@@ -98,46 +100,90 @@ const scenes: Record<string, (id: string) => TGENode> = {
       rows(10, (index) => node("box", { width: "100%", height: 25, flexShrink: 0, backgroundColor: COLORS[(index + 1) % 4], borderColor: 0xffffffff, borderWidth: 1 }, [label(`in ${index}`)]))),
     ...rows(6, flat({})),
   ]),
+  "translucent rounded fills": (id) => {
+    const random = seeded(777)
+    return scroller(id, rows(30, () => node("box", { width: "100%", height: 22, flexShrink: 0, direction: "row", backgroundColor: random.color(255), cornerRadius: 5 },
+      rows(20, () => node("box", { width: 14, height: 22, flexShrink: 0, cornerRadius: 6, backgroundColor: random.color(1 + (random.next() % 254)) })))), { gap: 0 })
+  },
+  "translucent rounded fractional": (id) => {
+    const random = seeded(99)
+    return scroller(id, rows(20, () => node("box", { width: 150.7, height: 23.3, flexShrink: 0, cornerRadius: 7.5, backgroundColor: random.color(1 + (random.next() % 254)) })), { gap: 1.3 })
+  },
+  "translucent borders": (id) => scroller(id, rows(12, (index) => node("box", { width: "100%", height: 30, flexShrink: 0, borderColor: 0xffffff80, borderWidth: 1 + (index % 3) }))),
+  "canvas": (id) => scroller(id, rows(6, () => node("canvas", { width: 200, height: 50, flexShrink: 0, onDraw: (ctx: CanvasContext) => { ctx.rect(0, 0, 200, 50, { fill: 0xff8000c0 }); ctx.rect(10, 10, 100, 30, { fill: 0x0080ff80 }) } }))),
   "ops past the target edge": () => node("box", { width: WIDTH, height: HEIGHT, backgroundColor: 0x203040ff }, [
     node("box", { width: 400, height: 40, backgroundColor: 0xff4040ff, marginLeft: -30, marginTop: -10 }),
     node("box", { width: 500, height: 200, backgroundColor: 0x40ff40ff, borderColor: 0xffffffff, borderWidth: 2 }, [label("box past the target edge")]),
   ]),
 }
 
-async function render(name: string, offset: number, scissor: boolean) {
-  const id = `clip-${name}-${offset}-${scissor}`
-  setScissorClipEnabledForTesting(scissor)
+async function render(name: string, offset: number, mode: ClipPathMode) {
+  const id = `clip-${name}-${offset}-${mode}`
+  setClipPathForTesting(mode)
   try {
     return await renderNodeToBufferAfterInteractions(scenes[name](id), WIDTH, HEIGHT, async (helpers) => {
       for (const target of [id, `${id}-inner`]) createScrollHandle(target).scrollTo(offset)
       await helpers.frame()
     }, 2)
   } finally {
-    setScissorClipEnabledForTesting(true)
+    setClipPathForTesting("emulated")
     resetScrollHandles()
   }
 }
 
 afterEach(() => {
-  setScissorClipEnabledForTesting(true)
+  setClipPathForTesting("emulated")
   resetScrollHandles()
 })
 
-describe("scissor clipping matches the offscreen crop path", () => {
+const same = (a: { pixels: Uint8Array | Uint8ClampedArray }, b: { pixels: Uint8Array | Uint8ClampedArray }) =>
+  a.pixels.length === b.pixels.length && Buffer.compare(Buffer.from(a.pixels), Buffer.from(b.pixels)) === 0
+
+const totals = { legacy: 0, fused: 0, emulated: 0, scissor: 0 }
+
+describe("clip paths render identical bytes", () => {
   for (const name of Object.keys(scenes)) {
     test(name, async () => {
       for (const offset of OFFSETS) {
-        const offscreen = await render(name, offset, false)
-        const scissored = await render(name, offset, true)
-        expect(scissored.pixels.length).toBe(offscreen.pixels.length)
-        expect(Buffer.compare(Buffer.from(scissored.pixels), Buffer.from(offscreen.pixels)), `${name} @ ${offset}`).toBe(0)
+        const legacy = await render(name, offset, "legacy")
+        const fused = await render(name, offset, "fused")
+        resetClipPathStats()
+        const emulated = await render(name, offset, "emulated")
+        const stats = getClipPathStats()
+        totals.emulated += stats.emulated
+        totals.scissor += stats.scissor
+        expect(same(fused, legacy), `fused vs legacy: ${name} @ ${offset}`).toBe(true)
+        expect(same(emulated, legacy), `emulated vs legacy: ${name} @ ${offset}`).toBe(true)
       }
     })
   }
 
+  test("each path is really taken (the comparisons are not vacuous)", async () => {
+    resetClipPathStats()
+    await render("rounded fills", -22.5, "legacy")
+    const legacy = getClipPathStats()
+    expect(legacy.legacy).toBeGreaterThan(0)
+    expect(legacy.fused + legacy.emulated + legacy.scissor).toBe(0)
+
+    resetClipPathStats()
+    await render("rounded fills", -22.5, "fused")
+    const fused = getClipPathStats()
+    expect(fused.fused).toBeGreaterThan(0)
+    expect(fused.legacy + fused.emulated).toBe(0)
+
+    resetClipPathStats()
+    await render("translucent rounded fills", -22.5, "emulated")
+    const emulated = getClipPathStats()
+    // The emulation is only enabled when the GPU self-test proves it exact;
+    // otherwise those rectangles must fall back to the fused pass.
+    expect(emulated.emulated + emulated.fused).toBeGreaterThan(0)
+    expect(emulated.legacy).toBe(0)
+    if (emulated.emulated === 0) console.warn("clip emulation disabled on this GPU: fused fallback exercised")
+  })
+
   test("scrolling changes the pixels, so the comparison is not vacuous", async () => {
-    const top = await render("opaque fills", 0, true)
-    const scrolled = await render("opaque fills", -47.25, true)
-    expect(Buffer.compare(Buffer.from(top.pixels), Buffer.from(scrolled.pixels))).not.toBe(0)
+    const top = await render("opaque fills", 0, "emulated")
+    const scrolled = await render("opaque fills", -47.25, "emulated")
+    expect(same(top, scrolled)).toBe(false)
   })
 })

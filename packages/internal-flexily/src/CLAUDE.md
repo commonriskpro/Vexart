@@ -264,6 +264,20 @@ Returns a stable `_measureResult` object (mutated in place) to avoid allocation 
 
 2-entry cache (`_lc0`, `_lc1`) for sizing passes. Stores `availW, availH -> computedW, computedH`. Invalidated incrementally by `markDirty()` along the dirty chain (vexart patch: it is no longer wiped for the whole tree at the start of each pass; `getCachedLayout` also refuses dirty nodes). Returns a stable `_layoutResult` object. Uses `-1` as invalidation sentinel (not `NaN`, because `Object.is(NaN, NaN)` is true and would cause false hits).
 
+## One-Dirty-Child Pass (vexart patch)
+
+A flex container normally loops over ALL children in Phases 5-9 even if one child is dirty. `layoutNode` has a gated
+path that revisits only the dirty children (`prepareIncrementalChildren` + a work-list in Phase 8) and moves the later
+siblings by the change in main-axis extent (`shiftSiblings`). See `UPSTREAM.md` for the exact gate. Rules:
+
+- Anything that sets `flex.layoutValid = true` must also set `fpValid/fpUsedMain/fpUnsafe/fpAbsUnsafe/intSafe`
+  (end of `layoutNode`). Early returns set `intSafe` (leaf/hidden true, Grid false).
+- `markDirty()` registers dirty children in the parent; never mutate style without it (setters do).
+- The path is only sound with integer main-axis arithmetic (`shiftSafe`); any new rounding that involves absolute
+  coordinates must be added to the `absSafe`/`intSafe` checks, and any new per-child dependency on siblings
+  (like Phase 8 measure with `mainAxisSize - mainPos`) must clear `shiftSafe`.
+- Test: `src/fast-path.test.ts` (differential, random). Mutation-test it after touching the gate.
+
 ## Caching and Dirty Tracking
 
 ### Dirty Propagation

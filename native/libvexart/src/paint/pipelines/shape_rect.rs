@@ -9,6 +9,15 @@ pub fn create(
     format: TextureFormat,
     cache: Option<&wgpu::PipelineCache>,
 ) -> RenderPipeline {
+    create_entry(device, format, cache, "fs_main")
+}
+
+pub fn create_entry(
+    device: &Device,
+    format: TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+    fs_entry: &'static str,
+) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-shape-rect-shader"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shape_rect.wgsl").into()),
@@ -61,7 +70,7 @@ pub fn create(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fs_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,

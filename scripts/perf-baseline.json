@@ -1,9 +1,23 @@
 {
   "version": "0.9.0-preview",
-  "date": "2026-05-05T23:29:53.065Z",
+  "date": "2026-12-07T18:42:57.770Z",
   "scene": "dashboard-800x600",
   "frameCount": 5,
-  "avgFrameMs": 6.940291599999995,
-  "totalMs": 34.701457999999974,
-  "thresholdMs": 9.022379079999993
+  "samples": 15,
+  "avgFrameMs": 8.528383200000007,
+  "roundMedianMs": [
+    8.808066599999984,
+    8.528383200000007,
+    8.445266600000014
+  ],
+  "thresholdMs": 13.212099899999977,
+  "rule": "threshold = 1.5 x the slowest of 3 baseline rounds; each round is the median of 15 samples of 5 frames",
+  "machine": {
+    "cpu": "Apple M1",
+    "cores": 8,
+    "memoryGB": 8,
+    "os": "darwin 27.2.0",
+    "arch": "arm64",
+    "bun": "1.4.5"
+  }
 }

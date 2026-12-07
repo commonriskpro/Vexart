@@ -27,7 +27,7 @@ pub mod direct_transport;
 pub use direct_transport::{emit_direct_inner, emit_direct_rgba_at, write_transport};
 pub use frame_cache::{
     animation_supported, animation_supported_from_env, clear_frame_caches, forget_image_frame,
-    image_frame, image_geometry, needs_full_transmit, next_animation_frame, payload_hash,
+    forget_payload, image_frame, image_geometry, needs_full_transmit, next_animation_frame, payload_hash,
     payload_unchanged, record_image_frame, record_image_geometry, record_payload, rgba_hash,
 };
 
@@ -589,12 +589,26 @@ fn emit_shm_rgba_at_with_stats(
 
 fn emit_shm_rgba_with_owner(
     rgba: &[u8], width: u32, height: u32, image_id: u32,
-    col: i32, row: i32, _z: i32, owner: Option<&mut u64>,
+    col: i32, row: i32, z: i32, owner: Option<&mut u64>,
 ) -> (i32, ShmTransferStats) {
     use crate::kitty::encoder::PixelPayload;
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
 
+    // Same coalescing rule as direct: the terminal still shows the last frame
+    // recorded for this image id, so an identical payload needs no ring slot,
+    // copy or escape. Owned transfers must hand a handle to the caller, so
+    // they never skip and drop the digest the new image makes stale.
+    let digest = if owner.is_none() {
+        let digest = payload_hash(rgba, width, height, col, row, z);
+        if payload_unchanged(image_id, digest) {
+            return (OK, ShmTransferStats::default());
+        }
+        Some(digest)
+    } else {
+        forget_payload(image_id);
+        None
+    };
     let mut stats = ShmTransferStats {
         raw_bytes: rgba.len() as u64,
         ..ShmTransferStats::default()
@@ -656,6 +670,9 @@ fn emit_shm_rgba_with_owner(
             lease.publish(owner);
             record_image_frame(image_id, target_frame);
             record_image_geometry(image_id, width, height);
+            if let Some(digest) = digest {
+                record_payload(image_id, digest);
+            }
             (OK, stats)
         }
         Err(e) => {

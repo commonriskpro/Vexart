@@ -31,6 +31,15 @@ import {
   vexartRemoveImage,
 } from "./gpu-composite-ops"
 import type { EffectRenderOp, BackdropRenderMetadata, RenderGraphOp } from "./render-graph"
+import {
+  backdropCacheCounters,
+  backdropWorthCaching,
+  createBackdropResultCache,
+  isBackdropCacheEnabled,
+  type BackdropResultRecord,
+} from "./backdrop-result-cache"
+import { activateJournal, deactivateJournal, journalDigest } from "./target-journal"
+import type { CornerRadii } from "./node"
 import type { RendererBackendPaintContext } from "./renderer-backend"
 
 export type GpuRendererBackendCacheStats = {
@@ -122,7 +131,15 @@ export interface GpuTargetManager {
     targetHandle: bigint,
     frameGeneration: number,
     targetMutationVersion: number,
+    cornerRadii?: CornerRadii | null,
   ): BackdropSpriteRecord | null
+  /**
+   * Starts digesting a layer target's paint history when its op list holds a
+   * backdrop op worth caching. Call immediately before the clearing
+   * BeginLayer; every call must be paired with `releaseBackdropJournal`.
+   */
+  prepareBackdropJournal(targetHandle: bigint, ops: readonly RenderGraphOp[]): void
+  releaseBackdropJournal(targetHandle: bigint): void
   cropImage(
     source: VexartImageHandle,
     sourceWidth: number,
@@ -154,6 +171,13 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
   const transformSpriteCache = new Map<string, TransformSpriteRecord>()
   const backdropSourceCache = new Map<string, BackdropSourceRecord>()
   const backdropSpriteCache = new Map<string, BackdropSpriteRecord>()
+  const backdropResults = createBackdropResultCache({
+    release: (handle) => {
+      instanceImageHandles.delete(handle)
+      const vctx = getRawVexartCtx()
+      if (vctx !== null) vexartRemoveImage(vctx, handle)
+    },
+  })
   const canvasFunctionIds = new WeakMap<Function, number>()
   let nextCanvasFunctionId = 1
   let renderOpToImage: RenderOpToImageFn | null = null
@@ -211,6 +235,7 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
 
   const clearSpriteCaches = () => {
     const vctx = getRawVexartCtx()
+    backdropResults.clear()
     if (vctx === null) return
     for (const record of transformSpriteCache.values()) {
       instanceImageHandles.delete(record.handle)
@@ -253,6 +278,8 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
 
   const destroyTargetRecord = (record: TargetRecord | null) => {
     if (!record) return
+    backdropResults.purgeTarget(record.handle)
+    deactivateJournal(record.handle)
     onTargetDestroyed?.(record.handle)
     vexartCompositeTargetDestroy(getVexartCtx(), record.handle)
   }
@@ -291,7 +318,11 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
     }
     const handle = vexartCompositeTargetCreate(vctx, width, height)
     if (!handle) return null
-    if (existing) vexartCompositeTargetDestroy(vctx, existing.handle)
+    if (existing) {
+      backdropResults.purgeTarget(existing.handle)
+      deactivateJournal(existing.handle)
+      vexartCompositeTargetDestroy(vctx, existing.handle)
+    }
     layerTargetSlot.set(key, { key, width, height, handle })
     return handle
   }
@@ -300,6 +331,8 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
     const vctx = getVexartCtx()
     for (const [key, record] of layerTargets) {
       if (activeLayerKeys.has(key)) continue
+      backdropResults.purgeTarget(record.handle)
+      deactivateJournal(record.handle)
       vexartCompositeTargetDestroy(vctx, record.handle)
       layerTargetSlot.delete(key)
     }
@@ -446,23 +479,79 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
     return record
   }
 
+  const backdropFilterKey = (op: EffectRenderOp) => {
+    const params = op.backdrop!.filterParams
+    return [params.blur, params.brightness, params.contrast, params.saturate, params.grayscale, params.invert, params.sepia, params.hueRotate]
+      .map((value) => value === undefined ? "_" : String(value)).join(",")
+  }
+
+  // Paints can nest (a transform sprite is painted from inside a paint), so
+  // cached handles are only trimmed once the outermost paint has finished.
+  let paintDepth = 0
+
+  const prepareBackdropJournal = (targetHandle: bigint, ops: readonly RenderGraphOp[]) => {
+    paintDepth += 1
+    if (!isBackdropCacheEnabled()) return
+    const worthIt = ops.some((op) => op.kind === "effect" && op.backdrop
+      && backdropWorthCaching(op.backdrop.outputBounds.width, op.backdrop.outputBounds.height, op.backdrop.filterParams.blur))
+    if (worthIt) activateJournal(targetHandle)
+  }
+
+  const releaseBackdropJournal = (targetHandle: bigint) => {
+    deactivateJournal(targetHandle)
+    paintDepth -= 1
+    if (paintDepth === 0) backdropResults.trim()
+  }
+
   const getBackdropSprite = (
     op: EffectRenderOp,
     ctx: RendererBackendPaintContext,
     targetHandle: bigint,
     frameGeneration: number,
     targetMutationVersion: number,
+    cornerRadii?: CornerRadii | null,
   ) => {
     if (!op.backdrop) return null
+    const vctx = getVexartCtx()
+
+    // Cross-frame path. The digest is read before anything else touches the
+    // target (the region copy below only reads it), so it describes exactly
+    // the pixels the miss path would blur.
+    let resultKey: string | null = null
+    if (isBackdropCacheEnabled()
+      && backdropWorthCaching(op.backdrop.outputBounds.width, op.backdrop.outputBounds.height, op.backdrop.filterParams.blur)) {
+      const digest = journalDigest(targetHandle)
+      const work = clampBackdropBounds({
+        x: op.backdrop.outputBounds.x - ctx.offsetX,
+        y: op.backdrop.outputBounds.y - ctx.offsetY,
+        width: op.backdrop.outputBounds.width,
+        height: op.backdrop.outputBounds.height,
+      }, ctx.target.width, ctx.target.height)
+      if (digest !== null && work) {
+        const corners = cornerRadii ? `${cornerRadii.tl},${cornerRadii.tr},${cornerRadii.br},${cornerRadii.bl}` : "-"
+        resultKey = `${targetHandle}|${ctx.target.width}x${ctx.target.height}|${digest}|${boundsKey(work)}|${backdropFilterKey(op)}|${op.rect.radius}|${corners}`
+        const hit = backdropResults.get(resultKey, frameGeneration)
+        if (hit) {
+          backdropCacheCounters.hits += 1
+          return hit
+        }
+      } else {
+        backdropCacheCounters.bypassed += 1
+      }
+    }
+
+    if (resultKey) backdropCacheCounters.misses += 1
+    // Retain the sprite only when this exact backdrop was seen before.
+    const retain = resultKey !== null && backdropResults.admit(resultKey)
+
     const source = getBackdropSource(op, op.backdrop, ctx, targetHandle, frameGeneration, targetMutationVersion)
     if (!source) return null
     if (!source.handle || source.handle === 0n) return null
     const spriteKey = `${source.key}:${op.effectStateId}:${op.clipStateId}:${op.transformStateId}`
-    const cached = backdropSpriteCache.get(spriteKey)
+    const cached = retain ? undefined : backdropSpriteCache.get(spriteKey)
     if (cached && cached.frameId === frameGeneration) {
       return cached
     }
-    const vctx = getVexartCtx()
     let handle = vexartCompositeImageFilterBackdrop(vctx, source.handle, op.backdrop.filterParams)
     if (!handle) return null
     instanceImageHandles.add(handle)
@@ -477,13 +566,49 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
       handle = masked
       if (handle) instanceImageHandles.add(handle)
     }
+    const width = source.bounds.right - source.bounds.left
+    const height = source.bounds.bottom - source.bounds.top
+
+    if (retain && resultKey) {
+      // The cache will own the final handle, so build it here, exactly as the
+      // caller would have after this function returned.
+      let finalHandle = handle
+      if (cornerRadii && finalHandle) {
+        const maskRectBuf = new Float32Array(6)
+        maskRectBuf[0] = 0
+        maskRectBuf[1] = cornerRadii.tl
+        maskRectBuf[2] = cornerRadii.tr
+        maskRectBuf[3] = cornerRadii.br
+        maskRectBuf[4] = cornerRadii.bl
+        maskRectBuf[5] = 1
+        finalHandle = vexartCompositeImageMaskRoundedRect(vctx, finalHandle, maskRectBuf)
+        instanceImageHandles.delete(handle)
+        vexartRemoveImage(vctx, handle)
+        if (finalHandle) instanceImageHandles.add(finalHandle)
+      }
+      if (!finalHandle) return null
+      const record: BackdropResultRecord = {
+        key: resultKey,
+        target: targetHandle,
+        frameId: frameGeneration,
+        bounds: source.bounds,
+        handle: finalHandle,
+        width,
+        height,
+        masked: !!cornerRadii,
+        bytes: width * height * 4,
+      }
+      backdropResults.set(record)
+      return record
+    }
+
     const record: BackdropSpriteRecord = {
       key: spriteKey,
       frameId: frameGeneration,
       bounds: source.bounds,
       handle,
-      width: source.bounds.right - source.bounds.left,
-      height: source.bounds.bottom - source.bounds.top,
+      width,
+      height,
     }
     if (cached) {
       instanceImageHandles.delete(cached.handle)
@@ -542,6 +667,8 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
     getTransformSprite,
     getBackdropSource,
     getBackdropSprite,
+    prepareBackdropJournal,
+    releaseBackdropJournal,
     cropImage,
     trimTransformSpriteCache,
     trimCanvasSpriteCache,
@@ -564,6 +691,7 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
         destroyTargetRecord(finalFrameTarget)
         finalFrameTarget = null
         for (const record of layerTargets.values()) {
+          deactivateJournal(record.handle)
           vexartCompositeTargetDestroy(vctx, record.handle)
         }
         layerTargets.clear()

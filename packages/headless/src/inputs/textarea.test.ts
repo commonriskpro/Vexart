@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { createRoot } from "solid-js"
+import { createRoot, createSignal } from "solid-js"
 import {
   createComponent,
   createRenderLoop,
@@ -182,6 +182,81 @@ describe("Textarea line layout", () => {
       expect(segments.length).toBe(2)
       expect(segments[0].layout.y).toBe(segments[1].layout.y)
       expect(segments[0].layout.x).toBeLessThan(segments[1].layout.x)
+    } finally {
+      loop.destroy()
+      dispose()
+    }
+  })
+})
+
+describe("Textarea editing state", () => {
+  beforeEach(() => {
+    resetFocus()
+    setFocusedId("initial-unfocused")
+  })
+
+  afterEach(() => {
+    resetFocus()
+  })
+
+  test("typing, newlines and vertical movement keep value, row and column consistent", () => {
+    let dispose!: () => void
+    let textarea!: TGENode
+    let handle!: TextareaHandle
+    const [text, setText] = createSignal("alpha\nbe\ngamma delta")
+
+    createRoot((d) => {
+      dispose = d
+      textarea = createComponent(TextareaNode, {
+        get value() { return text() },
+        onChange: setText,
+        focusId: "textarea-editing-state",
+        width: 500,
+        height: 120,
+        ref: (next: TextareaHandle) => { handle = next },
+      })
+    })
+
+    const loop = createRenderLoop(createMockTerminal(), {
+      backend: noopBackend,
+      experimental: { nativePresentation: false, nativeLayerRegistry: false },
+    })
+    const press = (key: string, char = "") => dispatchInput({ type: "key", key, char, mods: NO_MODS })
+    try {
+      insertChild(loop.root, textarea)
+      setFocusedId("textarea-editing-state")
+      markDirty()
+      loop.frame()
+
+      handle.gotoBufferEnd()
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([2, 11])
+
+      // Up lands on the short line, remembering the wide column for the next move.
+      press("up")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([1, 2])
+      press("up")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([0, 5])
+      press("down")
+      press("down")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([2, 11])
+
+      press("left")
+      press("x", "x")
+      expect(text()).toBe("alpha\nbe\ngamma deltxa")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([2, 11])
+
+      press("enter")
+      expect(text()).toBe("alpha\nbe\ngamma deltx\na")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([3, 0])
+      expect(handle.cursorOffset).toBe("alpha\nbe\ngamma deltx\n".length)
+
+      press("backspace")
+      expect(text()).toBe("alpha\nbe\ngamma deltxa")
+      expect([handle.cursorRow, handle.cursorCol]).toEqual([2, 11])
+
+      markDirty()
+      loop.frame()
+      expect(textarea.children.length).toBe(3)
     } finally {
       loop.destroy()
       dispose()

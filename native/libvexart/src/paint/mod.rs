@@ -291,7 +291,8 @@ impl PaintContext {
     ///     19=self_filter (REQ-2B-402/403/404)
     ///   Phase 4+:
     ///     20=shadow (analytic box-shadow)
-    ///   21..=31 reserved for future pipelines (blend, gradient_stroke, etc.)
+    ///     21 = in-stream scissor, 22 = shape_rect with clip-chain emulation
+///   23..=31 reserved for future pipelines (blend, gradient_stroke, etc.)
     ///
     /// Phase 2b: `target` is resolved from the TargetRegistry.
     /// If target=0, falls back to the PaintContext default offscreen texture.
@@ -359,7 +360,7 @@ impl PaintContext {
             offset = payload_end;
 
             // cmd_kind 11 is the legacy glyph slot (unused); 22+ are future — silently skip.
-            if cmd_kind == 11 || cmd_kind > 21 {
+            if cmd_kind == 11 || cmd_kind > 22 {
                 continue;
             }
             if payload.is_empty() {
@@ -746,6 +747,8 @@ fn instance_stride_for_kind(kind: u16) -> usize {
         20 => size_of::<BridgeShadowInstance>(),
         // In-stream scissor command (x, y, w, h: u32)
         21 => 16,
+        // shape_rect with clip-chain emulation (same instance layout as kind 1)
+        22 => size_of::<BridgeShapeRectInstance>(),
         _ => 0,
     }
 }
@@ -778,6 +781,7 @@ fn pipeline_for_kind<'a>(
         // Phase 4+ — analytic box-shadow pipeline
         20 => &reg.shadow,
         21 => &reg.shape_rect,
+        22 => &reg.shape_rect_emul,
         _ => &reg.shape_rect,
     }
 }

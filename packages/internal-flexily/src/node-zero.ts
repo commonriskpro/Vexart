@@ -40,6 +40,9 @@ import {
   findGridDescendantError,
 } from "./node-zero-tree.js"
 
+/** Dirty children remembered per parent before a pass falls back to a full child loop. */
+const MAX_DIRTY_KIDS = 16
+
 /**
  * A layout node in the flexbox tree.
  */
@@ -158,11 +161,34 @@ export class Node extends NodeStyle {
     ownTop: NaN,
     ownWidth: NaN,
     ownHeight: NaN,
+    fpValid: false,
+    fpUsedMain: 0,
+    fpUnsafe: 0,
+    fpAbsUnsafe: 0,
+    mainPosStart: 0,
+    usedMain: 0,
+    shiftSafe: false,
+    absSafe: false,
+    intSafe: false,
   }
 
   // Dirty flags
   _isDirty = true
   _hasNewLayout = false
+  /**
+   * True while a change was made to THIS node (style, measure, structure) since
+   * its last layout pass, as opposed to being dirty only because a descendant
+   * changed. Set by markDirty() on the node it is called on.
+   */
+  _selfDirty = true
+  /**
+   * Children that turned dirty since this node's last layout pass (registered
+   * by markDirty() when a child goes clean -> dirty). Bounded; on overflow the
+   * node only records `_dirtyOverflow` and the next pass is a full one.
+   */
+  _dirtyKids: Node[] = []
+  _dirtyKidCount = 0
+  _dirtyOverflow = false
 
   // Last calculateLayout() inputs (for constraint-aware skip)
   _lastCalcW: number = NaN
@@ -454,6 +480,10 @@ export class Node extends NodeStyle {
 
   /** Mark this node and all ancestors as dirty. */
   markDirty(): void {
+    // The node markDirty() is called on changed itself: the per-child records a
+    // one-dirty-child pass relies on (fpValid) no longer describe it.
+    this._selfDirty = true
+    this._flex.fpValid = false
     let current: Node | null = this
     while (current !== null) {
       current._m0 = current._m1 = current._m2 = current._m3 = undefined
@@ -463,7 +493,19 @@ export class Node extends NodeStyle {
       if (current._isDirty) break
       current._isDirty = true
       current._flex.layoutValid = false
-      current = current._parent
+      const parent: Node | null = current._parent
+      if (parent !== null) {
+        // Tell the parent which child turned dirty so its next pass can revisit
+        // only that child (layout-zero.ts, "incremental child pass").
+        const count = parent._dirtyKidCount
+        if (count < MAX_DIRTY_KIDS) {
+          parent._dirtyKids[count] = current
+          parent._dirtyKidCount = count + 1
+        } else {
+          parent._dirtyOverflow = true
+        }
+      }
+      current = parent
     }
   }
 

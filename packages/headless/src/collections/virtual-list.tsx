@@ -6,7 +6,7 @@
  * @public
  */
 
-import { createSignal, For, onCleanup } from "solid-js"
+import { createMemo, createSelector, createSignal, For, onCleanup } from "solid-js"
 import type { JSX } from "solid-js"
 import { useFocus, type SizingUnit } from "@vexart/engine"
 import { onPostScroll } from "@vexart/engine"
@@ -62,6 +62,12 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const [scrollTick, setScrollTick] = createSignal(0)
   const [highlightedIndex, setHighlightedIndex] = createSignal(props.selectedIndex ?? -1)
   const [hoveredIndex, setHoveredIndex] = createSignal(-1)
+
+  // Selectors notify only the rows whose state flips (two per change) instead of
+  // every visible row re-evaluating `index === state` on each hover/selection move.
+  const isHovered = createSelector(hoveredIndex)
+  const isHighlighted = createSelector(highlightedIndex)
+  const isSelected = createSelector(() => props.selectedIndex)
 
   const overscan = () => props.overscan ?? 5
   const totalHeight = () => props.items.length * props.itemHeight
@@ -204,11 +210,14 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
       <box height={topPad()} />
       <For each={visibleItems()}>
         {(item, idx) => {
-          const absIndex = () => startIndex() + idx()
+          // A memo: scrolling shifts the window start and every row's slice
+          // position together, so an item keeps its absolute index. Without
+          // the memo every scroll step re-ran renderItem for all visible rows.
+          const absIndex = createMemo(() => startIndex() + idx())
           const ctx: VirtualListItemContext = {
-            get selected() { return props.selectedIndex === absIndex() },
-            get highlighted() { return highlightedIndex() === absIndex() },
-            get hovered() { return hoveredIndex() === absIndex() },
+            get selected() { return isSelected(absIndex()) },
+            get highlighted() { return isHighlighted(absIndex()) },
+            get hovered() { return isHovered(absIndex()) },
             get index() { return absIndex() },
           }
           return (

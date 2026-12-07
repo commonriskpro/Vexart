@@ -13,6 +13,7 @@ import { dlopen, FFIType, suffix } from "bun:ffi"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { existsSync } from "node:fs"
+import { guardSymbols, resetAllJournals } from "./target-journal"
 
 // ── Version constant ────────────────────────────────────────────────────────
 
@@ -56,6 +57,8 @@ export const VEXART_SYMBOLS = {
   // §5.4 Composite — image ops (Phase 2b)
   vexart_composite_render_image_layer:  { args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.u32, FFIType.u32], returns: FFIType.i32 },
   vexart_composite_render_image_transform_layer: { args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  vexart_composite_render_clipped_region: { args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  vexart_composite_clip_emulation_selftest: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   vexart_composite_update_uniform: { args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   vexart_composite_layers_batch: { args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   vexart_composite_copy_region_to_image:{ args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
@@ -225,14 +228,12 @@ export function openVexartLibrary(): ReturnType<typeof dlopen<typeof VEXART_SYMB
     try {
       _rawLib = dlopen(path, VEXART_SYMBOLS)
       _libPath = path
-      if (FFI_DEBUG) {
-        _lib = {
-          symbols: instrumentSymbols(_rawLib.symbols),
-          close: () => _rawLib?.close(),
-        } as ReturnType<typeof dlopen<typeof VEXART_SYMBOLS>>
-      } else {
-        _lib = _rawLib
-      }
+      // Every consumer sees the guarded table: render-target writes are
+      // folded into the target journal (or invalidate it) at this one seam.
+      _lib = {
+        symbols: guardSymbols(FFI_DEBUG ? instrumentSymbols(_rawLib.symbols) : _rawLib.symbols),
+        close: () => _rawLib?.close(),
+      } as ReturnType<typeof dlopen<typeof VEXART_SYMBOLS>>
       return _lib
     } catch (e) {
       attempts.push(`${path} => ${(e as Error).message}`)
@@ -251,6 +252,7 @@ export function closeVexartLibrary(): void {
     _libPath = null
   }
   _msdfLib = null
+  resetAllJournals()
   _kittyPlaceholderLib?.close()
   _kittyPlaceholderLib = null
   _kittyShmLib?.close()
@@ -309,6 +311,10 @@ export const MSDF_LEGACY_FONT_SYMBOLS = {
 
 let _msdfLib: ReturnType<typeof dlopen<typeof MSDF_FONT_SYMBOLS>> | null = null
 
+function guardedLib<L extends { symbols: object; close(): void }>(lib: L): L {
+  return { symbols: guardSymbols(lib.symbols), close: () => lib.close() } as L
+}
+
 /**
  * Try to open MSDF font symbols from the already-loaded libvexart.
  * Returns null if the dylib doesn't export them (backward compat).
@@ -323,12 +329,12 @@ export function openMsdfFontSymbols(): ReturnType<typeof dlopen<typeof MSDF_FONT
   // Re-dlopen the same dylib with just the font symbols.
   for (const path of candidateLibPaths()) {
     try {
-      _msdfLib = dlopen(path, MSDF_FONT_SYMBOLS)
+      _msdfLib = guardedLib(dlopen(path, MSDF_FONT_SYMBOLS))
       return _msdfLib.symbols
     } catch {
       // If the full set fails (e.g. older dylib lacking layout_measure), try legacy set
       try {
-        _msdfLib = dlopen(path, MSDF_LEGACY_FONT_SYMBOLS) as unknown as ReturnType<typeof dlopen<typeof MSDF_FONT_SYMBOLS>>
+        _msdfLib = guardedLib(dlopen(path, MSDF_LEGACY_FONT_SYMBOLS) as unknown as ReturnType<typeof dlopen<typeof MSDF_FONT_SYMBOLS>>)
         return _msdfLib.symbols
       } catch {
         // This dylib doesn't have font symbols — try next or give up.

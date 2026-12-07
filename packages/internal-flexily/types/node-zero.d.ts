@@ -57,6 +57,10 @@ export declare class Node extends NodeStyle {
     _flex: FlexInfo;
     _isDirty: boolean;
     _hasNewLayout: boolean;
+    _selfDirty: boolean;
+    _dirtyKids: Node[];
+    _dirtyKidCount: number;
+    _dirtyOverflow: boolean;
     _lastCalcW: number;
     _lastCalcH: number;
     _lastCalcDir: number;

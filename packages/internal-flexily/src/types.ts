@@ -145,6 +145,37 @@ export interface FlexInfo {
   ownTop: number
   ownWidth: number
   ownHeight: number
+
+  // ---- Sublinear single-child relayout (see layout-zero.ts, "incremental child pass") ----
+  /** Container: the last pass left per-child records that a one-dirty-child pass may reuse. */
+  fpValid: boolean
+  /** Container: sum of its relative children's `usedMain` (excludes gaps). */
+  fpUsedMain: number
+  /** Container: number of relative children that are not `shiftSafe`. */
+  fpUnsafe: number
+  /** Container: number of relative children that are not `absSafe`. */
+  fpAbsUnsafe: number
+  /** Child: main-axis position (fractional, content-box relative) at which the parent placed it. */
+  mainPosStart: number
+  /** Child: main-axis extent (layout size + main margins) the parent added to its used main size. */
+  usedMain: number
+  /**
+   * Child: its parent can move it along the main axis by an integer without
+   * recomputing it (every absolute-coordinate rounding in its subtree and in the
+   * parent's placement of it has an integer argument; no measure leaf depends on
+   * the remaining main space).
+   */
+  shiftSafe: boolean
+  /**
+   * Child: the child's subtree is shift-invariant (`intSafe`) and the parent's
+   * absolute-coordinate roundings for it have integer arguments.
+   */
+  absSafe: boolean
+  /**
+   * Node: its own result (and its whole subtree) is invariant to an integer
+   * shift of absX/absY. Computed at the end of every full pass.
+   */
+  intSafe: boolean
 }
 
 /**

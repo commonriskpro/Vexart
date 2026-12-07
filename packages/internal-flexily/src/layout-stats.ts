@@ -11,6 +11,7 @@ export let measureNodeCalls = 0
 export let layoutSizingCalls = 0 // Calls for intrinsic sizing (offset=0,0)
 export let layoutPositioningCalls = 0 // Calls for final positioning
 export let layoutCacheHits = 0
+export let layoutIncrementalPasses = 0 // Container passes that revisited only their dirty children
 
 export function resetLayoutStats(): void {
   layoutNodeCalls = 0
@@ -18,6 +19,7 @@ export function resetLayoutStats(): void {
   layoutSizingCalls = 0
   layoutPositioningCalls = 0
   layoutCacheHits = 0
+  layoutIncrementalPasses = 0
 }
 
 export function incLayoutNodeCalls(): void {
@@ -38,4 +40,8 @@ export function incLayoutPositioningCalls(): void {
 
 export function incLayoutCacheHits(): void {
   layoutCacheHits++
+}
+
+export function incLayoutIncrementalPasses(): void {
+  layoutIncrementalPasses++
 }

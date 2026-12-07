@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import { createSignal } from "solid-js"
 import {
@@ -8,14 +9,27 @@ import {
   FULL_FRAME_PRESENTATION_PATH,
   hasChangingCompositorTransforms,
   hasChangingNumbers,
+  emissionProblem,
   MEASUREMENT_SCOPE,
+  needsBuiltinConsumer,
   parseFrameBreakdownOptions,
   SCENARIO,
+  SCENARIO_EMISSION,
   TRANSPORT_OBSERVATION,
+  type EmissionExpectation,
   type FrameBreakdownOptions,
   type ScenarioName,
   type TransmissionMode,
 } from "./frame-breakdown-contract"
+import { createShmConsumer, createTextRelay } from "./shm-consumer"
+
+/** Set in the producer process the benchmark re-executes itself as when it feeds a built-in shm consumer. */
+const CHILD_ENV = "VEXART_FRAME_BREAKDOWN_CHILD"
+/** A run whose numbers cannot be trusted; reported without a stack trace. */
+class InvalidMeasurement extends Error {}
+
+/** Longest wait for the shm ring to drain between frames before the run is declared invalid. */
+const SHM_DRAIN_TIMEOUT_MS = 10_000
 
 interface Size {
   width: number
@@ -108,6 +122,12 @@ interface FrameSample {
   repainted: number
   dirtyBefore: number
   ffiCallCount: number
+  /** Native `encode_us` of this frame's presentation (whole emit incl. shm copy/stdout write; hash included on direct). */
+  nativeEncodeMs: number
+  /** 1 when the native emitter reported a presentation (new stats object) during this frame, else 0. */
+  nativePresented: number
+  /** 1 when that presentation wrote pixels (shm: payload > 0; direct: any presentation), else 0. */
+  nativeEmitted: number
 }
 
 interface PercentileSummary {
@@ -146,6 +166,7 @@ interface StageSummary {
   paintBackendNativeWriteMs: PercentileSummary
   paintBackendNativeRawBytes: PercentileSummary
   paintBackendNativePayloadBytes: PercentileSummary
+  nativeEncodeMs: PercentileSummary
   paintBackendUniformMs: PercentileSummary
   paintLayerCleanupMs: PercentileSummary
   paintBackendEndMs: PercentileSummary
@@ -169,6 +190,13 @@ interface ScenarioReport {
   height: number
   framesRequested: number
   framesMeasured: number
+  /** Measured frames whose presentation wrote pixels. */
+  framesEmitted: number
+  /** Measured frames the native emitter skipped as identical (shm only). */
+  framesSkipped: number
+  /** Measured frames with no presentation at all (ring full, no consumer, or nothing drawn). */
+  framesNotPresented: number
+  emission: EmissionExpectation
   summary: StageSummary
   topFfiSymbols: SymbolCount[]
   frames: FrameSample[]
@@ -195,6 +223,13 @@ interface BenchmarkReport {
   presentationPath: typeof FULL_FRAME_PRESENTATION_PATH
   transportObservation: typeof TRANSPORT_OBSERVATION
   deprecatedMetrics: string[]
+  /** Who drained the shm ring: this benchmark ("builtin"), the terminal/caller ("external"), or n/a on direct. */
+  consumer: "builtin" | "external" | "not-applicable"
+  /** Filled by the consumer process (builtin only): segments it opened, read and unlinked. */
+  consumerSegments?: number
+  consumerBytes?: number
+  /** Non-empty means the numbers must not be used; the gate rejects the report. */
+  invalidReasons: string[]
   scenarios: ScenarioReport[]
 }
 
@@ -214,6 +249,8 @@ interface EngineModules {
   getVexartFfiCallCountsBySymbol: typeof import("../packages/engine/src/ffi/vexart-bridge").getVexartFfiCallCountsBySymbol
   configureKittyTransportManager: typeof import("../packages/engine/src/output/transport-manager").configureKittyTransportManager
   createScrollHandle: typeof import("../packages/engine/src/loop/scroll").createScrollHandle
+  getLastNativeStats: typeof import("../packages/engine/src/ffi/gpu-layer-compositor").getLastNativePresentationStatsForTest
+  openKittyShmSymbols: typeof import("../packages/engine/src/ffi/vexart-bridge").openKittyShmSymbols
 }
 
 function parseCli(): FrameBreakdownOptions {
@@ -373,8 +410,12 @@ function HoverTransitionScene(size: Size) {
 
 const SCROLL_ID = "bench-scroll"
 const SCROLL_ROWS = 120 // 120 rows x 40 px = 4800 px of content in a ~1032 px viewport
-const SCROLL_STEP_PX = 40 // per-frame scroll delta
-const SCROLL_SWEEP_FRAMES = 60 // direction flips every 60 frames (2400 px, inside the 3768 px range)
+// 37 px per frame is not a divisor of the 40 px row pitch (36 + 4 gap), so the clip edge cuts a
+// row on almost every frame (a multiple of 40 would only ever land on row boundaries). The sweep
+// starts at offset 0 and comes back to exactly 0 every 120 frames, which keeps the return to the
+// origin offset (a past engine defect: the frame was not repainted) inside the measured path.
+const SCROLL_STEP_PX = 37 // per-frame scroll delta
+const SCROLL_SWEEP_FRAMES = 60 // direction flips every 60 frames (2220 px, inside the 3768 px range)
 
 /**
  * Scroll-heavy scene: content ~4.6 viewports tall inside a scroll container, so
@@ -464,6 +505,7 @@ async function loadEngine(): Promise<EngineModules> {
   const bridge = await import("../packages/engine/src/ffi/vexart-bridge")
   const transport = await import("../packages/engine/src/output/transport-manager")
   const scroll = await import("../packages/engine/src/loop/scroll")
+  const layerCompositor = await import("../packages/engine/src/ffi/gpu-layer-compositor")
   return {
     createRenderLoop: loop.createRenderLoop,
     setFrameProfileSink: loop.setFrameProfileSink,
@@ -480,6 +522,8 @@ async function loadEngine(): Promise<EngineModules> {
     getVexartFfiCallCountsBySymbol: bridge.getVexartFfiCallCountsBySymbol,
     configureKittyTransportManager: transport.configureKittyTransportManager,
     createScrollHandle: scroll.createScrollHandle,
+    getLastNativeStats: layerCompositor.getLastNativePresentationStatsForTest,
+    openKittyShmSymbols: bridge.openKittyShmSymbols,
   }
 }
 
@@ -531,6 +575,7 @@ function summarizeFrames(frames: FrameSample[]): StageSummary {
     paintBackendNativeWriteMs: summarize(frames.map((frame) => frame.paintBackendNativeWriteMs)),
     paintBackendNativeRawBytes: summarize(frames.map((frame) => frame.paintBackendNativeRawBytes)),
     paintBackendNativePayloadBytes: summarize(frames.map((frame) => frame.paintBackendNativePayloadBytes)),
+    nativeEncodeMs: summarize(frames.map((frame) => frame.nativeEncodeMs)),
     paintBackendUniformMs: summarize(frames.map((frame) => frame.paintBackendUniformMs)),
     paintLayerCleanupMs: summarize(frames.map((frame) => frame.paintLayerCleanupMs)),
     paintBackendEndMs: summarize(frames.map((frame) => frame.paintBackendEndMs)),
@@ -606,6 +651,9 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       repainted: profile.repainted,
       dirtyBefore: profile.dirtyBefore,
       ffiCallCount: 0,
+      nativeEncodeMs: 0,
+      nativePresented: 0,
+      nativeEmitted: 0,
     })
   })
   engine.configureKittyTransportManager({
@@ -671,6 +719,40 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       ctl.setTick!(n + 1)
     }
   }
+  /**
+   * shm ring backpressure: the ring has 3 slots and a slot is only freed when
+   * the consumer unlinks it. Waiting for a full drain after every frame (outside
+   * the timed window) is what a terminal at display pace does, and guarantees
+   * the next emit finds a free slot, so measured emit cost is never a refusal.
+   */
+  const shmSymbols = transport === "shm" ? engine.openKittyShmSymbols() : null
+  if (transport === "shm" && !shmSymbols) throw new Error("native library does not export the shm ring ABI (vexart_kitty_shm_is_drained)")
+  const settle = async () => {
+    await tick()
+    if (!shmSymbols) return
+    const deadline = performance.now() + SHM_DRAIN_TIMEOUT_MS
+    while ((shmSymbols.vexart_kitty_shm_is_drained() as number) !== 1) {
+      if (performance.now() > deadline) {
+        throw new InvalidMeasurement(`${name}: shm ring did not drain within ${SHM_DRAIN_TIMEOUT_MS} ms; nothing is consuming the segments (run with a built-in consumer, --consumer=builtin, or inside a Kitty-capable terminal)`)
+      }
+      await tick()
+    }
+  }
+  // `lastNativePresentationStats` is replaced by a new object whenever the native
+  // emitter reports a presentation, so identity change == "this frame was emitted".
+  let lastStats = engine.getLastNativeStats()
+  const observeNative = () => {
+    const stats = engine.getLastNativeStats()
+    const presented = stats !== null && stats !== lastStats
+    lastStats = stats
+    // shm: a skipped identical frame still reports stats, with payload 0. direct reports no byte counts.
+    const wrote = presented && (transport === "direct" || (stats?.payloadBytes ?? 0) > 0)
+    return {
+      nativePresented: presented ? 1 : 0,
+      nativeEmitted: wrote ? 1 : 0,
+      nativeEncodeMs: presented ? (stats?.encodeUs ?? 0) / 1000 : 0,
+    }
+  }
   const scrollHandle = name === SCENARIO.SCROLL_HEAVY ? engine.createScrollHandle(SCROLL_ID) : null
   const scrollOffsets: number[] = []
 
@@ -679,7 +761,6 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
     if (scrollHandle) {
       // Scroll deltas are routed to the container under the pointer; park it mid-viewport.
       loop.feedPointer(size.width / 2, size.height / 2, false)
-      scrollHandle.scrollTo(0)
     }
     for (let i = 0; i < warmup; i++) {
       if (compositorTarget) {
@@ -694,10 +775,11 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         engine.markDirty()
         loop.frame()
       }
-      await tick()
+      await settle()
     }
 
     capturedProfiles.length = 0
+    lastStats = engine.getLastNativeStats()
     engine.resetVexartFfiCallCounts()
     const manualFrames: FrameSample[] = []
     for (let i = 0; i < frames; i++) {
@@ -733,7 +815,9 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         if (!compositorTarget) {
           throw new Error("compositor-only scenario target disappeared")
         }
-        applyCompositorTransform(compositorTarget, (node, prop, value) => engine.setProp(node, prop, value), i)
+        // Continue the warmup's alternation: restarting at 0 can repeat the last warmup
+        // frame's transform, and an identical frame is (rightly) skipped by the emitter.
+        applyCompositorTransform(compositorTarget, (node, prop, value) => engine.setProp(node, prop, value), warmup + i)
         const transformValue = compositorTransformValue(compositorTarget)
         if (transformValue === null) throw new Error("compositor-only transform prop was not applied")
         compositorTransformValues.push(transformValue)
@@ -745,6 +829,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       }
       const elapsed = performance.now() - start
       const ffiCallCount = engine.getVexartFfiCallCount() - beforeFfi
+      const native = observeNative()
       manualFrames.push({
         totalMs: elapsed,
         scrollMs: 0,
@@ -785,20 +870,35 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         repainted: 0,
         dirtyBefore: 0,
         ffiCallCount,
+        nativeEncodeMs: native.nativeEncodeMs,
+        nativePresented: native.nativePresented,
+        nativeEmitted: native.nativeEmitted,
       })
-      await tick()
+      await settle()
     }
 
     const parsed = capturedProfiles
     const framesMeasured = name === SCENARIO.NOOP_RETAINED
       ? manualFrames
-      : parsed.slice(-frames).map((frame, index) => ({ ...frame, ffiCallCount: manualFrames[index]?.ffiCallCount ?? 0 }))
+      : parsed.slice(-frames).map((frame, index) => ({
+          ...frame,
+          ffiCallCount: manualFrames[index]?.ffiCallCount ?? 0,
+          nativeEncodeMs: manualFrames[index]?.nativeEncodeMs ?? 0,
+          nativePresented: manualFrames[index]?.nativePresented ?? 0,
+          nativeEmitted: manualFrames[index]?.nativeEmitted ?? 0,
+        }))
+    const framesEmitted = framesMeasured.reduce((count, frame) => count + frame.nativeEmitted, 0)
+    const framesPresented = framesMeasured.reduce((count, frame) => count + frame.nativePresented, 0)
     return {
       name,
       width: size.width,
       height: size.height,
       framesRequested: frames,
       framesMeasured: framesMeasured.length,
+      framesEmitted,
+      framesSkipped: framesPresented - framesEmitted,
+      framesNotPresented: framesMeasured.length - framesPresented,
+      emission: SCENARIO_EMISSION[name],
       summary: summarizeFrames(framesMeasured),
       topFfiSymbols: topSymbols(engine.getVexartFfiCallCountsBySymbol()),
       frames: framesMeasured,
@@ -846,7 +946,7 @@ function printScenario(report: ScenarioReport) {
   const paint = report.summary.paintMs
   const ffi = report.summary.ffiCallCount
   const stages = topStageP95(report.summary)
-  console.log(`  ${report.name.padEnd(18)} ${report.width}×${report.height} frames=${report.framesMeasured}`)
+  console.log(`  ${report.name.padEnd(18)} ${report.width}×${report.height} frames=${report.framesMeasured} emitted=${report.framesEmitted} skipped=${report.framesSkipped} not-presented=${report.framesNotPresented} (${report.emission})`)
   console.log(`    total p50=${total.p50.toFixed(2)} p95=${total.p95.toFixed(2)} p99=${total.p99.toFixed(2)} avg=${total.avg.toFixed(2)} ms`)
   console.log(`    layout p95=${layout.p95.toFixed(2)} paint p95=${paint.p95.toFixed(2)} ffi avg=${ffi.avg.toFixed(1)}`)
   if (stages.length > 0) {
@@ -856,6 +956,7 @@ function printScenario(report: ScenarioReport) {
     const raw = report.summary.paintBackendNativeRawBytes.p50
     const payload = report.summary.paintBackendNativePayloadBytes.p50
     const ratio = raw > 0 ? payload / raw : 0
+    console.log(`    native encode avg=${report.summary.nativeEncodeMs.avg.toFixed(2)} p95=${report.summary.nativeEncodeMs.p95.toFixed(2)} ms`)
     console.log(`    native emit p95: rb=${report.summary.paintBackendNativeReadbackMs.p95.toFixed(2)} compress=${report.summary.paintBackendNativeCompressMs.p95.toFixed(2)} shm=${report.summary.paintBackendNativeShmPrepareMs.p95.toFixed(2)} write=${report.summary.paintBackendNativeWriteMs.p95.toFixed(2)} ms payload=${(payload / 1024).toFixed(0)}KB raw=${(raw / 1024).toFixed(0)}KB ratio=${ratio.toFixed(2)}`)
   }
   if (report.topFfiSymbols.length > 0) {
@@ -863,8 +964,56 @@ function printScenario(report: ScenarioReport) {
   }
 }
 
+/**
+ * Re-executes this script as the producer with stdout piped into an in-process
+ * shm consumer (see shm-consumer.ts), which plays the terminal: it reads and
+ * unlinks every segment the producer announces. Log text the producer prints
+ * is forwarded to this process's stdout unchanged. Returns the exit code.
+ */
+async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<number> {
+  const child = Bun.spawn([process.execPath, ...process.execArgv, import.meta.path, ...process.argv.slice(2)], {
+    stdin: "inherit",
+    stdout: "pipe",
+    stderr: "inherit",
+    env: { ...process.env, [CHILD_ENV]: "1" },
+  })
+  const relay = createTextRelay((text) => process.stdout.write(text))
+  const consumer = createShmConsumer({ onText: relay.write })
+  for await (const chunk of child.stdout) consumer.feed(chunk)
+  const code = await child.exited
+  const summary = consumer.finish()
+  relay.flush()
+  const problems: string[] = summary.failures.map((failure) => `consumer: ${failure}`)
+
+  if (existsSync(options.output)) {
+    const report = JSON.parse(await readFile(options.output, "utf8")) as BenchmarkReport
+    const emitted = report.scenarios.reduce((total, scenario) => total + scenario.framesEmitted, 0)
+    // Warmup frames are emitted too, so the consumer must have seen at least every measured emit.
+    if (code === 0 && summary.segments < emitted) {
+      problems.push(`consumer opened ${summary.segments} segments but the report claims ${emitted} emitted frames`)
+    }
+    report.consumerSegments = summary.segments
+    report.consumerBytes = summary.bytes
+    report.invalidReasons.push(...problems)
+    await writeFile(options.output, JSON.stringify(report, null, 2) + "\n")
+  }
+  console.log(`   shm consumer: ${summary.segments} segments (${(summary.bytes / (1024 * 1024)).toFixed(0)} MB) read and unlinked`)
+  if (problems.length > 0) {
+    problems.forEach((problem) => console.error(`❌ ${problem}`))
+    return code === 0 ? 1 : code
+  }
+  return code
+}
+
 async function main() {
   const options = parseCli()
+  const isChild = process.env[CHILD_ENV] === "1"
+  if (!isChild && needsBuiltinConsumer(options.consumer, options.transport, { isTTY: process.stdout.isTTY === true, env: process.env })) {
+    process.exitCode = await runWithBuiltinConsumer(options)
+    return
+  }
+  // A failed run must never leave a previous run's report behind for the gate to pass.
+  await rm(options.output, { force: true })
   const engine = await loadEngine()
   const scenarios: Array<{ name: ScenarioName; size: Size }> = [
     { name: SCENARIO.DASHBOARD_SMOKE, size: { width: 800, height: 600 } },
@@ -891,6 +1040,10 @@ async function main() {
     printScenario(report)
   }
 
+  const invalidReasons = reports
+    .map((report) => emissionProblem(report.name, report))
+    .filter((problem): problem is string => problem !== null)
+
   const output: BenchmarkReport = {
     version: FRAME_BREAKDOWN_REPORT_VERSION,
     generatedAt: new Date().toISOString(),
@@ -907,11 +1060,25 @@ async function main() {
     presentationPath: FULL_FRAME_PRESENTATION_PATH,
     transportObservation: TRANSPORT_OBSERVATION,
     deprecatedMetrics: ["paintNativeSnapshotMs"],
+    consumer: options.transport !== "shm" ? "not-applicable" : isChild ? "builtin" : "external",
+    invalidReasons,
     scenarios: reports,
   }
   await mkdir(dirname(options.output), { recursive: true })
   await writeFile(options.output, JSON.stringify(output, null, 2) + "\n")
+  if (invalidReasons.length > 0) {
+    console.error(`\n❌ INVALID MEASUREMENT (report written to ${options.output} but marked invalid):`)
+    invalidReasons.forEach((reason) => console.error(`   - ${reason}`))
+    process.exitCode = 1
+    return
+  }
   console.log(`\n✅ wrote ${options.output}\n`)
 }
 
-await main()
+try {
+  await main()
+} catch (error) {
+  if (!(error instanceof InvalidMeasurement)) throw error
+  console.error(`\n❌ INVALID MEASUREMENT: ${error.message}`)
+  process.exitCode = 1
+}

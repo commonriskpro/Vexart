@@ -40,8 +40,7 @@ fn vs_main(
   return out;
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+fn shade(in: VSOut) -> vec4<f32> {
   let radius = in.params0.x;
   let stroke_width = in.params0.y;
   let has_fill = in.params0.z;
@@ -63,4 +62,35 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.fill_color.rgb, in.fill_color.a * alpha);
   }
   discard;
+}
+
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+  return shade(in);
+}
+
+fn q8c(v: vec4<f32>) -> vec4<f32> {
+  return unpack4x8unorm(pack4x8unorm(v));
+}
+
+fn unpremul_e(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+  return select(
+    vec3<f32>(0.0),
+    clamp(rgb / max(a, 0.000001), vec3<f32>(0.0), vec3<f32>(1.0)),
+    a > 0.000001,
+  );
+}
+
+// Reproduces, in one fragment, the 8-bit roundings of the offscreen clip chain:
+// blend onto transparent target, unpremultiply copy, image blend, unpremultiply
+// copy. The result is then blended onto the destination as straight alpha.
+@fragment
+fn fs_emul(in: VSOut) -> @location(0) vec4<f32> {
+  let c = shade(in);
+  let t = q8c(vec4<f32>(c.rgb * c.a, c.a));
+  let a = t.a;
+  let s1 = q8c(vec4<f32>(unpremul_e(t.rgb, a), 0.0)).xyz;
+  let c2 = q8c(vec4<f32>(s1 * a, 0.0)).xyz;
+  let s2 = q8c(vec4<f32>(unpremul_e(c2, a), 0.0)).xyz;
+  return vec4<f32>(s2, a);
 }

@@ -1,5 +1,14 @@
 use super::*;
 use std::mem;
+use std::sync::{Mutex, MutexGuard};
+
+// The SHM ring and its cleanup are process-global; tests that emit through it
+// or reset it run one at a time.
+static RING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn ring_guard() -> MutexGuard<'static, ()> {
+    RING_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn force_write_failure(value: bool) {
     FORCE_WRITE_FAILURE.with(|failure| failure.set(value));
@@ -79,6 +88,7 @@ fn test_failed_output_does_not_advance_frame() {
 
 #[test]
 fn test_shm_write_failure_unlinks_segment_fail_closed() {
+    let _guard = ring_guard();
     let image_id = 40_010;
     let rgba = [0x10, 0x20, 0x30, 0xff];
     force_write_failure(true);
@@ -192,6 +202,7 @@ fn test_failed_output_does_not_commit_digest() {
 
 #[test]
 fn test_payload_cache_consumes_one_rgba_scan_per_attempt() {
+    let _guard = ring_guard();
     let image_id = 40_006;
     let previous = [0x10, 0x20, 0x30, 0xff];
     let changed = [0x11, 0x20, 0x30, 0xff];
@@ -205,10 +216,10 @@ fn test_payload_cache_consumes_one_rgba_scan_per_attempt() {
     assert_eq!(emit_direct_rgba_at(&changed, 1, 1, image_id, 0, 0, 0), OK);
     assert_eq!(hash_scan_count(), 1);
 
-    // SHM mode performs zero hashing on RGBA buffer
+    // SHM mode hashes the RGBA buffer exactly once per emit attempt.
     reset_hash_scan_count();
     let _ = emit_shm_rgba_at_with_stats(&changed, 1, 1, image_id, 0, 0, 0);
-    assert_eq!(hash_scan_count(), 0);
+    assert_eq!(hash_scan_count(), 1);
 
     forget_image_frame(image_id);
     cleanup_shm_on_shutdown();
@@ -282,6 +293,117 @@ fn test_region_patch_does_not_replace_root_geometry() {
     assert_eq!(image_geometry(image_id), Some((200, 120)));
 
     forget_image_frame(image_id);
+}
+
+// ── SHM identical-frame coalescing ─────────────────────────────────────
+
+/// Present `rgba` through the SHM emitter, then release the ring slot the way
+/// a consuming terminal would so later assertions see only the next emit.
+fn present_shm(rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32) {
+    force_write_failure(false);
+    let (rc, _) = emit_shm_rgba_at_with_stats(rgba, w, h, id, col, row, 0);
+    assert_eq!(rc, OK);
+    crate::kitty::shm::cleanup_all_shm_handles();
+}
+
+/// With writes forced to fail, OK means the emitter skipped; an error means it
+/// tried to send. Neither may leave a ring slot in flight.
+fn shm_would_skip(rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32) -> bool {
+    force_write_failure(true);
+    let (rc, stats) = emit_shm_rgba_at_with_stats(rgba, w, h, id, col, row, 0);
+    force_write_failure(false);
+    assert!(crate::kitty::shm::shm_ring_is_drained());
+    if rc == OK {
+        assert_eq!((stats.raw_bytes, stats.payload_bytes, stats.shm_prepare_us), (0, 0, 0));
+    }
+    rc == OK
+}
+
+#[test]
+fn test_shm_identical_payload_skips_without_ring_slot() {
+    let _guard = ring_guard();
+    let id = 40_020;
+    let rgba = [0x10, 0x20, 0x30, 0xff];
+    present_shm(&rgba, 1, 1, id, 2, 3);
+    assert!(shm_would_skip(&rgba, 1, 1, id, 2, 3));
+    forget_image_frame(id);
+    cleanup_shm_on_shutdown();
+}
+
+#[test]
+fn test_shm_changed_pixels_placement_or_size_are_sent() {
+    let _guard = ring_guard();
+    let id = 40_021;
+    let rgba = [0x10, 0x20, 0x30, 0xff, 0x10, 0x20, 0x30, 0xff];
+    present_shm(&rgba, 2, 1, id, 0, 0);
+    assert!(!shm_would_skip(&[0x11, 0x20, 0x30, 0xff, 0x10, 0x20, 0x30, 0xff], 2, 1, id, 0, 0));
+    assert!(!shm_would_skip(&rgba, 2, 1, id, 1, 0));
+    assert!(!shm_would_skip(&rgba, 2, 1, id, 0, 1));
+    // Same bytes, different geometry (resize) must be re-sent.
+    assert!(!shm_would_skip(&rgba, 1, 2, id, 0, 0));
+    // A failed attempt kept the previous digest: the original still skips.
+    assert!(shm_would_skip(&rgba, 2, 1, id, 0, 0));
+    forget_image_frame(id);
+    cleanup_shm_on_shutdown();
+}
+
+#[test]
+fn test_shm_frame_after_skip_is_sent_and_then_deduped_again() {
+    let _guard = ring_guard();
+    let id = 40_022;
+    let a = [0x10, 0x20, 0x30, 0xff];
+    let b = [0x40, 0x20, 0x30, 0xff];
+    present_shm(&a, 1, 1, id, 0, 0);
+    assert!(shm_would_skip(&a, 1, 1, id, 0, 0));
+    present_shm(&b, 1, 1, id, 0, 0);
+    assert!(!shm_would_skip(&a, 1, 1, id, 0, 0));
+    assert!(shm_would_skip(&b, 1, 1, id, 0, 0));
+    forget_image_frame(id);
+    cleanup_shm_on_shutdown();
+}
+
+#[test]
+fn test_shm_delete_and_shutdown_force_resend() {
+    let _guard = ring_guard();
+    let id = 40_023;
+    let rgba = [0x10, 0x20, 0x30, 0xff];
+    present_shm(&rgba, 1, 1, id, 0, 0);
+    forget_image_frame(id);
+    assert!(!shm_would_skip(&rgba, 1, 1, id, 0, 0));
+
+    present_shm(&rgba, 1, 1, id, 0, 0);
+    cleanup_shm_on_shutdown();
+    assert!(!shm_would_skip(&rgba, 1, 1, id, 0, 0));
+    forget_image_frame(id);
+}
+
+#[test]
+fn test_shm_failed_first_send_is_not_remembered() {
+    let _guard = ring_guard();
+    let id = 40_024;
+    let rgba = [0x10, 0x20, 0x30, 0xff];
+    assert!(!shm_would_skip(&rgba, 1, 1, id, 0, 0));
+    assert!(!shm_would_skip(&rgba, 1, 1, id, 0, 0));
+    forget_image_frame(id);
+    cleanup_shm_on_shutdown();
+}
+
+#[test]
+fn test_shm_owned_transfer_never_skips_and_invalidates_digest() {
+    let _guard = ring_guard();
+    let id = 40_025;
+    let rgba = [0x10, 0x20, 0x30, 0xff];
+    present_shm(&rgba, 1, 1, id, 0, 0);
+    let mut handle = 0u64;
+    force_write_failure(false);
+    let (rc, _) = emit_shm_rgba_with_owner(&rgba, 1, 1, id, 0, 0, 0, Some(&mut handle));
+    assert_eq!(rc, OK);
+    assert_ne!(handle, 0);
+    crate::kitty::shm::shm_release(handle, 1);
+    // The owned transfer replaced the terminal image, so the old digest is stale.
+    assert!(!shm_would_skip(&rgba, 1, 1, id, 0, 0));
+    forget_image_frame(id);
+    cleanup_shm_on_shutdown();
 }
 
 // ── NativePresentationStats struct tests (task 1.3) ────────────────────

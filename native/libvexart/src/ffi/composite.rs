@@ -412,3 +412,51 @@ pub unsafe extern "C" fn vexart_composite_readback_rgba(
         composite::readback_rgba(pctx, target, dst, dst_cap, stats_out)
     })
 }
+
+/// Fused clipped-region composite (see `composite::composite_render_clipped_region`).
+/// Consumes `src` on success: it returns to the texture pool when `dest`'s layer ends.
+///
+/// # Safety
+/// `params_ptr` must point to 6 packed u32: dest_x, dest_y, w, h, src_x, src_y.
+#[no_mangle]
+pub unsafe extern "C" fn vexart_composite_render_clipped_region(
+    _ctx: u64,
+    dest: u64,
+    src: u64,
+    params_ptr: *const u32,
+) -> i32 {
+    ffi_guard!({
+        if params_ptr.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let params = std::ptr::read_unaligned(params_ptr as *const [u32; 6]);
+        let mut guard = crate::get_or_init_paint();
+        let pctx = match guard.as_mut() {
+            Some(c) => c,
+            None => return ERR_GPU_DEVICE_LOST,
+        };
+        composite::composite_render_clipped_region(pctx, dest, src, &params)
+    })
+}
+
+/// One-time self-test gating the `shape_rect` clip-chain emulation (cmd_kind 22).
+/// Writes 1 to `*out_exact` when the emulation is byte-identical to the legacy
+/// offscreen chain on this GPU for every (colour, alpha) pair, else 0.
+///
+/// # Safety
+/// `out_exact` must be a valid mutable pointer to a u32.
+#[no_mangle]
+pub unsafe extern "C" fn vexart_composite_clip_emulation_selftest(_ctx: u64, out_exact: *mut u32) -> i32 {
+    ffi_guard!({
+        if out_exact.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let mut guard = crate::get_or_init_paint();
+        let pctx = match guard.as_mut() {
+            Some(c) => c,
+            None => return ERR_GPU_DEVICE_LOST,
+        };
+        *out_exact = u32::from(composite::clip_chain_emulation_exact(pctx));
+        crate::ffi::panic::OK
+    })
+}
