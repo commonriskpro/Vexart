@@ -35,7 +35,7 @@ export type FocusManager = {
   setFocus: (id: string | null) => void
   pushFocusScope: () => () => void
   getFocusedEntry: () => FocusEntry | undefined
-  dispatchFocusInput: (event: InputEvent) => void
+  dispatchFocusInput: (event: InputEvent) => boolean
   useFocus: (opts?: { id?: string; onKeyDown?: (event: KeyEvent) => void; onPress?: () => void }) => FocusHandle
   registerNodeFocusable: (node: TGENode) => () => void
   updateNodeFocusEntry: (node: TGENode) => void
@@ -186,25 +186,35 @@ export function createFocusManager(inputManager?: InputManager): FocusManager {
     return undefined
   }
 
-  function dispatchFocusInput(event: InputEvent) {
-    if (event.type !== "key") return
+  /**
+   * Returns true when the event ran a focus entry handler or changed focus
+   * (including repair of a removed entry); false when nothing observable
+   * happened, so the caller can skip redrawing.
+   */
+  function dispatchFocusInput(event: InputEvent): boolean {
+    if (event.type !== "key") return false
+    const before = focusedIdSignal()
     // A second key in the same synchronous burst may arrive before the cleanup
     // microtask; never dispatch it to an entry that was already removed.
     repairFocus()
     if (event.key === "tab") {
       if (event.mods.shift) focusPrev()
       else focusNext()
-      return
+      return focusedIdSignal() !== before
     }
     if (event.key === "enter" || event.key === " ") {
       const entry = getFocusedEntry()
       if (entry?.onPress) {
         entry.onPress(createPressEvent())
-        return
+        return true
       }
     }
     const entry = getFocusedEntry()
-    if (entry?.onKeyDown) entry.onKeyDown(event)
+    if (entry?.onKeyDown) {
+      entry.onKeyDown(event)
+      return true
+    }
+    return focusedIdSignal() !== before
   }
 
   function useFocus(opts: { id?: string; onKeyDown?: (event: KeyEvent) => void; onPress?: () => void } = {}): FocusHandle {
@@ -363,8 +373,8 @@ export function getFocusedEntry(): FocusEntry | undefined {
   return resolveFocusManager().getFocusedEntry()
 }
 
-export function dispatchFocusInput(event: InputEvent): void {
-  resolveFocusManager().dispatchFocusInput(event)
+export function dispatchFocusInput(event: InputEvent): boolean {
+  return resolveFocusManager().dispatchFocusInput(event)
 }
 
 /** @public */

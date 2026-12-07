@@ -173,3 +173,25 @@ describe("focus dispatch", () => {
     expect(focusedId()).toBe(getNodeFocusId(c) ?? null)
   })
 })
+
+describe("focus dispatch handled result", () => {
+  beforeEach(() => resetFocus())
+
+  test("reports handled only when focus changed or a handler ran", () => {
+    const root = createNode("root")
+    const a = createElement("box")
+    const b = createElement("box")
+    insertNode(root, a)
+    insertNode(root, b)
+    let keys = 0
+    setProp(a, "onKeyDown", () => { keys += 1 })
+    setProp(a, "focusable", true)
+    setProp(b, "focusable", true)
+
+    expect(dispatchFocusInput({ type: "key", key: "x", char: "x", mods: { ...NO_MODS } })).toBe(true)
+    expect(keys).toBe(1)
+    expect(dispatchFocusInput(tabEvent())).toBe(true)
+    expect(dispatchFocusInput({ type: "key", key: "x", char: "x", mods: { ...NO_MODS } })).toBe(false)
+    expect(dispatchFocusInput({ type: "paste", text: "hi" })).toBe(false)
+  })
+})
