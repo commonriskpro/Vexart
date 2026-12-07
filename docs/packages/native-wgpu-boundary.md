@@ -209,17 +209,17 @@ pub unsafe extern "C" fn vexart_font_measure(text_ptr: *const u8, text_len: u32,
 ### 5.6 Kitty Presentation & Transport (13 Functions)
 ```rust
 pub unsafe extern "C" fn vexart_kitty_emit_frame_with_stats(ctx: u64, target: u64, image_id: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_layer(ctx: u64, image_id: u32, rgba_ptr: *const u8, rgba_len: u32, layer_ptr: *const u32, layer_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_layer_target(ctx: u64, target: u64, image_id: u32, layer_ptr: *const u32, layer_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_region_target(ctx: u64, target: u64, image_id: u32, region_ptr: *const u32, region_len: u32, stats_out: *mut u32) -> i32
+pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_owned(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
+pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_ring(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
 pub unsafe extern "C" fn vexart_kitty_delete_layer(ctx: u64, image_id: u32, stats_out: *mut u32) -> i32
 pub extern "C" fn vexart_kitty_set_transport(ctx: u64, mode: u32) -> i32
 pub unsafe extern "C" fn vexart_kitty_shm_prepare(name_ptr: *const u8, name_len: u32, data_ptr: *const u8, data_len: u32, mode: u32, out_handle: *mut u64) -> i32
 pub extern "C" fn vexart_kitty_shm_release(handle: u64, unlink_flag: u32) -> i32
 pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_frame(ctx: u64, target: u64, params_ptr: *const u8, params_len: u32, out_handle: *mut u64, stats_out: *mut u32) -> i32
+pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_ring(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
 pub extern "C" fn vexart_kitty_shm_is_consumed(handle: u64) -> i32
+pub extern "C" fn vexart_kitty_shm_is_drained() -> i32
 pub extern "C" fn vexart_kitty_shm_cleanup_all() -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_placeholder_frame(ctx: u64, target: u64, image_id: u32, cols: u32, rows: u32, stats_out: *mut u32) -> i32
 pub extern "C" fn vexart_kitty_delete_placeholder(ctx: u64, image_id: u32) -> i32
 ```
 
@@ -260,13 +260,7 @@ Vexart outputs graphics through four specialized transport channels:
   - Subsequent chunks: `\x1b_Gm=1;{chunk}\x1b\\`
   - Final chunk: `\x1b_Gm=0;{chunk}\x1b\\`
 
-### 6.2 Temporary File Transport (`t=f`)
-Used on legacy terminals or local file workflows:
-- Pixels are written to a temporary binary file in `/tmp/`.
-- Path is base64-encoded and sent via Kitty control code `\x1b_Ga=T,f=32,s={w},v={h},t=f;{base64_path}\x1b\\`.
-- **Graceful Degradation**: If file creation fails (disk full, permissions), the transport manager automatically degrades to direct base64 transport (`t=d`) without frame loss.
-
-### 6.3 POSIX Shared Memory Transport (`t=s`)
+### 6.2 POSIX Shared Memory Transport (`t=s`)
 Highest throughput transport on Linux/macOS:
 - **Ring Buffer (`SHM_RING_SLOTS = 3`)**: Pre-allocates a fixed pool of 3 reusable POSIX SHM slots.
 - **Naming Pattern**: Formats names as `/vx-{pid:x}-s{slot:x}-g{gen:x}` to stay well below the POSIX 31-character limit and guarantee monotonic generational isolation across frames.
@@ -274,7 +268,7 @@ Highest throughput transport on Linux/macOS:
 - The terminal reads pixels directly from RAM via kernel zero-copy.
 - **Panic Cleanup**: Registers a global emergency unwinding hook that invokes `cleanup_all()` on the ring buffer to unlink all active shared memory segments upon unexpected crashes.
 
-### 6.4 Tmux Unicode Placeholder Transport & Double-Buffering
+### 6.3 Tmux Unicode Placeholder Transport & Double-Buffering
 Enables full-resolution graphics inside tmux 3.4+:
 1. **DCS Passthrough**: Graphics control APCs are wrapped inside tmux device control strings: `\x1bPtmux;\x1b\x1b_G...;\x1b\x1b\\\x1b\\`.
 2. **Double-Buffering (`a=f` / `a=a`)**: Frame image buffers are preloaded with `a=f` (frame upload) and committed synchronously via placement actions (`a=a`), eliminating display flicker during redraws.

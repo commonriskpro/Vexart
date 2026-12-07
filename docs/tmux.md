@@ -166,8 +166,8 @@ the first frame.
 | Flexily layout and hit-testing | Same TypeScript ownership | Pane geometry comes from CSI `14t`/`16t`, not the outer window. |
 | Keyboard, mouse, focus, paste | Fragmentation-safe parser; focused input fixture PASS; negative rejects 9/9 markers in buffer copies | tmux options, key tables, and terminfo can consume or reshape events. Physical input smoke remains pending. |
 | Frame presentation | Native Rust/WGPU composition | One complete frame through local SHM is the approved tmux target; one DCS wrapper per Kitty APC. |
-| SHM transport | Approved target; synthetic tmux-PTY PASS; qualitative Kitty review PASS; Ghostty/pixel-exact/FPS pending | One attached client across the tmux server; local ownership is released after `is_consumed`, error, or timeout. No automatic direct/file fallback. |
-| Direct/file transport | Direct is a prior comparison baseline; file is not a tmux route | The approved tmux route does not fall back automatically when SHM is unavailable. |
+| SHM transport | Approved target; synthetic tmux-PTY PASS; qualitative Kitty review PASS; Ghostty/pixel-exact/FPS pending | One attached client across the tmux server; local ownership is released after `is_consumed`, error, or timeout. No automatic direct fallback. |
+| Direct transport | Direct is a prior comparison baseline | The approved tmux route does not fall back automatically when SHM is unavailable. |
 | Kitty `a=f` animation updates | Not used by the current Vexart tmux route | Ghostty 1.3.1 reports the action unimplemented; changed frames are retransmitted in full. |
 | Placeholder grid | Supported within protocol bound | 1–297 rows × 1–297 columns; larger grids are rejected. |
 | Scroll/drag interaction | Automated SGR click/drag capture and wheel state in `scripts/visual-test/tmux-interaction.test.tsx`; physical pending | `primitives-scroll` remains differential-only; physical redraw/scroll alignment is not claimed. |
@@ -351,7 +351,7 @@ comparison, and exhaustive interaction/lifecycle coverage.
 - **`allow-passthrough` is off, `on`, or unknown**: apply the required line above,
   source/restart the tmux server or session as appropriate, then restart Vexart.
 - **SHM probe or lifecycle fails**: treat the tmux route as unavailable; Vexart
-  does not silently fall back to direct/file transport. Capture the diagnostic
+  does not silently fall back to direct transport. Capture the diagnostic
   and stop/restart after correcting the user-owned setup.
 - **Unknown parent terminal**: run the diagnostics inside the pane. A
   `screen-*`/`tmux-*` `TERM` is expected; the inherited outer identity must also
