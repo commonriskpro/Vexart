@@ -42,19 +42,6 @@ use crate::types::NativePresentationStats;
 static OWNED_IMAGES: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Debug, Default)]
-struct EmitOutcome {
-    rc: i32,
-    kitty_bytes: u64,
-    readback_us: u64,
-    encode_us: u64,
-    write_us: u64,
-    raw_bytes: u64,
-    payload_bytes: u64,
-    compress_us: u64,
-    compressed: bool,
-}
-
-#[derive(Debug, Default)]
 struct ShmEmitOutcome {
     rc: i32,
     handle: u64,
@@ -129,80 +116,6 @@ fn parse_shm_params(params: *const u32, params_len: u32) -> Result<ShmPlaceholde
         rows,
         emit_grid: emit_grid != 0,
     })
-}
-
-fn emit_readback(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    image_id: u32,
-    cols: u32,
-    rows: u32,
-    expected_len: usize,
-    readback_us: u64,
-) -> EmitOutcome {
-    if rgba.len() != expected_len {
-        let message = format!(
-            "placeholder readback length {} does not match target RGBA size {expected_len}",
-            rgba.len()
-        );
-        set_last_error(message);
-        return EmitOutcome {
-            rc: ERR_KITTY_TRANSPORT,
-            readback_us,
-            raw_bytes: rgba.len() as u64,
-            ..EmitOutcome::default()
-        };
-    }
-
-    let t_encode = Instant::now();
-    let prepared = match prepare_frame(rgba, width, height, image_id, cols, rows) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            set_last_error(format!("placeholder frame encoding failed: {error}"));
-            return EmitOutcome {
-                rc: ERR_KITTY_TRANSPORT,
-                readback_us,
-                encode_us: t_encode.elapsed().as_micros() as u64,
-                raw_bytes: rgba.len() as u64,
-                ..EmitOutcome::default()
-            };
-        }
-    };
-    let encode_us = t_encode.elapsed().as_micros() as u64;
-    let t_write = Instant::now();
-    let write_result = write_to_stdout(&prepared.output);
-    let write_us = t_write.elapsed().as_micros() as u64;
-    match write_result {
-        Ok(()) => {
-            record_success(image_id);
-            EmitOutcome {
-                rc: OK,
-                kitty_bytes: prepared.output.len() as u64,
-                readback_us,
-                encode_us,
-                write_us,
-                raw_bytes: prepared.raw_bytes,
-                payload_bytes: prepared.payload_bytes,
-                compress_us: prepared.compress_us,
-                compressed: true,
-            }
-        }
-        Err(error) => {
-            set_last_error(format!("placeholder stdout write failed: {error}"));
-            EmitOutcome {
-                rc: ERR_KITTY_TRANSPORT,
-                readback_us,
-                encode_us,
-                write_us,
-                raw_bytes: prepared.raw_bytes,
-                payload_bytes: prepared.payload_bytes,
-                compress_us: prepared.compress_us,
-                compressed: true,
-                ..EmitOutcome::default()
-            }
-        }
-    }
 }
 
 fn emit_shm_readback(
@@ -327,35 +240,6 @@ fn emit_shm_readback(
     }
 }
 
-fn write_stats(stats_out: *mut NativePresentationStats, outcome: &EmitOutcome, total_us: u64) {
-    if stats_out.is_null() {
-        return;
-    }
-    // SAFETY: the FFI contract requires stats_out to point to writable storage
-    // when non-null. The caller is wrapped in ffi_guard for panic safety.
-    unsafe {
-        let stats = &mut *stats_out;
-        stats.version = NativePresentationStats::VERSION;
-        stats.mode = NativePresentationStats::MODE_FINAL_FRAME;
-        stats.rgba_bytes_read = 0;
-        stats.kitty_bytes_emitted = outcome.kitty_bytes;
-        stats.readback_us = outcome.readback_us;
-        stats.encode_us = outcome.encode_us;
-        stats.write_us = outcome.write_us;
-        stats.total_us = total_us;
-        stats.transport = NativePresentationStats::TRANSPORT_DIRECT;
-        stats.flags =
-            NativePresentationStats::FLAG_NATIVE_USED | NativePresentationStats::FLAG_VALID;
-        stats.compress_us = outcome.compress_us;
-        stats.shm_prepare_us = 0;
-        stats.raw_bytes = outcome.raw_bytes;
-        stats.payload_bytes = outcome.payload_bytes;
-        if outcome.compressed {
-            stats.flags |= NativePresentationStats::FLAG_COMPRESSED;
-        }
-    }
-}
-
 fn write_shm_stats(
     stats_out: *mut NativePresentationStats,
     outcome: &ShmEmitOutcome,
@@ -386,72 +270,6 @@ fn write_shm_stats(
         stats.raw_bytes = outcome.raw_bytes;
         stats.payload_bytes = outcome.payload_bytes;
     }
-}
-
-/// Emit one complete GPU target as a tmux-safe Kitty Unicode-placeholder frame.
-///
-/// `cols` and `rows` are cell dimensions, each in the inclusive range 1..=297
-/// dictated by Kitty's official row/column diacritic table. Pixel dimensions
-/// are read from the target and must be non-zero and fit a `usize` RGBA buffer.
-/// Every invocation retransmits the full frame (Ghostty 1.3.1 does not support
-/// Kitty animation). The TypeScript render loop suppresses no-damage calls;
-/// this stateless path recreates the image and grid whenever the caller
-/// requests a repaint, including after resume.
-///
-/// # Safety
-/// `stats_out` must point to writable `NativePresentationStats` storage or be
-/// null. The target is owned by the supplied paint context.
-pub unsafe fn emit_placeholder_frame(
-    pctx: &mut PaintContext,
-    target: u64,
-    image_id: u32,
-    cols: u32,
-    rows: u32,
-    stats_out: *mut NativePresentationStats,
-) -> i32 {
-    let total_start = Instant::now();
-    if image_id == 0 {
-        set_last_error("placeholder image id must be non-zero");
-        return ERR_INVALID_ARG;
-    }
-    let (width, height) = match resolve_target_dims(pctx, target) {
-        Some(dimensions) => dimensions,
-        None => {
-            set_last_error(format!("placeholder: invalid target handle {target}"));
-            return ERR_KITTY_TRANSPORT;
-        }
-    };
-    let expected_len = match validate_dimensions(width, height, cols, rows) {
-        Ok(length) => length,
-        Err(error) => {
-            set_last_error(format!("placeholder: {error}"));
-            return ERR_INVALID_ARG;
-        }
-    };
-
-    let readback_start = Instant::now();
-    let outcome = do_readback_with(pctx, target, width, height, |rgba| {
-        emit_readback(
-            rgba,
-            width,
-            height,
-            image_id,
-            cols,
-            rows,
-            expected_len,
-            readback_start.elapsed().as_micros() as u64,
-        )
-    });
-    let Some(outcome) = outcome else {
-        set_last_error("placeholder: GPU readback returned no bytes");
-        return ERR_KITTY_TRANSPORT;
-    };
-    write_stats(
-        stats_out,
-        &outcome,
-        total_start.elapsed().as_micros() as u64,
-    );
-    outcome.rc
 }
 
 /// Emit a full GPU target through tmux using one Kitty POSIX-SHM upload.
