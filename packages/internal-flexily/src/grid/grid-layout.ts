@@ -11,6 +11,7 @@
 import * as C from "../constants.js"
 import { applyMinMax } from "../utils.js"
 import type { Node } from "../node-zero.js"
+import { recordOwnLayout, restoreOwnLayout } from "../layout-helpers.js"
 import { layoutNode, markSubtreeLayoutSeen } from "../layout-zero.js"
 import { measureNode } from "../layout-measure.js"
 import { applyTrackLimits } from "./grid-limits.js"
@@ -341,6 +342,7 @@ function fastGridLayout(
     flex.lastAbsY = absY + childTop
     flex.lastDir = direction
     flex.layoutValid = true
+    recordOwnLayout(child)
   }
   const flex = node.flex
   flex.lastAvailW = availableWidth
@@ -351,6 +353,7 @@ function fastGridLayout(
   flex.lastAbsY = absY
   flex.lastDir = direction
   flex.layoutValid = true
+  recordOwnLayout(node)
   node.setGridContributions([])
   markSubtreeLayoutSeen(node)
   const result: GridCalculateResult = {
@@ -646,6 +649,7 @@ function cachedGridResult(node: Node, availableWidth: number, availableHeight: n
     || !same(flex.lastOffsetX, offsetX) || !same(flex.lastOffsetY, offsetY) || !same(flex.lastAbsX, absX) || !same(flex.lastAbsY, absY) || flex.lastDir !== direction) return null
   const prior = node.getGridResult()
   if (!prior) return null
+  restoreOwnLayout(node)
   noOpCalls++
   return { error: prior.error, stats: { ...prior.stats, noOp: true } }
 }
@@ -698,6 +702,7 @@ function commit(node: Node, plan: Plan, availableWidth: number, availableHeight:
   flex.lastAbsY = absY
   flex.lastDir = direction
   flex.layoutValid = true
+  recordOwnLayout(node)
   node.setGridIntrinsicCache(plan.cache)
   node.setGridContributions(plan.contributions)
   node.setGridError(null)
@@ -741,6 +746,7 @@ export function layoutGridNode(node: Node, width: number, height: number, offset
     flex.lastAbsY = absY
     flex.lastDir = direction
     flex.layoutValid = true
+    recordOwnLayout(node)
     const result: GridCalculateResult = { error: null, stats: { intrinsicPasses: 1, cacheHit: false, noOp: false } }
     node.setGridError(null)
     node.setGridResult(result)

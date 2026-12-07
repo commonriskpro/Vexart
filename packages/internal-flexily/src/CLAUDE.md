@@ -262,7 +262,7 @@ Returns a stable `_measureResult` object (mutated in place) to avoid allocation 
 
 ### Layout Cache (Per-Node)
 
-2-entry cache (`_lc0`, `_lc1`) for sizing passes. Stores `availW, availH -> computedW, computedH`. Cleared at start of each `calculateLayout()` pass. Returns a stable `_layoutResult` object. Uses `-1` as invalidation sentinel (not `NaN`, because `Object.is(NaN, NaN)` is true and would cause false hits).
+2-entry cache (`_lc0`, `_lc1`) for sizing passes. Stores `availW, availH -> computedW, computedH`. Invalidated incrementally by `markDirty()` along the dirty chain (vexart patch: it is no longer wiped for the whole tree at the start of each pass; `getCachedLayout` also refuses dirty nodes). Returns a stable `_layoutResult` object. Uses `-1` as invalidation sentinel (not `NaN`, because `Object.is(NaN, NaN)` is true and would cause false hits).
 
 ## Caching and Dirty Tracking
 
@@ -303,7 +303,7 @@ On next call, if `layoutValid && !isDirty && same constraints`, the entire subtr
 `layoutValid` is set to `false` when:
 
 - `markDirty()` is called (style change, content change)
-- A sibling is inserted/removed (positions change)
+- NOT on sibling insert/remove: a shifted sibling gets a different `absX`/`absY` (and/or available size), which the fingerprint already compares, so a stale hit is impossible; only the parent is dirtied. (An eager O(siblings) invalidation loop used to live in `insertChildNode`/`removeChildNode`.)
 
 ### `calculateLayout()` Top-Level Skip
 

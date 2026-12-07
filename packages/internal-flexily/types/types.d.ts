@@ -124,6 +124,17 @@ export interface FlexInfo {
     layoutValid: boolean;
     /** Last direction passed to layoutNode */
     lastDir: number;
+    /**
+     * The node's OWN layout result (left/top/width/height) exactly as the last
+     * full `layoutNode` pass for this fingerprint produced it. The parent
+     * overwrites `layout.*` after the child returns (stretch / flex-distribution
+     * overrides, relative position), so `layout.*` is NOT a faithful cache of the
+     * child's own result; a fingerprint hit restores from here instead.
+     */
+    ownLeft: number;
+    ownTop: number;
+    ownWidth: number;
+    ownHeight: number;
 }
 /**
  * Computed layout result for a node.

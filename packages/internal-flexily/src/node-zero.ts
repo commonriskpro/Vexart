@@ -48,6 +48,12 @@ export class Node extends NodeStyle {
   _parent: Node | null = null
   _children: Node[] = []
   _hasGridDescendant = false
+  /** Number of children with `_gridMode || _hasGridDescendant` (see refreshGridDescendant). */
+  _gridChildCount = 0
+  /** Whether this node is currently included in its parent's `_gridChildCount`. */
+  _gridCounted = false
+  /** Last known index in `_parent._children`; verified by identity, may be stale. */
+  _siblingHint = 0
 
   // Optional Grid mode state. Grid remains an internal extension of the same
   // Node tree; Flex nodes keep their original style and cache behaviour.
@@ -86,7 +92,11 @@ export class Node extends NodeStyle {
   _m3?: MeasureEntry
 
   // Layout cache - 2-entry cache for sizing pass (availW, availH -> computedW, computedH)
-  // Cleared at start of each calculateLayout pass via resetLayoutCache()
+  // Incremental invalidation (vexart patch): entries are NOT wiped per pass.
+  // markDirty() clears them on the mutated node and every ancestor up to the
+  // first already-dirty one; getCachedLayout() never serves a dirty node. An
+  // entry is therefore valid for (same avail constraints) + (unchanged subtree)
+  // + (unchanged own style). resetLayoutCache() remains as an explicit full wipe.
   // This avoids redundant recursive layout calls during intrinsic sizing
   _lc0?: LayoutCacheEntry
   _lc1?: LayoutCacheEntry
@@ -144,6 +154,10 @@ export class Node extends NodeStyle {
     lastAbsY: NaN,
     layoutValid: false,
     lastDir: 0,
+    ownLeft: NaN,
+    ownTop: NaN,
+    ownWidth: NaN,
+    ownHeight: NaN,
   }
 
   // Dirty flags
@@ -266,7 +280,7 @@ export class Node extends NodeStyle {
     if (this._layoutMode === mode) return
     this._layoutMode = mode
     this._gridMode = mode === "grid"
-    if (this._parent) refreshGridDescendant(this._parent)
+    refreshGridDescendant(this)
     this.markDirty()
   }
 

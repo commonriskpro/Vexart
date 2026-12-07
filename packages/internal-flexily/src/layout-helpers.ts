@@ -7,6 +7,7 @@
 
 import * as C from "./constants.js"
 import type { Value } from "./types.js"
+import type { Node } from "./node-zero.js"
 import { resolveValue } from "./utils.js"
 
 // Re-export edge constants (canonical definitions in constants.ts)
@@ -157,4 +158,49 @@ export function resolveEdgeBorderValue(
     return arr[logicalSlot]!
   }
   return arr[physicalIndex]!
+}
+
+// ============================================================================
+// Own-layout cache (constraint-fingerprint reuse)
+// ============================================================================
+
+/**
+ * Record `node.layout` as the node's OWN result of the layout pass that just
+ * finished. Call at every site that sets `flex.layoutValid = true`.
+ *
+ * `node.layout.*` is not a faithful cache by itself: after the node's pass
+ * returns, its parent overwrites left/top (and width/height for stretched or
+ * flex-sized children). See `restoreOwnLayout`.
+ */
+export function recordOwnLayout(node: Node): void {
+  const flex = node.flex
+  const layout = node.layout
+  flex.ownLeft = layout.left
+  flex.ownTop = layout.top
+  flex.ownWidth = layout.width
+  flex.ownHeight = layout.height
+}
+
+/**
+ * Fingerprint-hit counterpart of `recordOwnLayout`: put back the node's own
+ * result so a reused node is indistinguishable from a freshly laid out one
+ * BEFORE its parent applies this pass's overrides. Returns true if `layout`
+ * changed (i.e. a stale parent override was undone).
+ */
+export function restoreOwnLayout(node: Node): boolean {
+  const flex = node.flex
+  const layout = node.layout
+  if (
+    layout.left === flex.ownLeft &&
+    layout.top === flex.ownTop &&
+    layout.width === flex.ownWidth &&
+    layout.height === flex.ownHeight
+  ) {
+    return false
+  }
+  layout.left = flex.ownLeft
+  layout.top = flex.ownTop
+  layout.width = flex.ownWidth
+  layout.height = flex.ownHeight
+  return true
 }
