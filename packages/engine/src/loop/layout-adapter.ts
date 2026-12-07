@@ -77,8 +77,19 @@ export function createVexartLayoutCtx() {
   let _roots: Node[] = []
   const _ownedNodes = new Set<Node>()
 
-  /** Find an error on this retained root or any nested Grid node. */
+  /**
+   * Find an error on this retained root or any nested Grid node.
+   *
+   * Only Grid-mode nodes carry a Grid result, so the walk descends solely into
+   * children that are Grid nodes or contain one (Flexily maintains
+   * `hasGridDescendant()` on every insert, remove and layout-mode change). A
+   * subtree without Grid cannot hold an error, so skipping it never changes
+   * which error is found first; the cost is proportional to the Grid-bearing
+   * paths of the tree rather than to its node count (a tree without any Grid
+   * is O(1)).
+   */
   function findGridError(root: Node): GridLayoutError | null {
+    if (!root.isGridMode() && !root.hasGridDescendant()) return null
     _gridErrorStack.length = 0
     _gridErrorStack.push(root)
     while (_gridErrorStack.length > 0) {
@@ -94,9 +105,12 @@ export function createVexartLayoutCtx() {
           return error
         }
       }
+      if (!node.hasGridDescendant()) continue
       for (let index = 0; index < node.getChildCount(); index++) {
         const child = node.getChild(index)
-        if (child && child.style.display !== DISPLAY_NONE) _gridErrorStack.push(child)
+        if (child && child.style.display !== DISPLAY_NONE && (child.isGridMode() || child.hasGridDescendant())) {
+          _gridErrorStack.push(child)
+        }
       }
     }
     return null
