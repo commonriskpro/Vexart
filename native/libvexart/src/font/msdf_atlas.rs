@@ -9,6 +9,7 @@
 // median3(RGB) + smoothstep + fwidth().
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use fdsm::bezier::scanline::FillRule;
@@ -227,9 +228,17 @@ struct GlyphKey {
     codepoint: u32,
 }
 
+/// Source of process-unique atlas ids (0 is never issued).
+static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Dynamic MSDF atlas manager.
 /// Generates MSDF glyphs on-demand and packs them into atlas pages.
 pub struct MsdfAtlasManager {
+    /// Process-unique identity of this manager. Within one manager the atlas is
+    /// append-only (entries never move or disappear), so anything that caches
+    /// page/col/row coordinates stays valid until the id changes, i.e. until
+    /// the manager is replaced.
+    id: u64,
     /// Atlas pages (GPU textures uploaded incrementally).
     pub pages: Vec<AtlasPage>,
     /// Glyph lookup: (font_hash, codepoint) → MsdfGlyphEntry.
@@ -239,9 +248,15 @@ pub struct MsdfAtlasManager {
 impl MsdfAtlasManager {
     pub fn new() -> Self {
         Self {
+            id: NEXT_ATLAS_ID.fetch_add(1, Ordering::Relaxed),
             pages: vec![AtlasPage::new()],
             glyphs: HashMap::new(),
         }
+    }
+
+    /// Identity of this atlas instance (see the `id` field).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Get or generate the MSDF glyph entry for a codepoint.

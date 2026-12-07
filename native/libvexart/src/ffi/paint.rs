@@ -147,8 +147,6 @@ pub unsafe extern "C" fn vexart_font_render_batch(
     stats_out: *mut u32,
 ) -> i32 {
     ffi_guard!({
-        use font::msdf_atlas::MsdfGlyphEntry;
-
         const BATCH_MAGIC: u32 = 0x56585458; // 'VXTX'
         const BATCH_VERSION: u32 = 1;
 
@@ -204,6 +202,8 @@ pub unsafe extern "C" fn vexart_font_render_batch(
         let target_h = if target_h <= 0.0 { 1080.0 } else { target_h };
 
         let mut atlas_mgr = lock_or_recover(&SHARED_MSDF_ATLAS);
+        // Entries built against a replaced atlas hold stale slots: drop them.
+        font_system.text_runs.bind_atlas(atlas_mgr.id());
 
         struct CachedFace {
             family: String,
@@ -305,75 +305,31 @@ pub unsafe extern "C" fn vexart_font_render_batch(
             let color_b = ((color_rgba >> 8) & 0xFF) as f32 / 255.0;
             let color_a = (color_rgba & 0xFF) as f32 / 255.0;
 
-            let scale = font_size / face.units_per_em.max(1.0);
-            let ascender = face.ascender;
-
-            let text_layout = font::layout::layout_text(
+            // Layout + glyph resolution is memoised in layout space; position,
+            // colour and target size are applied by `emit`. A hit needs no
+            // atlas work: the atlas is append-only within `atlas_mgr.id()`, so
+            // every glyph a cached run references already exists.
+            let params = font::text_run_cache::RunParams {
                 text,
-                &face.data,
-                face.face_index,
+                face_data: &face.data,
+                face_index: face.face_index,
+                units_per_em: face.units_per_em,
+                ascender: face.ascender,
                 font_size,
                 line_height,
                 max_width,
-            );
+                weight,
+                italic,
+            };
+            let color = [color_r, color_g, color_b, color_a];
 
-            for (line_idx, line) in text_layout.lines.iter().enumerate() {
-                let baseline_y = (y + line_idx as f32 * line_height + ascender * scale).round();
-                let mut pen_x = x;
-
-                for ch in line.text.chars() {
-                    let entry: Option<MsdfGlyphEntry> =
-                        atlas_mgr.get_or_generate(&face.data, face.face_index, ch);
-
-                    let (entry, _) = if entry.is_some() {
-                        (entry, false)
-                    } else {
-                        let fallback_face = font_system.find_face_for_codepoint(ch, weight, italic);
-                        if let Some(fb) = fallback_face {
-                            (atlas_mgr.get_or_generate(&fb.data, fb.face_index, ch), true)
-                        } else {
-                            (None, false)
-                        }
-                    };
-
-                    let entry = match entry {
-                        Some(e) => e,
-                        None => {
-                            pen_x += font_size * 0.5;
-                            continue;
-                        }
-                    };
-
-                    let advance = entry.advance * scale;
-
-                    if entry.bbox_w > 0.0 && entry.bbox_h > 0.0 {
-                        let glyph_w = entry.quad_w(scale);
-                        let glyph_h = entry.quad_h(scale);
-                        let glyph_x = pen_x + entry.quad_offset_x(scale);
-                        let glyph_y = baseline_y + entry.quad_offset_y(scale);
-
-                        instances.push(paint::instances::MsdfGlyphInstance {
-                            x: (glyph_x / target_w) * 2.0 - 1.0,
-                            y: 1.0 - (glyph_y / target_h) * 2.0,
-                            w: (glyph_w / target_w) * 2.0,
-                            h: -((glyph_h / target_h) * 2.0),
-                            uv_x: entry.uv_x(),
-                            uv_y: entry.uv_y(),
-                            uv_w: entry.uv_w(),
-                            uv_h: entry.uv_h(),
-                            color_r,
-                            color_g,
-                            color_b,
-                            color_a,
-                            atlas_id: (entry.page as u32) + 2,
-                            msdf_flag: 1,
-                            _pad1: 0,
-                            _pad2: 0,
-                        });
-                    }
-                    pen_x += advance;
-                }
+            if let Some(run) = font_system.text_runs.get(&params) {
+                run.emit(x, y, target_w, target_h, color, &mut instances);
+                continue;
             }
+            let run = font::text_run_cache::build_run(&mut font_system, &mut atlas_mgr, &params);
+            run.emit(x, y, target_w, target_h, color, &mut instances);
+            font_system.text_runs.insert(&params, run);
         }
 
         let page_size = atlas_mgr.page_size();

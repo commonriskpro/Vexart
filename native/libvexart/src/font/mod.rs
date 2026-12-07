@@ -6,3 +6,4 @@
 pub mod layout;
 pub mod msdf_atlas;
 pub mod system;
+pub mod text_run_cache;

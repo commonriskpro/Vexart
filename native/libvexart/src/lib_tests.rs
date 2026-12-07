@@ -1,7 +1,7 @@
 use super::*;
 use crate::ffi::panic::ERR_INVALID_HANDLE;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn test_context_destroy_cleans_all_registries() {
