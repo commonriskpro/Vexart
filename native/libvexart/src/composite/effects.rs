@@ -67,6 +67,7 @@ pub(crate) fn register_effect_output(
     handle
 }
 
+#[cfg(test)]
 pub(crate) fn remove_temp_image(pctx: &mut PaintContext, handle: u64) {
     if let Some(img) = pctx.images.remove(&handle) {
         let size = img.texture.size();
@@ -91,237 +92,241 @@ pub(crate) fn remove_temp_image(pctx: &mut PaintContext, handle: u64) {
     }
 }
 
-pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius: f32) -> Result<u64, i32> {
-    let (src_w, src_h) = source_image_size(pctx, image)?;
-    let (mid_texture, mid_view) =
-        create_effect_destination(pctx, "vexart-blur-horizontal", src_w, src_h);
-    let (dst_texture, dst_view) =
-        create_effect_destination(pctx, "vexart-blur-vertical", src_w, src_h);
+/// Parameters of the 7-op color filter pass, already NaN-resolved.
+#[derive(Clone, Copy)]
+pub(crate) struct ColorFilterParams {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturate: f32,
+    pub grayscale: f32,
+    pub invert: f32,
+    pub sepia: f32,
+    pub hue_rotate_deg: f32,
+}
 
-    let horizontal = BackdropBlurInstance {
+fn create_image_bind_group(
+    pctx: &PaintContext,
+    label: &'static str,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    pctx.wgpu
+        .device
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pctx.wgpu.image_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&pctx.wgpu.cached_sampler),
+                },
+            ],
+        })
+}
+
+/// Begin a full-target pass that clears to transparent and draws one
+/// full-NDC instance. Every effect pass overwrites its whole destination, so a
+/// pooled (previously used) texture never exposes stale texels.
+fn begin_effect_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &'static str,
+    view: &'e wgpu::TextureView,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Render `[blur H -> blur V] -> [color filter]` for `image` with ONE command
+/// encoder and ONE `queue.submit`, returning the new image handle.
+///
+/// The passes, their order, targets, clear ops and instance data are the same
+/// as running the stages separately; only the intermediate submit, the
+/// temporary image record for the blur result and its handle are gone.
+/// The horizontal intermediate is last read by the vertical pass, so when a
+/// color filter follows, its output reuses that texture (matching the pool
+/// state the separate-stage path produced).
+pub(crate) fn render_effect_chain(
+    pctx: &mut PaintContext,
+    image: u64,
+    blur_radius: Option<f32>,
+    color: Option<ColorFilterParams>,
+) -> Result<u64, i32> {
+    let (src_w, src_h) = source_image_size(pctx, image)?;
+    let current_frame = crate::current_frame();
+
+    // Allocate every instance slot before writing any of them: a vertex
+    // buffer growth during a later allocation must not orphan earlier writes.
+    let blur_inst = blur_radius.map(|blur_radius| {
+        let horizontal = BackdropBlurInstance {
+            x: -1.0,
+            y: -1.0,
+            w: 2.0,
+            h: 2.0,
+            blur_radius,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
+        };
+        let vertical = BackdropBlurInstance {
+            _pad0: 1.0,
+            ..horizontal
+        };
+        (horizontal, vertical)
+    });
+    let filter_inst = color.map(|c| BackdropFilterInstance {
         x: -1.0,
         y: -1.0,
         w: 2.0,
         h: 2.0,
-        blur_radius,
-        _pad0: 0.0,
-        _pad1: 0.0,
-        _pad2: 0.0,
-    };
-    let vertical = BackdropBlurInstance {
-        _pad0: 1.0,
-        ..horizontal
-    };
-
-    let h_bytes = bytes_of(&horizontal);
-    let h_offset = pctx.alloc_vertex_space(h_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, h_offset as u64, h_bytes);
-
-    let v_bytes = bytes_of(&vertical);
-    let v_offset = pctx.alloc_vertex_space(v_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, v_offset as u64, v_bytes);
-
-    let Some(src_img) = pctx.images.get(&image) else {
-        return Err(ERR_INVALID_HANDLE);
-    };
-    let source_bind_group = pctx
-        .wgpu
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vexart-blur-source-bind-group"),
-            layout: &pctx.wgpu.image_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src_img.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pctx.wgpu.cached_sampler),
-                },
-            ],
-        });
-    let mid_bind_group = pctx
-        .wgpu
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vexart-blur-horizontal-bind-group"),
-            layout: &pctx.wgpu.image_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&mid_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pctx.wgpu.cached_sampler),
-                },
-            ],
-        });
+        brightness: c.brightness,
+        contrast: c.contrast,
+        saturate: c.saturate,
+        grayscale: c.grayscale,
+        invert: c.invert,
+        sepia: c.sepia,
+        hue_rotate_deg: c.hue_rotate_deg,
+        _pad: 0.0,
+    });
+    let h_slot = blur_inst.map(|_| {
+        let h_off = pctx.alloc_vertex_space(std::mem::size_of::<BackdropBlurInstance>());
+        let v_off = pctx.alloc_vertex_space(std::mem::size_of::<BackdropBlurInstance>());
+        (h_off, v_off)
+    });
+    let f_slot =
+        filter_inst.map(|_| pctx.alloc_vertex_space(std::mem::size_of::<BackdropFilterInstance>()));
+    if let (Some((h_off, v_off)), Some((h, v))) = (h_slot, blur_inst) {
+        pctx.wgpu
+            .queue
+            .write_buffer(&pctx.vertex_buffer, h_off as u64, bytes_of(&h));
+        pctx.wgpu
+            .queue
+            .write_buffer(&pctx.vertex_buffer, v_off as u64, bytes_of(&v));
+    }
+    if let (Some(f_off), Some(f)) = (f_slot, filter_inst) {
+        pctx.wgpu
+            .queue
+            .write_buffer(&pctx.vertex_buffer, f_off as u64, bytes_of(&f));
+    }
 
     let mut encoder = pctx
         .wgpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vexart-blur-encoder"),
+            label: Some("vexart-effect-chain-encoder"),
         });
 
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-blur-horizontal-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &mid_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(h_offset as u64..(h_offset + h_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, &source_bind_group, &[]);
-        pass.draw(0..6, 0..1);
+    // Stage 1: separable blur. Produces `blur_out` (texture, view) and the
+    // spare horizontal intermediate.
+    let mut blur_out: Option<(wgpu::Texture, wgpu::TextureView)> = None;
+    let mut spare: Option<(wgpu::Texture, wgpu::TextureView)> = None;
+    if let Some((h_off, v_off)) = h_slot {
+        let (mid_texture, mid_view) =
+            create_effect_destination(pctx, "vexart-blur-horizontal", src_w, src_h);
+        let (dst_texture, dst_view) =
+            create_effect_destination(pctx, "vexart-blur-vertical", src_w, src_h);
+        let size = std::mem::size_of::<BackdropBlurInstance>();
+        let source_bind_group = {
+            let src_img = pctx.images.get(&image).ok_or(ERR_INVALID_HANDLE)?;
+            create_image_bind_group(pctx, "vexart-blur-source-bind-group", &src_img.view)
+        };
+        let mid_bind_group =
+            create_image_bind_group(pctx, "vexart-blur-horizontal-bind-group", &mid_view);
+        {
+            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-horizontal-pass", &mid_view);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
+            pass.set_vertex_buffer(
+                0,
+                pctx.vertex_buffer.slice(h_off as u64..(h_off + size) as u64),
+            );
+            pass.set_bind_group(0, &source_bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        {
+            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-vertical-pass", &dst_view);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
+            pass.set_vertex_buffer(
+                0,
+                pctx.vertex_buffer.slice(v_off as u64..(v_off + size) as u64),
+            );
+            pass.set_bind_group(0, &mid_bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        spare = Some((mid_texture, mid_view));
+        blur_out = Some((dst_texture, dst_view));
     }
 
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-blur-vertical-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(v_offset as u64..(v_offset + v_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, &mid_bind_group, &[]);
-        pass.draw(0..6, 0..1);
+    // Stage 2: color filter, reading either the blur result or the source.
+    let result: (wgpu::Texture, wgpu::TextureView);
+    let mut finished_blur: Option<(wgpu::Texture, wgpu::TextureView)> = None;
+    if let Some(f_off) = f_slot {
+        let (out_texture, out_view) = match spare.take() {
+            Some(reuse) => reuse,
+            None => create_effect_destination(pctx, "vexart-filter-dst", src_w, src_h),
+        };
+        let size = std::mem::size_of::<BackdropFilterInstance>();
+        let blur_read_bg = blur_out
+            .as_ref()
+            .map(|(_, v)| create_image_bind_group(pctx, "vexart-filter-source-bind-group", v));
+        {
+            let src_bg: &wgpu::BindGroup = match blur_read_bg.as_ref() {
+                Some(bg) => bg,
+                None => &pctx.images.get(&image).ok_or(ERR_INVALID_HANDLE)?.bind_group,
+            };
+            let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-pass", &out_view);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter);
+            pass.set_vertex_buffer(
+                0,
+                pctx.vertex_buffer.slice(f_off as u64..(f_off + size) as u64),
+            );
+            pass.set_bind_group(0, src_bg, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        finished_blur = blur_out.take();
+        result = (out_texture, out_view);
+    } else {
+        result = blur_out.take().ok_or(ERR_INVALID_ARG)?;
     }
 
     pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
-    drop(mid_bind_group);
-    let current_frame = crate::current_frame();
-    pctx.texture_pool
-        .release(mid_texture, mid_view, src_w, src_h, current_frame);
+
+    if let Some((tex, view)) = spare {
+        pctx.texture_pool
+            .release(tex, view, src_w, src_h, current_frame);
+    }
+    if let Some((tex, view)) = finished_blur {
+        // The blur result was only an input of the filter pass.
+        pctx.texture_pool
+            .release(tex, view, src_w, src_h, current_frame);
+    }
+    let (texture, view) = result;
     Ok(register_effect_output(
         pctx,
-        "vexart-blur-bind-group",
-        dst_texture,
-        dst_view,
+        "vexart-effect-chain-bind-group",
+        texture,
+        view,
     ))
 }
 
-pub(crate) fn render_color_filter_image(
-    pctx: &mut PaintContext,
-    image: u64,
-    brightness: f32,
-    contrast: f32,
-    saturate: f32,
-    grayscale: f32,
-    invert: f32,
-    sepia: f32,
-    hue_rotate_deg: f32,
-) -> Result<u64, i32> {
-    let (src_w, src_h) = source_image_size(pctx, image)?;
-    let (dst_texture, dst_view) =
-        create_effect_destination(pctx, "vexart-filter-dst", src_w, src_h);
-
-    let instance = BackdropFilterInstance {
-        x: -1.0,
-        y: -1.0,
-        w: 2.0,
-        h: 2.0,
-        brightness,
-        contrast,
-        saturate,
-        grayscale,
-        invert,
-        sepia,
-        hue_rotate_deg,
-        _pad: 0.0,
-    };
-
-    let instance_bytes = bytes_of(&instance);
-    let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
-
-    let Some(src_img) = pctx.images.get(&image) else {
-        return Err(ERR_INVALID_HANDLE);
-    };
-    let src_bg_ptr: *const wgpu::BindGroup = &src_img.bind_group as *const wgpu::BindGroup;
-
-    let mut encoder = pctx
-        .wgpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vexart-filter-encoder"),
-        });
-
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-filter-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter);
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, unsafe { &*src_bg_ptr }, &[]);
-        pass.draw(0..6, 0..1);
-    }
-
-    pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
-    Ok(register_effect_output(
-        pctx,
-        "vexart-filter-bind-group",
-        dst_texture,
-        dst_view,
-    ))
+#[cfg(test)]
+pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius: f32) -> Result<u64, i32> {
+    render_effect_chain(pctx, image, Some(blur_radius), None)
 }
 
 /// Apply backdrop blur + color filter chain to an image, producing a new image handle.
@@ -404,47 +409,24 @@ pub fn image_filter_backdrop(
         return ERR_INVALID_HANDLE;
     }
 
-    let mut current_image = image;
-    let mut blur_image = None;
-
-    if has_blur {
-        let handle = match render_blur_image(pctx, current_image, blur) {
-            Ok(handle) => handle,
-            Err(code) => return code,
-        };
-        current_image = handle;
-        blur_image = Some(handle);
-    }
-
-    if has_color {
-        let filtered = match render_color_filter_image(
-            pctx,
-            current_image,
-            brightness,
-            contrast,
-            saturate,
-            grayscale,
-            invert,
-            sepia,
-            hue_rotate_deg,
-        ) {
-            Ok(handle) => handle,
-            Err(code) => {
-                if let Some(handle) = blur_image {
-                    remove_temp_image(pctx, handle);
-                }
-                return code;
-            }
-        };
-        if let Some(handle) = blur_image {
-            remove_temp_image(pctx, handle);
-        }
-        current_image = filtered;
-    }
-
-    if current_image == image {
+    if !has_blur && !has_color {
         return ERR_INVALID_ARG;
     }
+
+    // Blur (if any) then color filter (if any), recorded into one encoder.
+    let color = has_color.then_some(ColorFilterParams {
+        brightness,
+        contrast,
+        saturate,
+        grayscale,
+        invert,
+        sepia,
+        hue_rotate_deg,
+    });
+    let current_image = match render_effect_chain(pctx, image, has_blur.then_some(blur), color) {
+        Ok(handle) => handle,
+        Err(code) => return code,
+    };
 
     unsafe { *out_image = current_image };
     OK

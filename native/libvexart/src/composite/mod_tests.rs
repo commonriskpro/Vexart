@@ -508,6 +508,112 @@ fn test_blur_intermediate_texture_pooled() {
     assert_eq!(pctx.texture_pool.available_count(), 2);
 }
 
+/// Fill a target with a non-uniform pattern by compositing an uploaded image.
+fn fill_pattern_target(pctx: &mut PaintContext, w: u32, h: u32) -> u64 {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = (x * 255 / w.max(1)) as u8;
+            rgba[i + 1] = (y * 255 / h.max(1)) as u8;
+            rgba[i + 2] = ((x * 7 + y * 13) % 256) as u8;
+            rgba[i + 3] = if (x / 4 + y / 4) % 5 == 0 { 120 } else { 255 };
+        }
+    }
+    let img = crate::paint::alloc_image_handle();
+    assert!(crate::upload_image_record(pctx, img, &rgba, w, h));
+    let mut target = 0u64;
+    assert_eq!(target_create(pctx, w, h, &mut target), OK);
+    assert_eq!(target_begin_layer(pctx, target, 0, 0), OK);
+    assert_eq!(
+        composite_render_image_layer(pctx, target, img, 0.0, 0.0, w as f32, h as f32, 0, 0),
+        OK
+    );
+    assert_eq!(target_end_layer(pctx, target), OK);
+    target
+}
+
+/// Composite `image` onto a fresh `w`x`h` target and read it back.
+fn image_pixels(pctx: &mut PaintContext, image: u64, w: u32, h: u32) -> Vec<u8> {
+    let mut out_target = 0u64;
+    assert_eq!(target_create(pctx, w, h, &mut out_target), OK);
+    assert_eq!(target_begin_layer(pctx, out_target, 0, 0), OK);
+    assert_eq!(
+        composite_render_image_layer(pctx, out_target, image, 0.0, 0.0, w as f32, h as f32, 0, 0),
+        OK
+    );
+    assert_eq!(target_end_layer(pctx, out_target), OK);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut stats = FrameStats::default();
+    assert_eq!(
+        readback_rgba(pctx, out_target, buf.as_mut_ptr(), buf.len() as u32, &mut stats),
+        OK
+    );
+    assert_eq!(target_destroy(pctx, out_target), OK);
+    buf
+}
+
+/// Copy a region and run blur + color filter on it; return the result pixels.
+fn backdrop_chain_pixels(pctx: &mut PaintContext, target: u64, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut copied = 0u64;
+    assert_eq!(copy_region_to_image(pctx, target, x, y, w, h, &mut copied), OK);
+    // blur, brightness, contrast, saturate, grayscale, invert, sepia, hue
+    let params: [f32; 8] = [6.0, 130.0, 120.0, 150.0, 20.0, 10.0, 15.0, 40.0];
+    let mut filtered = 0u64;
+    assert_eq!(
+        image_filter_backdrop(pctx, copied, params.as_ptr() as *const u8, 32, &mut filtered),
+        OK
+    );
+    image_pixels(pctx, filtered, w.min(64 - x), h.min(64 - y))
+}
+
+/// The region copy texture comes from the pool, and a recycled (stale) pooled
+/// texture of the same size must not change the result of copy + blur + filter.
+#[test]
+fn test_backdrop_chain_ignores_stale_pooled_texels() {
+    let mut fresh = PaintContext::new();
+    let t_fresh = fill_pattern_target(&mut fresh, 64, 64);
+    let expected = backdrop_chain_pixels(&mut fresh, t_fresh, 40, 40, 40, 30);
+
+    let mut dirty = PaintContext::new();
+    let t_dirty = fill_pattern_target(&mut dirty, 64, 64);
+    // Seed the pool with garbage-filled textures of every size the chain uses
+    // (copy region is clamped to 24x24; effect intermediates share that size).
+    let current_frame = crate::current_frame();
+    let mut seeded = Vec::new();
+    for _ in 0..4 {
+        let (tex, view) = dirty
+            .texture_pool
+            .acquire(&dirty.wgpu.device, 24, 24, current_frame);
+        let garbage: Vec<u8> = (0..24 * 24 * 4).map(|i| (i * 31 % 251) as u8).collect();
+        dirty.wgpu.queue.write_texture(
+            tex.as_image_copy(),
+            &garbage,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(24 * 4),
+                rows_per_image: Some(24),
+            },
+            wgpu::Extent3d { width: 24, height: 24, depth_or_array_layers: 1 },
+        );
+        seeded.push((tex, view));
+    }
+    for (tex, view) in seeded {
+        dirty.texture_pool.release(tex, view, 24, 24, current_frame);
+    }
+    assert_eq!(dirty.texture_pool.count_for_key(24, 24), 4);
+    let mut probe = 0u64;
+    assert_eq!(copy_region_to_image(&mut dirty, t_dirty, 40, 40, 40, 30, &mut probe), OK);
+    assert_eq!(
+        dirty.texture_pool.count_for_key(24, 24),
+        3,
+        "copy region texture must be acquired from the pool"
+    );
+    dirty.images.remove(&probe);
+    let got = backdrop_chain_pixels(&mut dirty, t_dirty, 40, 40, 40, 30);
+    assert_eq!(got, expected);
+}
+
 #[test]
 fn test_bridge_layer_batch_item_layout() {
     assert_eq!(std::mem::size_of::<BridgeLayerBatchItem>(), 56);
