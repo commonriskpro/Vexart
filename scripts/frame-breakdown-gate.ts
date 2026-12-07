@@ -6,20 +6,21 @@ import {
   MEASUREMENT_SCOPE,
   SCENARIO,
   TRANSPORT_OBSERVATION,
-  type ScenarioName,
   type TransmissionMode,
 } from "./frame-breakdown-contract"
 
 export type Transport = TransmissionMode
-export type Scenario = ScenarioName
 
-const TRANSPORTS: readonly Transport[] = ["direct", "file", "shm"]
-const REQUIRED_SCENARIOS: readonly Scenario[] = [
+const TRANSPORTS: readonly Transport[] = ["direct", "shm"]
+// Only these scenarios are gated. Any other scenario in a report (scaling,
+// animated, scroll, ...) is accepted and ignored.
+const REQUIRED_SCENARIOS = [
   SCENARIO.DASHBOARD_1080P,
   SCENARIO.DIRTY_REGION,
   SCENARIO.COMPOSITOR_ONLY,
   SCENARIO.NOOP_RETAINED,
-]
+] as const
+export type Scenario = (typeof REQUIRED_SCENARIOS)[number]
 
 export const PRD_THRESHOLDS = {
   [SCENARIO.DASHBOARD_1080P]: { percentile: "p95", maxMs: 10 },
@@ -35,7 +36,7 @@ interface PercentileSummary {
 }
 
 interface ScenarioReport {
-  name: Scenario
+  name: string
   width: number
   height: number
   framesRequested: number
@@ -98,17 +99,6 @@ interface SupplementalStageGate {
 // release gates. PRD 7.3 total-frame budgets are the only pass/fail thresholds.
 const SUPPLEMENTAL_STAGE_GATES: Partial<Record<Transport, readonly SupplementalStageGate[]>> = {
   shm: [
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "layoutMs", maxMs: 2 },
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "walkTreeMs", maxMs: 1 },
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "layoutComputeMs", maxMs: 1 },
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "relayoutMs", maxMs: 1.5 },
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "paintRenderGraphMs", maxMs: 1 },
-    { scenario: SCENARIO.DASHBOARD_1080P, stage: "paintBackendPaintMs", maxMs: 4 },
-    { scenario: SCENARIO.DIRTY_REGION, stage: "layoutMs", maxMs: 1.5 },
-    { scenario: SCENARIO.DIRTY_REGION, stage: "relayoutMs", maxMs: 1 },
-    { scenario: SCENARIO.DIRTY_REGION, stage: "interactionMs", maxMs: 0.5 },
-  ],
-  file: [
     { scenario: SCENARIO.DASHBOARD_1080P, stage: "layoutMs", maxMs: 2 },
     { scenario: SCENARIO.DASHBOARD_1080P, stage: "walkTreeMs", maxMs: 1 },
     { scenario: SCENARIO.DASHBOARD_1080P, stage: "layoutComputeMs", maxMs: 1 },

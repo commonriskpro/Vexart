@@ -11,7 +11,6 @@ import { getNativePresentationFallbackReason, isNativePresentationEnabled } from
 
 const TRANSPORT = {
   DIRECT: "direct",
-  FILE: "file",
   SHM: "shm",
 } as const
 
@@ -163,7 +162,7 @@ function isFrameBreakdownReport(value: unknown): value is FrameBreakdownReport {
 }
 
 function toTransport(value: string): Transport {
-  if (value === TRANSPORT.SHM || value === TRANSPORT.FILE || value === TRANSPORT.DIRECT) return value
+  if (value === TRANSPORT.SHM || value === TRANSPORT.DIRECT) return value
   return TRANSPORT.DIRECT
 }
 

@@ -133,9 +133,9 @@ describe("frame breakdown gate", () => {
   test("requires 1080p dimensions and matching transport", () => {
     const value = cloneReport()
     getScenario(value, SCENARIO.DASHBOARD_1080P).width = 800
-    const result = evaluateReport(value, "file")
+    const result = evaluateReport(value, "direct")
     expect(result.errors.join(" ")).toContain("dimensions must be 1920×1080")
-    expect(result.errors.join(" ")).toContain("transport mismatch: report=shm, requested=file")
+    expect(result.errors.join(" ")).toContain("transport mismatch: report=shm, requested=direct")
   })
 
   test("requires compositor evidence to be present and changing", () => {

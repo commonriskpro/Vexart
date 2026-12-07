@@ -3,8 +3,8 @@
  *
  * Controls:
  *   q / Ctrl+C  exit
- *   m / space   toggle file <-> direct
- *   f           force file mode
+ *   m / space   toggle shm <-> direct
+ *   f           force shm mode
  *   d           force direct mode
  *
  * Run inside Kitty:
@@ -25,7 +25,7 @@ type VisualStats = {
 
 const MODE = {
   DIRECT: "direct",
-  FILE: "file",
+  SHM: "shm",
 } as const
 
 function clamp(value: number, min: number, max: number) {
@@ -72,7 +72,7 @@ function formatStats(mode: TransmissionMode, transport: TransmissionMode, stats:
     `TGE Kitty Visual Bench`,
     `mode=${mode} auto-detected=${transport} surface=${width}x${height}`,
     `fps=${stats.fps.toFixed(1)} frameMs(avg/min/max)=${stats.avgFrameMs.toFixed(2)}/${stats.minFrameMs.toFixed(2)}/${stats.maxFrameMs.toFixed(2)} frame=${stats.frame}`,
-    `controls: [m|space] toggle  [f] file  [d] direct  [q] quit`,
+    `controls: [m|space] toggle  [f] shm  [d] direct  [q] quit`,
   ]
 }
 
@@ -88,7 +88,7 @@ async function main() {
   const imageCol = 0
   const imageWidth = Math.max(64, Math.floor((term.size.pixelWidth || term.size.cols * 8) * 0.9))
   const imageHeight = Math.max(64, Math.floor((term.size.pixelHeight || term.size.rows * 16) * 0.72))
-  let mode: TransmissionMode = term.caps.transmissionMode === MODE.DIRECT ? MODE.DIRECT : MODE.FILE
+  let mode: TransmissionMode = term.caps.transmissionMode === MODE.DIRECT ? MODE.DIRECT : MODE.SHM
   let running = true
   let imageId = 1
   let previousId = 0
@@ -109,11 +109,11 @@ async function main() {
       return
     }
     if (event.key === "m" || event.key === "space") {
-      mode = mode === MODE.FILE ? MODE.DIRECT : MODE.FILE
+      mode = mode === MODE.SHM ? MODE.DIRECT : MODE.SHM
       return
     }
     if (event.key === "f") {
-      mode = MODE.FILE
+      mode = MODE.SHM
       return
     }
     if (event.key === "d") {

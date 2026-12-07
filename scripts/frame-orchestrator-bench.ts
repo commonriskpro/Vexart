@@ -3,7 +3,7 @@ import { resetVexartFfiCallCounts, getVexartFfiCallCount, getVexartFfiCallCounts
 import { createRenderLoop } from "../packages/engine/src/loop/loop"
 import { markDirty } from "../packages/engine/src/reconciler/dirty"
 
-function createMockTerminal(width: number, height: number, transmissionMode: "direct" | "file" | "shm" = "direct") {
+function createMockTerminal(width: number, height: number, transmissionMode: "direct" | "shm" = "direct") {
   const cellWidth = 8
   const cellHeight = 16
   return {
@@ -49,7 +49,7 @@ function createMockTerminal(width: number, height: number, transmissionMode: "di
   }
 }
 
-function measureCounts(transmissionMode: "direct" | "file" | "shm") {
+function measureCounts(transmissionMode: "direct" | "shm") {
   const term = createMockTerminal(200, 120, transmissionMode)
   const loop = createRenderLoop(term, {
     experimental: {
