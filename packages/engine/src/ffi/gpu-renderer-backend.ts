@@ -179,7 +179,7 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
     targetManager,
     textEncoder,
   })
-  targetManager.setRenderOpToImage(opPacker.renderOpToImage)
+  targetManager.setRenderOpToImage(opPacker.renderOpToRasterImage)
 
   compositor = createGpuLayerCompositor({
     getVexartCtx: () => gpuContext.getHandle(),
