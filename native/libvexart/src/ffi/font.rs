@@ -157,6 +157,7 @@ pub unsafe extern "C" fn vexart_font_render_text(
         let ascender = face.ascender() as f32;
 
         let text_layout = font::layout::layout_text(
+            &mut font_system,
             text,
             &face_data,
             face_index,
@@ -181,7 +182,7 @@ pub unsafe extern "C" fn vexart_font_render_text(
                     (entry, false)
                 } else {
                     drop(atlas_mgr);
-                    let fallback_face = font_system.find_face_for_codepoint(ch, weight, !italic);
+                    let fallback_face = font_system.find_face_for_codepoint(ch, weight, italic);
                     atlas_mgr = lock_or_recover(&SHARED_MSDF_ATLAS);
                     if let Some(fb) = fallback_face {
                         (atlas_mgr.get_or_generate(&fb.data, fb.face_index, ch), true)
@@ -485,8 +486,8 @@ pub unsafe extern "C" fn vexart_font_layout_measure(
             None => return ERR_INVALID_ARG,
         };
 
-        drop(system);
-
+        // `system` stays held: it is the single owner of the font-system lock
+        // for this call and is lent to the layout for fallback-face lookups.
         let lines_slice = if !lines_out_ptr.is_null() && lines_out_cap > 0 {
             Some(std::slice::from_raw_parts_mut(lines_out_ptr, lines_out_cap as usize))
         } else {
@@ -494,6 +495,7 @@ pub unsafe extern "C" fn vexart_font_layout_measure(
         };
 
         let (metrics, _written) = font::layout::layout_measure(
+            &mut system,
             text,
             &face,
             font_size,
@@ -569,3 +571,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "font_tests.rs"]
+mod font_tests;

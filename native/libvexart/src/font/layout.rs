@@ -8,6 +8,7 @@
 // Design: simple, correct, fast. No allocations in the hot path beyond
 // the output Vec<LineRecord>.
 
+use crate::font::system::FontSystem;
 use std::collections::HashMap;
 use std::sync::Arc;
 use ttf_parser::Face;
@@ -66,6 +67,9 @@ pub enum WordBreakMode {
 
 pub(crate) struct Measurer<'a, 'b> {
     face: &'a Face<'b>,
+    /// Fallback-face resolver. Borrowed from the caller that already owns the
+    /// font-system lock for this FFI call; the measurer never locks globals.
+    fonts: &'a mut FontSystem,
     scale: f32,
     font_size: f32,
     weight: u16,
@@ -74,7 +78,13 @@ pub(crate) struct Measurer<'a, 'b> {
 }
 
 impl<'a, 'b> Measurer<'a, 'b> {
-    pub(crate) fn new(face: &'a Face<'b>, font_size: f32, weight: u16, italic: bool) -> Self {
+    pub(crate) fn new(
+        face: &'a Face<'b>,
+        fonts: &'a mut FontSystem,
+        font_size: f32,
+        weight: u16,
+        italic: bool,
+    ) -> Self {
         let units_per_em = face.units_per_em() as f32;
         let scale = if units_per_em > 0.0 {
             font_size / units_per_em
@@ -83,6 +93,7 @@ impl<'a, 'b> Measurer<'a, 'b> {
         };
         Self {
             face,
+            fonts,
             scale,
             font_size,
             weight,
@@ -101,8 +112,7 @@ impl<'a, 'b> Measurer<'a, 'b> {
             return adv;
         }
 
-        let mut font_system = crate::lock_or_recover(&crate::SHARED_FONT_SYSTEM);
-        let adv = if let Some(resolved) = font_system.find_face_for_codepoint(ch, self.weight, self.italic) {
+        let adv = if let Some(resolved) = self.fonts.find_face_for_codepoint(ch, self.weight, self.italic) {
             if let Some(face) = resolved.parse() {
                 if let Some(gid) = face.glyph_index(ch) {
                     if let Some(hor_adv) = face.glyph_hor_advance(gid) {
@@ -154,6 +164,7 @@ fn make_line_record(full_text: &str, line_slice: &str, width: f32) -> LineRecord
 /// `line_height`: vertical advance per line in pixels.
 /// `max_width`: maximum line width in pixels (0 or infinity = no wrap).
 pub fn layout_text(
+    fonts: &mut FontSystem,
     text: &str,
     face_data: &Arc<Vec<u8>>,
     face_index: u32,
@@ -179,6 +190,7 @@ pub fn layout_text(
     let _ = units_per_em;
 
     let (metrics, line_records) = layout_lines(
+        fonts,
         text,
         &face,
         font_size,
@@ -207,6 +219,7 @@ pub fn layout_text(
 /// Compute layout lines and metrics for text.
 #[allow(clippy::too_many_arguments)]
 pub fn layout_lines(
+    fonts: &mut FontSystem,
     text: &str,
     face: &Face<'_>,
     font_size: f32,
@@ -237,7 +250,7 @@ pub fn layout_lines(
         return (metrics, lines);
     }
 
-    let mut measurer = Measurer::new(face, font_size, weight, italic);
+    let mut measurer = Measurer::new(face, fonts, font_size, weight, italic);
 
     // Intrinsic metrics
     let mut max_content_width = 0.0f32;
@@ -346,6 +359,7 @@ pub fn layout_lines(
 /// Compute layout metrics and optionally write line records to a buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn layout_measure(
+    fonts: &mut FontSystem,
     text: &str,
     face: &Face<'_>,
     font_size: f32,
@@ -358,6 +372,7 @@ pub fn layout_measure(
     mut lines_out: Option<&mut [LineRecord]>,
 ) -> (LayoutMetrics, usize) {
     let (metrics, lines) = layout_lines(
+        fonts,
         text,
         face,
         font_size,
@@ -671,7 +686,6 @@ fn layout_prewrap_paragraph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::font::system::FontSystem;
 
     fn get_test_font() -> Option<(Arc<Vec<u8>>, u32)> {
         let mut sys = FontSystem::new();
@@ -685,7 +699,7 @@ mod tests {
             Some(f) => f,
             None => return,
         };
-        let layout = layout_text("Hello world", &data, idx, 14.0, 17.0, 0.0);
+        let layout = layout_text(&mut FontSystem::new(), "Hello world", &data, idx, 14.0, 17.0, 0.0);
         assert_eq!(layout.lines.len(), 1);
         assert_eq!(layout.lines[0].text, "Hello world");
         assert!(layout.lines[0].width > 0.0);
@@ -697,7 +711,7 @@ mod tests {
             Some(f) => f,
             None => return,
         };
-        let layout = layout_text("Hello\nworld", &data, idx, 14.0, 17.0, 0.0);
+        let layout = layout_text(&mut FontSystem::new(), "Hello\nworld", &data, idx, 14.0, 17.0, 0.0);
         assert_eq!(layout.lines.len(), 2);
         assert_eq!(layout.lines[0].text, "Hello");
         assert_eq!(layout.lines[1].text, "world");
@@ -711,7 +725,7 @@ mod tests {
             None => return,
         };
         // Use a very small max_width to force wrapping.
-        let layout = layout_text("Hello beautiful world", &data, idx, 14.0, 17.0, 60.0);
+        let layout = layout_text(&mut FontSystem::new(), "Hello beautiful world", &data, idx, 14.0, 17.0, 60.0);
         // With a 60px width and 14px font, "Hello beautiful" likely won't fit.
         assert!(
             layout.lines.len() >= 2,
@@ -736,7 +750,7 @@ mod tests {
             None => return,
         };
         // Long word with very narrow container → must break mid-word.
-        let layout = layout_text("Superlongword", &data, idx, 14.0, 17.0, 40.0);
+        let layout = layout_text(&mut FontSystem::new(), "Superlongword", &data, idx, 14.0, 17.0, 40.0);
         assert!(
             layout.lines.len() >= 2,
             "should char-break a long word, got {}",
@@ -750,7 +764,7 @@ mod tests {
             Some(f) => f,
             None => return,
         };
-        let layout = layout_text("", &data, idx, 14.0, 17.0, 200.0);
+        let layout = layout_text(&mut FontSystem::new(), "", &data, idx, 14.0, 17.0, 200.0);
         assert_eq!(layout.lines.len(), 1);
         assert!(layout.lines[0].text.is_empty());
     }
@@ -761,7 +775,7 @@ mod tests {
             Some(f) => f,
             None => return,
         };
-        let layout = layout_text("a\n\nb\n", &data, idx, 14.0, 17.0, 200.0);
+        let layout = layout_text(&mut FontSystem::new(), "a\n\nb\n", &data, idx, 14.0, 17.0, 200.0);
         // "a", "", "b", ""
         assert_eq!(layout.lines.len(), 4);
         assert_eq!(layout.lines[0].text, "a");
@@ -781,6 +795,7 @@ mod tests {
 
         let text = "Hello beautiful world";
         let (metrics, written) = layout_measure(
+            &mut FontSystem::new(),
             text,
             &face,
             14.0,
@@ -816,6 +831,7 @@ mod tests {
         let face = Face::parse(&data, idx).expect("parse face");
 
         let (metrics_keep_all, _) = layout_measure(
+            &mut FontSystem::new(),
             "supercalifragilisticexpialidocious",
             &face,
             14.0,
@@ -831,6 +847,7 @@ mod tests {
         assert!(metrics_keep_all.total_width > 50.0);
 
         let (metrics_normal, _) = layout_measure(
+            &mut FontSystem::new(),
             "supercalifragilisticexpialidocious",
             &face,
             14.0,

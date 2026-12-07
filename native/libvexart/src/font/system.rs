@@ -51,6 +51,15 @@ pub struct FontSystem {
     db: Database,
     /// Cache: fontdb FaceId → loaded font data (so we don't re-read from disk).
     face_cache: HashMap<FaceId, Arc<Vec<u8>>>,
+    /// Fallback resolution cache: (codepoint, weight, italic) → face that has
+    /// the glyph, or `None` when no installed face does (negative entry).
+    /// The face set is fixed after `new()`; any future API that adds or removes
+    /// faces must call `fallback_cache.clear()`.
+    fallback_cache: HashMap<(char, u16, bool), Option<FaceId>>,
+    /// Memoised text layout + glyph resolution, owned by the same lock as the
+    /// rest of the font state. Must be cleared together with `fallback_cache`
+    /// if the face set ever changes. See `font::text_run_cache`.
+    pub text_runs: crate::font::text_run_cache::TextRunCache,
 }
 
 impl FontSystem {
@@ -63,6 +72,8 @@ impl FontSystem {
         Self {
             db,
             face_cache: HashMap::new(),
+            fallback_cache: HashMap::new(),
+            text_runs: crate::font::text_run_cache::TextRunCache::new(),
         }
     }
 
@@ -109,6 +120,35 @@ impl FontSystem {
     /// Find a font on the system that contains the given codepoint.
     /// This is the fallback path — when the primary font doesn't have a glyph.
     pub fn find_face_for_codepoint(
+        &mut self,
+        codepoint: char,
+        weight: u16,
+        italic: bool,
+    ) -> Option<ResolvedFace> {
+        let key = (codepoint, weight, italic);
+        if let Some(cached) = self.fallback_cache.get(&key).copied() {
+            return cached.and_then(|id| self.load_face(id));
+        }
+        let found = self.scan_for_codepoint(codepoint, weight, italic);
+        self.fallback_cache.insert(key, found.as_ref().map(|r| r.face_id));
+        found
+    }
+
+    /// The cached outcome (`Some(None)` = negative entry) of a fallback lookup
+    /// for exactly this (codepoint, weight, italic), or `None` if that request
+    /// was never made. Lets tests observe which style a caller asked for
+    /// without depending on the installed fonts.
+    #[cfg(test)]
+    pub(crate) fn fallback_entry(
+        &self,
+        codepoint: char,
+        weight: u16,
+        italic: bool,
+    ) -> Option<Option<FaceId>> {
+        self.fallback_cache.get(&(codepoint, weight, italic)).copied()
+    }
+
+    fn scan_for_codepoint(
         &mut self,
         codepoint: char,
         weight: u16,
@@ -282,6 +322,23 @@ mod tests {
         // 'A' should be in virtually every font.
         let face = system.find_face_for_codepoint('A', 400, false);
         assert!(face.is_some(), "fallback should find a font with 'A'");
+    }
+
+    #[test]
+    fn test_fallback_lookup_is_cached_including_misses() {
+        let mut system = FontSystem::new();
+        // Whether or not any installed face maps this (macOS LastResort may),
+        // the outcome must be cached and stable, hit or miss.
+        let rare = '\u{10FFFF}';
+        let miss1 = system.find_face_for_codepoint(rare, 400, false).map(|f| f.face_id);
+        assert_eq!(system.fallback_cache.get(&(rare, 400, false)), Some(&miss1));
+        let miss2 = system.find_face_for_codepoint(rare, 400, false).map(|f| f.face_id);
+        assert_eq!(miss1, miss2);
+
+        let first = system.find_face_for_codepoint('A', 400, false).map(|f| f.face_id);
+        let second = system.find_face_for_codepoint('A', 400, false).map(|f| f.face_id);
+        assert_eq!(first, second);
+        assert_eq!(system.fallback_cache.get(&('A', 400, false)), Some(&first));
     }
 
     #[test]
