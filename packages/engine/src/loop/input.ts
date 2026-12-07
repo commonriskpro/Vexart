@@ -7,7 +7,14 @@ import type { KeyEvent, MouseEvent as TGEMouseEvent, InputEvent } from "../input
 import { useEngineContext } from "../context"
 
 /** @public */
-export type InputSubscriber = (event: InputEvent) => void
+export type InputSubscriber = (event: InputEvent) => void | boolean
+
+/**
+ * Subscriber return contract: returning exactly `false` declares that the
+ * subscriber ran but did nothing observable for this event. Any other return
+ * value (including `undefined`) is treated as "handled", so legacy subscribers
+ * stay conservative.
+ */
 
 /** @public */
 export type InteractionTrace = {
@@ -31,7 +38,8 @@ export type MouseState = {
 /** @public */
 export type InputManager = {
   onInput: (handler: InputSubscriber) => () => void
-  dispatchInput: (event: InputEvent) => void
+  /** Returns true when at least one subscriber handled (or may have handled) the event. */
+  dispatchInput: (event: InputEvent) => boolean
   resetInputSubscribers: () => void
   getLatestInteractionTrace: () => InteractionTrace
   useKeyboard: () => KeyboardState
@@ -62,7 +70,7 @@ export function createInputManager(): InputManager {
     subscribers.clear()
   }
 
-  function dispatchInput(event: InputEvent) {
+  function dispatchInput(event: InputEvent): boolean {
     if (event.type === "key") {
       interactionSeq += 1
       latestInteraction = { seq: interactionSeq, at: performance.now(), kind: "key:" + event.key }
@@ -70,7 +78,11 @@ export function createInputManager(): InputManager {
       interactionSeq += 1
       latestInteraction = { seq: interactionSeq, at: performance.now(), kind: "mouse" }
     }
-    for (const sub of subscribers) sub(event)
+    let handled = false
+    for (const sub of subscribers) {
+      if (sub(event) !== false) handled = true
+    }
+    return handled
   }
 
   function getLatestInteractionTrace(): InteractionTrace {
@@ -92,7 +104,8 @@ export function createInputManager(): InputManager {
   function useMouse(): MouseState {
     const [mouse, setMouse] = createSignal<TGEMouseEvent | null>(null)
     const unsub = onInput((event) => {
-      if (event.type === "mouse") setMouse(event)
+      if (event.type !== "mouse") return false
+      setMouse(event)
     })
     cleanupOnOwner(unsub)
     return {
@@ -106,7 +119,7 @@ export function createInputManager(): InputManager {
 
   function useInput(): () => InputEvent | null {
     const [event, setEvent] = createSignal<InputEvent | null>(null)
-    const unsub = onInput((e) => setEvent(e))
+    const unsub = onInput((e) => { setEvent(e) })
     cleanupOnOwner(unsub)
     return event
   }
@@ -147,12 +160,13 @@ export function resetInputSubscribers() {
 }
 
 /** @public */
-export function dispatchInput(event: InputEvent) {
+export function dispatchInput(event: InputEvent): boolean {
   const ctx = useEngineContext()
+  let handled = false
   if (ctx && ctx.input !== defaultInputManager) {
-    ctx.input.dispatchInput(event)
+    handled = ctx.input.dispatchInput(event)
   }
-  defaultInputManager.dispatchInput(event)
+  return defaultInputManager.dispatchInput(event) || handled
 }
 
 /** @public */

@@ -82,9 +82,9 @@ export async function createApp(
   }
 
   const stopInput = onInput((event) => {
-    if (event.type !== "key") return
+    if (event.type !== "key") return false
     const key = normalizeInputKey(event)
-    if (!quitSet.has(key)) return
+    if (!quitSet.has(key)) return false
     ctx.destroy()
     process.exit(0)
   })

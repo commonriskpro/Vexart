@@ -3,6 +3,11 @@ import { onCleanup } from "solid-js"
 import { mount } from "./mount"
 import { onPostScroll } from "./reconciler/pointer"
 import { onGlobalDirty } from "./reconciler/dirty"
+import { createElement, insertNode, setProp } from "./reconciler/reconciler"
+import { focusedId } from "./reconciler/focus"
+import { onInput, useKeyboard } from "./loop/input"
+import { setFrameProfileSink } from "./loop/loop"
+import { createSignal } from "solid-js"
 import { createNode, createTextNode, insertChild, parseSizing, type TGENode, type TGEProps } from "./ffi/node"
 import { getRendererBackend, setRendererBackend, type RendererBackend } from "./ffi/renderer-backend"
 import type { Terminal } from "./terminal/index"
@@ -256,6 +261,9 @@ describe("mount focus events", () => {
     let dirtyCount = 0
 
     const handle = mount(() => {
+      // A subscriber makes the key "handled", which keeps the full dirty mark.
+      const stop = onInput(() => {})
+      onCleanup(() => stop())
       return box({ width: 80, height: 40 })
     }, terminal)
 
@@ -283,5 +291,154 @@ describe("mount focus events", () => {
       handle.destroy()
       setRendererBackend(prevBackend)
     }
+  })
+})
+
+describe("mount key dispatch dirty contract (T4)", () => {
+  async function withMount<T>(
+    build: () => TGENode,
+    run: (ctx: { emit: (d: string) => void; dirty: () => number; frames: () => number }) => Promise<T>,
+  ) {
+    const prevBackend = getRendererBackend()
+    setRendererBackend(noopBackend)
+    let frames = 0
+    setFrameProfileSink(() => { frames += 1 })
+    const { terminal, emit } = createMockTerminal(80, 40)
+    let dirtyCount = 0
+    const handle = mount(build, terminal)
+    try {
+      await sleep(30)
+      const unsub = onGlobalDirty(() => { dirtyCount += 1 })
+      try {
+        return await run({ emit, dirty: () => dirtyCount, frames: () => frames })
+      } finally {
+        unsub()
+      }
+    } finally {
+      handle.destroy()
+      setFrameProfileSink(null)
+      setRendererBackend(prevBackend)
+    }
+  }
+
+  function focusableBox(props: TGEProps) {
+    const node = createElement("box")
+    setProp(node, "width", 40)
+    setProp(node, "height", 20)
+    for (const [k, v] of Object.entries(props)) setProp(node, k, v)
+    setProp(node, "focusable", true)
+    return node
+  }
+
+  test("a key handled by a node onKeyDown handler marks dirty and draws a frame", async () => {
+    let hits = 0
+    await withMount(() => focusableBox({ onKeyDown: () => { hits += 1 } }), async ({ emit, dirty, frames }) => {
+      const f0 = frames()
+      emit("a")
+      await sleep(40)
+      expect(hits).toBe(1)
+      expect(dirty()).toBeGreaterThan(0)
+      expect(frames()).toBeGreaterThan(f0)
+    })
+  })
+
+  test("a key consumed by a global onInput subscriber marks dirty", async () => {
+    let seen = 0
+    await withMount(() => {
+      const unsub = onInput((e) => { if (e.type === "key") seen += 1 })
+      onCleanup(() => unsub())
+      return box({ width: 40, height: 20 })
+    }, async ({ emit, dirty, frames }) => {
+      const f0 = frames()
+      emit("a")
+      await sleep(40)
+      expect(seen).toBe(1)
+      expect(dirty()).toBeGreaterThan(0)
+      expect(frames()).toBeGreaterThan(f0)
+    })
+  })
+
+  test("a key read through useKeyboard marks dirty", async () => {
+    await withMount(() => {
+      const kb = useKeyboard()
+      const node = box({ width: 40, height: 20 })
+      Object.defineProperty(node.props, "probe", { get: () => { kb.key(); return 0 }, enumerable: true })
+      return node
+    }, async ({ emit, dirty }) => {
+      emit("z")
+      await sleep(40)
+      expect(dirty()).toBeGreaterThan(0)
+    })
+  })
+
+  test("Tab that changes focus marks dirty and moves focus", async () => {
+    let first!: TGENode
+    let second!: TGENode
+    await withMount(() => {
+      first = focusableBox({ focusId: "t4-a" })
+      second = focusableBox({ focusId: "t4-b" })
+      const root = createElement("box")
+      insertNode(root, first)
+      insertNode(root, second)
+      return root
+    }, async ({ emit, dirty, frames }) => {
+      expect(focusedId()).toBe("t4-a")
+      const f0 = frames()
+      emit("\t")
+      await sleep(40)
+      expect(focusedId()).toBe("t4-b")
+      expect(dirty()).toBeGreaterThan(0)
+      expect(frames()).toBeGreaterThan(f0)
+    })
+  })
+
+  test("a handler mutating plain state read by a canvas draw callback is painted on the next frame", async () => {
+    let plain = 0
+    const seenByDraw: number[] = []
+    await withMount(() => {
+      const node = focusableBox({
+        onKeyDown: () => { plain += 1 },
+      })
+      const canvas = createElement("canvas")
+      setProp(canvas, "width", 20)
+      setProp(canvas, "height", 10)
+      setProp(canvas, "onDraw", () => { seenByDraw.push(plain) })
+      insertNode(node, canvas)
+      return node
+    }, async ({ emit }) => {
+      seenByDraw.length = 0
+      emit("a")
+      await sleep(60)
+      expect(seenByDraw.length).toBeGreaterThan(0)
+      expect(seenByDraw[seenByDraw.length - 1]).toBe(1)
+    })
+  })
+
+  test("a key with no handler anywhere and no focus change marks nothing and schedules no frame", async () => {
+    await withMount(() => box({ width: 40, height: 20 }), async ({ emit, dirty, frames }) => {
+      const f0 = frames()
+      emit("a")
+      await sleep(60)
+      expect(dirty()).toBe(0)
+      expect(frames()).toBe(f0)
+    })
+  })
+
+  test("Tab with a single focusable (focus does not change) and no handler marks nothing", async () => {
+    await withMount(() => focusableBox({ focusId: "t4-only" }), async ({ emit, dirty, frames }) => {
+      const f0 = frames()
+      emit("\t")
+      await sleep(60)
+      expect(dirty()).toBe(0)
+      expect(frames()).toBe(f0)
+    })
+  })
+
+  test("a key that no focused handler consumes (focusable without onKeyDown) marks nothing", async () => {
+    await withMount(() => focusableBox({ focusId: "t4-plain" }), async ({ emit, dirty }) => {
+      emit("x")
+      await sleep(60)
+      expect(dirty()).toBe(0)
+    })
   })
 })

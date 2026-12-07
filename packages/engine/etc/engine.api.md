@@ -483,7 +483,7 @@ type InputEvent_2 = KeyEvent | MouseEvent_2 | FocusEvent_2 | PasteEvent | Resize
 export { InputEvent_2 as InputEvent }
 
 // @public (undocumented)
-export type InputSubscriber = (event: InputEvent_2) => void;
+export type InputSubscriber = (event: InputEvent_2) => void | boolean;
 
 // @public (undocumented)
 export type InteractionBinding = "auto" | "none" | InteractionLayerState;

@@ -1533,7 +1533,7 @@ export declare type InputRenderContext = {
 };
 
 /** @public */
-export declare type InputSubscriber = (event: InputEvent_2) => void;
+export declare type InputSubscriber = (event: InputEvent_2) => void | boolean;
 
 /** @public */
 export declare type InputTheme = {

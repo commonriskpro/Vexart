@@ -620,7 +620,7 @@ declare type InputEvent_2 = KeyEvent | MouseEvent_2 | FocusEvent_2 | PasteEvent 
 export { InputEvent_2 as InputEvent }
 
 /** @public */
-export declare type InputSubscriber = (event: InputEvent_2) => void;
+export declare type InputSubscriber = (event: InputEvent_2) => void | boolean;
 
 /** @public */
 declare const INTERACTION_MODE: {

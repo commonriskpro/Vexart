@@ -144,7 +144,7 @@ export function mount(component: () => any, terminal: Terminal, opts?: MountOpti
     const prev = getActiveEngineContext()
     setActiveEngineContext(engineCtx)
     try {
-      engineCtx.input.dispatchInput(event)
+      const handled = engineCtx.input.dispatchInput(event)
 
       if (event.type === "mouse") {
         if (event.action === "press") isButtonDown = true
@@ -170,6 +170,11 @@ export function mount(component: () => any, terminal: Terminal, opts?: MountOpti
       if (event.type === "focus") {
         return
       }
+
+      // A key that no subscriber handled and that changed no engine state has
+      // nothing to repaint. Any handled key keeps the full dirty mark because
+      // handlers may mutate non-reactive state read by paint callbacks.
+      if (event.type === "key" && !handled) return
 
       markDirty(undefined, dirtyTracker)
       loop.requestInteractionFrame("key")
