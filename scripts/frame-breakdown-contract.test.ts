@@ -21,10 +21,10 @@ describe("frame breakdown options", () => {
   })
 
   test("keeps an explicit native presentation opt-out truthful", () => {
-    const options = parseFrameBreakdownOptions(["--no-native-presentation", "--transport=file"])
+    const options = parseFrameBreakdownOptions(["--no-native-presentation", "--transport=direct"])
 
     expect(options.nativePresentation).toBe(false)
-    expect(options.transport).toBe("file")
+    expect(options.transport).toBe("direct")
   })
 })
 

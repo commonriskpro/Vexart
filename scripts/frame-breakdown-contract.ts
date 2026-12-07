@@ -6,15 +6,32 @@ export const MEASUREMENT_SCOPE = "internal-frame-timing"
 export const TRANSPORT_OBSERVATION = "requested-mode"
 export const FULL_FRAME_PRESENTATION_PATH = "full-frame"
 
+/**
+ * Single source of truth for scenario names. The gate only thresholds the
+ * names it lists in REQUIRED_SCENARIOS; every other scenario in a report is
+ * accepted and ignored by the gate.
+ */
 export const SCENARIO = {
+  DASHBOARD_SMOKE: "dashboard-800x600",
   DASHBOARD_1080P: "dashboard-1080p",
+  NOOP_RETAINED: "noop-retained",
   DIRTY_REGION: "dirty-region",
   COMPOSITOR_ONLY: "compositor-only",
-  NOOP_RETAINED: "noop-retained",
+  HOVER_TRANSITION: "hover-transition",
+  // Real scroll: content is several viewports tall and the offset moves every frame.
+  SCROLL_HEAVY: "scroll-heavy",
+  // Full 1080p dashboard where visible pixels change every frame, so direct
+  // transport really compresses, encodes and writes every frame.
+  DASHBOARD_ANIMATED: "dashboard-1080p-animated",
+  // 5000-row scroll list (~30 visible); one visible row changes per frame.
+  LONG_LIST_COLOR: "long-list-5000-color",
+  LONG_LIST_HEIGHT: "long-list-5000-height",
+  // ~40 lines of mixed-length text; one line changes per frame.
+  TEXT_HEAVY: "text-heavy-40",
 } as const
 
 export type ScenarioName = (typeof SCENARIO)[keyof typeof SCENARIO]
-export type TransmissionMode = "direct" | "file" | "shm"
+export type TransmissionMode = "direct" | "shm"
 
 export interface FrameBreakdownOptions {
   frames: number
@@ -46,10 +63,10 @@ export function parseFrameBreakdownOptions(
     else if (arg.startsWith("--output=")) output = arg.slice("--output=".length)
     else if (arg === "--transport") {
       const value = args[++i]
-      if (value === "direct" || value === "file" || value === "shm") transport = value
+      if (value === "direct" || value === "shm") transport = value
     } else if (arg.startsWith("--transport=")) {
       const value = arg.slice("--transport=".length)
-      if (value === "direct" || value === "file" || value === "shm") transport = value
+      if (value === "direct" || value === "shm") transport = value
     } else if (arg === "--native-presentation") {
       nativePresentation = true
     } else if (arg === "--no-native-presentation") {
@@ -95,6 +112,10 @@ export function compositorTransformValue(target: TGENode): number | null {
   if (typeof transform !== "object" || transform === null) return null
   const translateX = (transform as { translateX?: unknown }).translateX
   return typeof translateX === "number" && Number.isFinite(translateX) ? translateX : null
+}
+
+export function hasChangingNumbers(values: number[]): boolean {
+  return values.length >= 2 && values.some((value, index) => index > 0 && value !== values[index - 1])
 }
 
 export function hasChangingCompositorTransforms(values: number[]): boolean {

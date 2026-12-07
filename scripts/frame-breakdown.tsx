@@ -1,40 +1,21 @@
-import { existsSync } from "node:fs"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
+import { createSignal } from "solid-js"
 import {
   applyCompositorTransform,
   compositorTransformValue,
   FRAME_BREAKDOWN_REPORT_VERSION,
   FULL_FRAME_PRESENTATION_PATH,
   hasChangingCompositorTransforms,
+  hasChangingNumbers,
   MEASUREMENT_SCOPE,
   parseFrameBreakdownOptions,
+  SCENARIO,
   TRANSPORT_OBSERVATION,
+  type FrameBreakdownOptions,
+  type ScenarioName,
+  type TransmissionMode,
 } from "./frame-breakdown-contract"
-process.env.VEXART_DEBUG_CADENCE = "1"
-
-const SCENARIO = {
-  DASHBOARD_SMOKE: "dashboard-800x600",
-  DASHBOARD_1080P: "dashboard-1080p",
-  NOOP_RETAINED: "noop-retained",
-  DIRTY_REGION: "dirty-region",
-  COMPOSITOR_ONLY: "compositor-only",
-  HOVER_TRANSITION: "hover-transition",
-  SCROLL_HEAVY: "scroll-heavy",
-} as const
-
-const CADENCE_LOG = "/tmp/tge-cadence.log"
-type ScenarioName = (typeof SCENARIO)[keyof typeof SCENARIO]
-type TransmissionMode = "direct" | "file" | "shm"
-
-interface CliOptions {
-  frames: number
-  warmup: number
-  output: string
-  transport: TransmissionMode
-  nativePresentation: boolean
-  scenarioFilter: string | null
-}
 
 interface Size {
   width: number
@@ -87,7 +68,7 @@ interface MockTerminal {
   destroy: () => void
 }
 
-interface CadenceFrame {
+interface FrameSample {
   totalMs: number
   scrollMs: number
   walkTreeMs: number
@@ -190,9 +171,12 @@ interface ScenarioReport {
   framesMeasured: number
   summary: StageSummary
   topFfiSymbols: SymbolCount[]
-  frames: CadenceFrame[]
+  frames: FrameSample[]
   compositorTransformValues?: number[]
   compositorTransformChanged?: boolean
+  /** scroll-heavy: scroll container offset (px, <= 0) after each measured frame. */
+  scrollOffsets?: number[]
+  scrollOffsetChanged?: boolean
 }
 
 interface BenchmarkReport {
@@ -229,9 +213,10 @@ interface EngineModules {
   getVexartFfiCallCount: typeof import("../packages/engine/src/ffi/vexart-bridge").getVexartFfiCallCount
   getVexartFfiCallCountsBySymbol: typeof import("../packages/engine/src/ffi/vexart-bridge").getVexartFfiCallCountsBySymbol
   configureKittyTransportManager: typeof import("../packages/engine/src/output/transport-manager").configureKittyTransportManager
+  createScrollHandle: typeof import("../packages/engine/src/loop/scroll").createScrollHandle
 }
 
-function parseCli(): CliOptions {
+function parseCli(): FrameBreakdownOptions {
   return parseFrameBreakdownOptions(process.argv.slice(2))
 }
 
@@ -282,7 +267,18 @@ function createMockTerminal(width: number, height: number, transport: Transmissi
   }
 }
 
-function DashboardScene(size: Size) {
+/**
+ * Per-scene hooks the driver uses to mutate a scene between frames. Scenes
+ * register their reactive setters here while rendering; setup cost stays out
+ * of the measured frames because the scene is built before warmup.
+ */
+interface SceneControl {
+  setTick?: (value: number) => void
+  setLines?: Array<(value: string) => void>
+}
+
+function DashboardScene(size: Size & { tick?: () => number }) {
+  const tick = size.tick
   const cardColors = [0x4eaed0ff, 0xa78bfaff, 0x34d399ff, 0xfbbf24ff]
   const rows = size.height >= 1000 ? 18 : 8
   return (
@@ -293,6 +289,11 @@ function DashboardScene(size: Size) {
           <text color={0xfafafaff} fontSize={18}>Vexart 120fps Dashboard Benchmark</text>
           <text color={0xa3a3a3ff} fontSize={12}>Retained Rust runtime · {size.width}×{size.height}</text>
         </box>
+        {tick ? (
+          <box width={220} height={64} backgroundColor={0x1000a0ff + ((tick() * 0x05030100) & 0x7f7f7f00)} cornerRadius={12} padding={16}>
+            <text color={0xfafafaff} fontSize={18}>{`Frame ${tick()}`}</text>
+          </box>
+        ) : null}
       </box>
 
       <box direction="row" gap={16} width="100%">
@@ -309,7 +310,7 @@ function DashboardScene(size: Size) {
         {Array.from({ length: rows }, (_, i) => (
           <box width="100%" height={34} backgroundColor={i % 2 === 0 ? 0xffffff08 : 0x00000000} cornerRadius={5} padding={8} direction="row" gap={10}>
             <text color={0x6b7280ff} fontSize={12}>{String(i + 1).padStart(2, "0")}</text>
-            <box width={`${32 + (i % 9) * 7}%`} height={18} backgroundColor={0x4eaed020} cornerRadius={4} />
+            <box width={`${32 + ((i + (tick ? tick() : 0)) % 9) * 7}%`} height={18} backgroundColor={0x4eaed020} cornerRadius={4} />
             <text color={0xfafafaff} fontSize={12}>Pipeline item {i + 1}</text>
           </box>
         ))}
@@ -370,38 +371,86 @@ function HoverTransitionScene(size: Size) {
   )
 }
 
+const SCROLL_ID = "bench-scroll"
+const SCROLL_ROWS = 120 // 120 rows x 40 px = 4800 px of content in a ~1032 px viewport
+const SCROLL_STEP_PX = 40 // per-frame scroll delta
+const SCROLL_SWEEP_FRAMES = 60 // direction flips every 60 frames (2400 px, inside the 3768 px range)
+
 /**
- * Scroll-heavy scene: content inside a scroll container.
+ * Scroll-heavy scene: content ~4.6 viewports tall inside a scroll container, so
+ * every frame the clip edge cuts through different rows.
  * Measures applyOffsetToDescendants cost (HP-6).
- * Kept to 20 items (shallow structure) for SolidJS universal reconciler compat.
  */
 function ScrollHeavyScene(size: Size) {
   return (
     <box width={size.width} height={size.height} backgroundColor={0x101014ff} padding={24}>
-      <box width="100%" height="grow" scrollY direction="column" gap={4}>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 1</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 2</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 3</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 4</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 5</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 6</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 7</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 8</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 9</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 10</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 11</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 12</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 13</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 14</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 15</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 16</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 17</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 18</text></box>
-        <box width="100%" height={36} backgroundColor={0x1a1a2eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 19</text></box>
-        <box width="100%" height={36} backgroundColor={0x16161eff} cornerRadius={4} padding={8}><text color={0xd4d4d4ff} fontSize={11}>Item 20</text></box>
+      <box width="100%" height="grow" scrollY scrollId={SCROLL_ID} direction="column" gap={4}>
+        {Array.from({ length: SCROLL_ROWS }, (_, i) => (
+          <box width="100%" height={36} backgroundColor={i % 2 === 0 ? 0x1a1a2eff : 0x16161eff} cornerRadius={4} padding={8}>
+            <text color={0xd4d4d4ff} fontSize={11}>{`Item ${i + 1}`}</text>
+          </box>
+        ))}
       </box>
     </box>
   )
+}
+
+const LONG_LIST_ROWS = 5000
+const LONG_LIST_ROW_HEIGHT = 30 // 30 px rows + 4 px gap in a ~1032 px viewport: ~30 visible
+const LONG_LIST_VISIBLE = 30
+const LONG_LIST_BASE_COLOR = 0x1a1a2eff
+const LONG_LIST_HEIGHT_ROW = 10
+
+/** 5000 rows in a scroll container; the driver mutates visible rows via setProp. */
+function LongListScene(size: Size) {
+  return (
+    <box width={size.width} height={size.height} backgroundColor={0x101014ff} padding={24}>
+      <box width="100%" height="grow" scrollY direction="column" gap={4}>
+        {Array.from({ length: LONG_LIST_ROWS }, (_, i) => (
+          <box width="100%" height={LONG_LIST_ROW_HEIGHT} backgroundColor={i % 2 === 0 ? LONG_LIST_BASE_COLOR : 0x16161eff} cornerRadius={4} padding={6}>
+            <text color={0xd4d4d4ff} fontSize={12}>{`Row ${i + 1} - list item with a short label`}</text>
+          </box>
+        ))}
+      </box>
+    </box>
+  )
+}
+
+const TEXT_LINES = 40
+const TEXT_PHRASES = [
+  "ok",
+  "short status line",
+  "a medium length line of log output with a few words",
+  "a considerably longer line of text that mixes identifiers like render_graph_paint, layout_compute and walk_tree to vary its width across the row",
+  "GET /api/v1/items?limit=50 200 12ms",
+]
+
+function textLineValue(index: number, version: number) {
+  return `${String(index + 1).padStart(2, "0")} ${TEXT_PHRASES[index % TEXT_PHRASES.length]} #${version}`
+}
+
+/** ~40 text lines of mixed length; the driver rewrites one line per frame. */
+function TextHeavyScene(size: Size & { ctl: SceneControl }) {
+  const setters: Array<(value: string) => void> = []
+  const lines = Array.from({ length: TEXT_LINES }, (_, i) => {
+    const [line, setLine] = createSignal(textLineValue(i, 0))
+    setters.push(setLine)
+    return line
+  })
+  size.ctl.setLines = setters
+  return (
+    <box width={size.width} height={size.height} backgroundColor={0x101014ff} padding={24} direction="column" gap={4}>
+      {lines.map((line) => (
+        <text color={0xd4d4d4ff} fontSize={14}>{line()}</text>
+      ))}
+    </box>
+  )
+}
+
+function AnimatedDashboardScene(size: Size & { ctl: SceneControl }) {
+  const [tick, setTick] = createSignal(0)
+  size.ctl.setTick = setTick
+  return <DashboardScene width={size.width} height={size.height} tick={tick} />
 }
 
 async function loadEngine(): Promise<EngineModules> {
@@ -414,6 +463,7 @@ async function loadEngine(): Promise<EngineModules> {
   const compositor = await import("../packages/engine/src/animation/compositor-path")
   const bridge = await import("../packages/engine/src/ffi/vexart-bridge")
   const transport = await import("../packages/engine/src/output/transport-manager")
+  const scroll = await import("../packages/engine/src/loop/scroll")
   return {
     createRenderLoop: loop.createRenderLoop,
     setFrameProfileSink: loop.setFrameProfileSink,
@@ -429,68 +479,7 @@ async function loadEngine(): Promise<EngineModules> {
     getVexartFfiCallCount: bridge.getVexartFfiCallCount,
     getVexartFfiCallCountsBySymbol: bridge.getVexartFfiCallCountsBySymbol,
     configureKittyTransportManager: transport.configureKittyTransportManager,
-  }
-}
-
-async function clearCadenceLog() {
-  if (existsSync(CADENCE_LOG)) await rm(CADENCE_LOG)
-}
-
-async function readCadenceFrames(): Promise<CadenceFrame[]> {
-  if (!existsSync(CADENCE_LOG)) return []
-  const text = await readFile(CADENCE_LOG, "utf8")
-  return text.split("\n").flatMap((line) => {
-    const frame = parseCadenceLine(line)
-    return frame ? [frame] : []
-  })
-}
-
-function parseCadenceLine(line: string): CadenceFrame | null {
-  if (!line.startsWith("[frame]")) return null
-  const value = (key: string) => {
-    const match = line.match(new RegExp(`${key}=([0-9.]+)`))
-    return match ? Number(match[1]) : 0
-  }
-  return {
-    totalMs: value("total"),
-    scrollMs: value("scroll"),
-    walkTreeMs: value("walk"),
-    layoutComputeMs: value("layoutCompute"),
-    layoutWritebackMs: value("layoutWriteback"),
-    interactionMs: value("interaction"),
-    relayoutMs: value("relayout"),
-    layoutMs: value("layout"),
-    layerAssignMs: value("layerAssign"),
-    prepMs: value("prep"),
-    paintNativeSnapshotMs: value("nativeSnapshot"),
-    paintLayerPrepMs: value("layerPrep"),
-    paintFrameContextMs: value("frameCtx"),
-    paintBackendBeginMs: value("backendBegin"),
-    paintReuseMs: value("reuse"),
-    paintRenderGraphMs: value("renderGraph"),
-    paintBackendPaintMs: value("backendPaint"),
-    paintBackendCompositeMs: value("backendComposite"),
-    paintBackendReadbackMs: value("backendReadback"),
-    paintBackendNativeEmitMs: value("backendNativeEmit"),
-    paintBackendNativeReadbackMs: value("backendNativeReadback"),
-    paintBackendNativeCompressMs: value("backendNativeCompress"),
-    paintBackendNativeShmPrepareMs: value("backendNativeShmPrepare"),
-    paintBackendNativeWriteMs: value("backendNativeWrite"),
-    paintBackendNativeRawBytes: value("backendNativeRawBytes"),
-    paintBackendNativePayloadBytes: value("backendNativePayloadBytes"),
-    paintBackendUniformMs: value("backendUniform"),
-    paintLayerCleanupMs: value("layerCleanup"),
-    paintBackendEndMs: value("backendEnd"),
-    paintPresentationMs: value("presentation"),
-    paintInteractionStatsMs: value("interactionStats"),
-    paintMs: value("paint"),
-    ioMs: value("io"),
-    beginSyncMs: value("beginSync"),
-    endSyncMs: value("endSync"),
-    commands: value("cmds"),
-    repainted: value("repainted"),
-    dirtyBefore: value("dirty"),
-    ffiCallCount: 0,
+    createScrollHandle: scroll.createScrollHandle,
   }
 }
 
@@ -514,7 +503,7 @@ function summarize(values: number[]): PercentileSummary {
   }
 }
 
-function summarizeFrames(frames: CadenceFrame[]): StageSummary {
+function summarizeFrames(frames: FrameSample[]): StageSummary {
   return {
     totalMs: summarize(frames.map((frame) => frame.totalMs)),
     scrollMs: summarize(frames.map((frame) => frame.scrollMs)),
@@ -574,9 +563,8 @@ function topStageP95(summary: StageSummary) {
 
 
 async function runScenario(engine: EngineModules, name: ScenarioName, size: Size, frames: number, warmup: number, transport: TransmissionMode, nativePresentation: boolean): Promise<ScenarioReport> {
-  await clearCadenceLog()
   engine.resetVexartFfiCallCounts()
-  const capturedProfiles: CadenceFrame[] = []
+  const capturedProfiles: FrameSample[] = []
   engine.setFrameProfileSink((profile) => {
     capturedProfiles.push({
       totalMs: profile.totalMs,
@@ -622,7 +610,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
   })
   engine.configureKittyTransportManager({
     preferredMode: transport,
-    probe: { shm: transport === "shm", file: transport === "file" || transport === "shm" },
+    probe: { shm: transport === "shm" },
   })
   const term = createMockTerminal(size.width, size.height, transport)
   const forceLayerRepaint = name === SCENARIO.DASHBOARD_SMOKE || name === SCENARIO.DASHBOARD_1080P
@@ -634,7 +622,8 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
     },
   })
   engine.bindLoop(loop)
-  const dispose = engine.solidRender(() => renderScenario(name, size) as never, loop.root)
+  const ctl: SceneControl = {}
+  const dispose = engine.solidRender(() => renderScenario(name, size, ctl) as never, loop.root)
   const compositorTarget = name === SCENARIO.COMPOSITOR_ONLY
     ? loop.root.children[0]?.children[0]
     : null
@@ -654,13 +643,52 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
   }
   const compositorTransformValues: number[] = []
 
+  // Scenarios whose content changes every frame. The driver is built before
+  // warmup so scene lookup/setup is never part of a measured frame.
+  const isListScenario = name === SCENARIO.LONG_LIST_COLOR || name === SCENARIO.LONG_LIST_HEIGHT
+  const listRows = isListScenario ? (loop.root.children[0]?.children[0]?.children ?? []) : []
+  if (isListScenario && listRows.length !== LONG_LIST_ROWS) {
+    throw new Error(`${name} expected ${LONG_LIST_ROWS} rows, found ${listRows.length}`)
+  }
+  if (name === SCENARIO.TEXT_HEAVY && ctl.setLines?.length !== TEXT_LINES) throw new Error("text-heavy scene did not register its line setters")
+  if (name === SCENARIO.DASHBOARD_ANIMATED && !ctl.setTick) throw new Error("dashboard-animated scene did not register its tick setter")
+  const drivesContent = isListScenario || name === SCENARIO.TEXT_HEAVY || name === SCENARIO.DASHBOARD_ANIMATED
+  /** Applies exactly one visible change for step `n` (n counts warmup + measured frames). */
+  const mutate = (n: number) => {
+    if (name === SCENARIO.LONG_LIST_COLOR) {
+      // One visible row per frame gets a colour no row of the previous cycle had.
+      const row = listRows[n % LONG_LIST_VISIBLE]
+      const r = 40 + ((n * 53) % 200)
+      const b = 200 - ((n * 29) % 150)
+      engine.setProp(row, "backgroundColor", ((r << 24) | (120 << 16) | (b << 8) | 0xff) >>> 0)
+    } else if (name === SCENARIO.LONG_LIST_HEIGHT) {
+      // One visible row alternates height, shifting every row below it.
+      engine.setProp(listRows[LONG_LIST_HEIGHT_ROW], "height", n % 2 === 0 ? LONG_LIST_ROW_HEIGHT + 24 : LONG_LIST_ROW_HEIGHT)
+    } else if (name === SCENARIO.TEXT_HEAVY) {
+      const line = n % TEXT_LINES
+      ctl.setLines![line](textLineValue(line, n + 1))
+    } else if (name === SCENARIO.DASHBOARD_ANIMATED) {
+      ctl.setTick!(n + 1)
+    }
+  }
+  const scrollHandle = name === SCENARIO.SCROLL_HEAVY ? engine.createScrollHandle(SCROLL_ID) : null
+  const scrollOffsets: number[] = []
+
   try {
     engine.markDirty()
+    if (scrollHandle) {
+      // Scroll deltas are routed to the container under the pointer; park it mid-viewport.
+      loop.feedPointer(size.width / 2, size.height / 2, false)
+      scrollHandle.scrollTo(0)
+    }
     for (let i = 0; i < warmup; i++) {
       if (compositorTarget) {
         applyCompositorTransform(compositorTarget, (node, prop, value) => engine.setProp(node, prop, value), i)
       }
       if (name === SCENARIO.NOOP_RETAINED && i > 0) {
+        loop.frame()
+      } else if (drivesContent && i > 0) {
+        mutate(i)
         loop.frame()
       } else {
         engine.markDirty()
@@ -669,10 +697,9 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       await tick()
     }
 
-    await clearCadenceLog()
     capturedProfiles.length = 0
     engine.resetVexartFfiCallCounts()
-    const manualFrames: CadenceFrame[] = []
+    const manualFrames: FrameSample[] = []
     for (let i = 0; i < frames; i++) {
       const beforeFfi = engine.getVexartFfiCallCount()
       const start = performance.now()
@@ -693,9 +720,14 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         loop.frame()
       } else if (name === SCENARIO.SCROLL_HEAVY) {
         // Feed scroll deltas to stress applyOffsetToDescendants (HP-6).
-        // Alternate direction every 20 frames to stay within content.
-        const direction = Math.floor(i / 20) % 2 === 0 ? 3 : -3
+        // Negative dy scrolls the content up (offset goes below 0); flip direction
+        // every SCROLL_SWEEP_FRAMES so the sweep stays inside the content range.
+        const direction = Math.floor(i / SCROLL_SWEEP_FRAMES) % 2 === 0 ? -SCROLL_STEP_PX : SCROLL_STEP_PX
         loop.feedScroll(0, direction)
+        loop.frame()
+        scrollOffsets.push(scrollHandle!.scrollY)
+      } else if (drivesContent) {
+        mutate(warmup + i)
         loop.frame()
       } else if (name === SCENARIO.COMPOSITOR_ONLY) {
         if (!compositorTarget) {
@@ -757,7 +789,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       await tick()
     }
 
-    const parsed = capturedProfiles.length > 0 ? capturedProfiles : await readCadenceFrames()
+    const parsed = capturedProfiles
     const framesMeasured = name === SCENARIO.NOOP_RETAINED
       ? manualFrames
       : parsed.slice(-frames).map((frame, index) => ({ ...frame, ffiCallCount: manualFrames[index]?.ffiCallCount ?? 0 }))
@@ -776,6 +808,12 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
             compositorTransformChanged: hasChangingCompositorTransforms(compositorTransformValues),
           }
         : {}),
+      ...(name === SCENARIO.SCROLL_HEAVY
+        ? {
+            scrollOffsets,
+            scrollOffsetChanged: hasChangingNumbers(scrollOffsets),
+          }
+        : {}),
     }
   } finally {
     engine.unbindLoop()
@@ -787,11 +825,14 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
   }
 }
 
-function renderScenario(name: ScenarioName, size: Size) {
+function renderScenario(name: ScenarioName, size: Size, ctl: SceneControl) {
   if (name === SCENARIO.DIRTY_REGION) return <DirtyRegionScene width={size.width} height={size.height} />
   if (name === SCENARIO.COMPOSITOR_ONLY) return <CompositorScene width={size.width} height={size.height} />
   if (name === SCENARIO.HOVER_TRANSITION) return <HoverTransitionScene width={size.width} height={size.height} />
   if (name === SCENARIO.SCROLL_HEAVY) return <ScrollHeavyScene width={size.width} height={size.height} />
+  if (name === SCENARIO.LONG_LIST_COLOR || name === SCENARIO.LONG_LIST_HEIGHT) return <LongListScene width={size.width} height={size.height} />
+  if (name === SCENARIO.TEXT_HEAVY) return <TextHeavyScene width={size.width} height={size.height} ctl={ctl} />
+  if (name === SCENARIO.DASHBOARD_ANIMATED) return <AnimatedDashboardScene width={size.width} height={size.height} ctl={ctl} />
   return <DashboardScene width={size.width} height={size.height} />
 }
 
@@ -833,6 +874,10 @@ async function main() {
     { name: SCENARIO.COMPOSITOR_ONLY, size: { width: 1920, height: 1080 } },
     { name: SCENARIO.HOVER_TRANSITION, size: { width: 1920, height: 1080 } },
     { name: SCENARIO.SCROLL_HEAVY, size: { width: 1920, height: 1080 } },
+    { name: SCENARIO.DASHBOARD_ANIMATED, size: { width: 1920, height: 1080 } },
+    { name: SCENARIO.LONG_LIST_COLOR, size: { width: 1920, height: 1080 } },
+    { name: SCENARIO.LONG_LIST_HEIGHT, size: { width: 1920, height: 1080 } },
+    { name: SCENARIO.TEXT_HEAVY, size: { width: 1920, height: 1080 } },
   ]
 
   console.log("\n🔬 Vexart frame breakdown — frames=" + String(options.frames) + " warmup=" + String(options.warmup) + " transport=" + options.transport + " transportObservation=requested-mode nativePresentationRequested=" + (options.nativePresentation ? "on" : "off") + " presentationPath=full-frame scope=internal-frame-timing visibleTerminalLatency=not-measured\n")
