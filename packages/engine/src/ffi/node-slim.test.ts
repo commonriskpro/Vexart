@@ -20,8 +20,8 @@ describe("Slim TGENode shape (core + lazy bags)", () => {
     // Core properties fit completely in-object (<32 properties)
     expect(boxKeys.length).toBeLessThanOrEqual(24)
     expect(textKeys.length).toBeLessThanOrEqual(24)
-    expect(boxKeys.length).toBe(23)
-    expect(textKeys.length).toBe(23)
+    expect(boxKeys.length).toBe(24) // +1: _idxStaleFrom (lazy sibling-index watermark)
+    expect(textKeys.length).toBe(24)
 
     // Must be instance of TGENodeImpl with prototype accessors
     expect(box).toBeInstanceOf(TGENodeImpl)
