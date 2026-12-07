@@ -41,6 +41,7 @@ import {
   vexartCompositeRenderImageLayer,
   vexartCompositeRenderImageTransformLayer,
   copyGpuTargetRegionToImage,
+  type GpuRasterImage,
   vexartCompositeImageFilterBackdrop,
   vexartCompositeImageMaskRoundedRect,
   vexartCompositeImageMaskRoundedRectRegion,
@@ -54,6 +55,69 @@ import type { GpuTextEncoder } from "./gpu-text-encoder"
 
 function failGpuOnly(message: string): never {
   throw new Error(`Vexart GPU-only renderer: ${message}`)
+}
+
+let scissorClipEnabled = true
+
+/**
+ * Test-only switch for the in-stream scissor clip path. Disabling it forces
+ * every clip-straddling op through the offscreen crop-and-composite path, so
+ * tests can assert that both paths produce identical pixels.
+ * @internal
+ */
+export function setScissorClipEnabledForTesting(enabled: boolean): void {
+  scissorClipEnabled = enabled
+}
+
+const isOpaqueOrClear = (rgba: number) => {
+  const alpha = rgba & 0xff
+  return alpha === 0xff || alpha === 0
+}
+const isOpaque = (rgba: number) => (rgba & 0xff) === 0xff
+
+/**
+ * True when clipping `op` with the in-stream hardware scissor produces exactly
+ * the same bytes as the offscreen crop-and-composite path.
+ *
+ * Geometry is identical in both paths (the scissor keeps precisely the pixels
+ * the crop copies), but the blend is not: the offscreen path blends the op
+ * onto a transparent target, rounds to 8 bits, then composites that
+ * premultiplied result, while the scissor path blends once onto the real
+ * destination. Those two roundings agree only when every fragment the op
+ * writes has alpha 0 or 1. So the op must be:
+ *   - painted entirely by geometry-stream shape commands (the scissor does not
+ *     act on text, image, canvas or sprite draws) and paint inside its own
+ *     bounds (no shadow or glow),
+ *   - made of opaque colors with square corners (rounded corners and gradients
+ *     with translucent stops produce fractional-alpha fragments), and
+ *   - not scaled by opacity, filtered, transformed or backed by a backdrop.
+ *
+ * The scissor rectangle must also equal the clip box `clipRect` computes. They
+ * only differ when the clip starts left of or above the target origin, where
+ * the scissor start is clamped to 0 without shrinking its size.
+ */
+function canClipWithScissor(op: RenderGraphOp, ctx: RendererBackendPaintContext): boolean {
+  if (!scissorClipEnabled) return false
+  const clipBounds = op.clipBounds
+  if (clipBounds) {
+    if (Math.round(clipBounds.x) - ctx.offsetX < 0 || Math.round(clipBounds.y) - ctx.offsetY < 0) return false
+  }
+  switch (op.kind) {
+    case "rectangle":
+      return op.radius <= 0 && isOpaque(op.color)
+    case "border":
+      return op.radius <= 0 && !op.cornerRadii && isOpaque(op.color)
+    case "effect": {
+      const effect = op.effect
+      if (op.backdrop || (effect._node?.children.length ?? 0) > 0) return false
+      if (effect.shadow || effect.glow || effect.filter || effect.transform || effect.cornerRadii) return false
+      if ((effect.opacity ?? 1) < 1 || op.rect.radius > 0 || !isOpaqueOrClear(op.color)) return false
+      if (effect.gradient && !(isOpaque(effect.gradient.from) && isOpaque(effect.gradient.to))) return false
+      return true
+    }
+    default:
+      return false
+  }
 }
 
 export interface GpuOpPackerOptions {
@@ -75,6 +139,15 @@ export interface GpuOpPacker {
     offsetY: number,
     ops?: RenderGraphOp[],
   ): VexartImageHandle | null
+  /** Same render, but returns the owning object so a long-lived holder can keep it reachable. */
+  renderOpToRasterImage(
+    op: RenderGraphOp,
+    width: number,
+    height: number,
+    offsetX: number,
+    offsetY: number,
+    ops?: RenderGraphOp[],
+  ): GpuRasterImage | null
 }
 
 export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
@@ -90,6 +163,17 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
     offsetY: number,
     ops?: RenderGraphOp[],
   ): VexartImageHandle | null {
+    return renderOpToRasterImage(op, width, height, offsetX, offsetY, ops)?.handle ?? null
+  }
+
+  function renderOpToRasterImage(
+    op: RenderGraphOp,
+    width: number,
+    height: number,
+    offsetX: number,
+    offsetY: number,
+    ops?: RenderGraphOp[],
+  ): GpuRasterImage | null {
     const vctx = getVexartCtx()
     const target = vexartCompositeTargetCreate(vctx, width, height)
     if (!target) return null
@@ -110,8 +194,9 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       const result = renderFrame(spriteCtx, target)
       if (!result.ok) return null
       const copied = copyGpuTargetRegionToImage(vctx, target, { x: 0, y: 0, width, height })
-      if (copied.handle) targetManager.instanceImageHandles.add(copied.handle)
-      return copied.handle
+      if (!copied.handle) return null
+      targetManager.instanceImageHandles.add(copied.handle)
+      return copied
     } finally {
       textEncoder.restorePending(deferredText)
       vexartCompositeTargetDestroy(vctx, target)
@@ -821,6 +906,9 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       if (geometryStream.isEmpty()) return false
       ensureLoadedLayer()
       const ok = geometryStream.flush(vctx, targetHandle)
+      // Every dispatch ends by restoring the target's baseline scissor.
+      scissorLive = false
+      scissorLeaked = false
       if (ok) {
         first = false
         targetMutationVersion += 1
@@ -887,6 +975,13 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
     }
 
     let activeScissor: { x: number; y: number; width: number; height: number } | null = null
+    // True while the native in-stream scissor equals `activeScissor`. The
+    // native dispatch restores the baseline scissor when it finishes, so an
+    // unchanged `activeScissor` is only enforced until the next stream flush.
+    let scissorLive = false
+    // True when a scissor-clipped op armed a scissor that the stream would not
+    // otherwise have had at that point (see the loop below).
+    let scissorLeaked = false
     const syncScissor = (clipBounds: { x: number; y: number; width: number; height: number } | null | undefined) => {
       if (clipBounds) {
         const sx = Math.max(0, Math.round(clipBounds.x) - ctx.offsetX)
@@ -896,11 +991,22 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
         if (!activeScissor || activeScissor.x !== sx || activeScissor.y !== sy || activeScissor.width !== sw || activeScissor.height !== sh) {
           geometryStream.appendScissor(sx, sy, sw, sh)
           activeScissor = { x: sx, y: sy, width: sw, height: sh }
+          scissorLive = true
+          scissorLeaked = false
         }
       } else if (activeScissor !== null) {
         geometryStream.appendResetScissor()
         activeScissor = null
+        scissorLive = false
+        scissorLeaked = false
       }
+    }
+
+    const armScissorForClippedOp = () => {
+      if (scissorLive || activeScissor === null) return
+      geometryStream.appendScissor(activeScissor.x, activeScissor.y, activeScissor.width, activeScissor.height)
+      scissorLive = true
+      scissorLeaked = true
     }
 
     let dirtyBounds: IntBounds | null = null
@@ -919,6 +1025,8 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       layerOpen = true
       if (activeScissor !== null) {
         geometryStream.appendScissor(activeScissor.x, activeScissor.y, activeScissor.width, activeScissor.height)
+        scissorLive = true
+        scissorLeaked = false
       }
     }
 
@@ -938,10 +1046,23 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
         if (skippedSubtreeOps.has(opIndex)) continue
         const op = ctx.graph.ops[opIndex]
         syncScissor(op.clipBounds)
+        const clip = clipRect(op, ctx)
+        const ownLeft = Math.round(op.x) - ctx.offsetX
+        const ownTop = Math.round(op.y) - ctx.offsetY
+        const ownRight = ownLeft + Math.max(1, Math.round(op.width))
+        const ownBottom = ownTop + Math.max(1, Math.round(op.height))
+        const needsCrop = !!clip && (clip.left !== ownLeft || clip.top !== ownTop || clip.right !== ownRight || clip.bottom !== ownBottom)
+        const clipWithScissor = needsCrop && canClipWithScissor(op, ctx)
+        if (scissorLeaked && !clipWithScissor) {
+          // A scissor-clipped op armed the scissor early; ops outside that
+          // path must still see the scissor state the stream had before it.
+          geometryStream.appendResetScissor()
+          scissorLive = false
+          scissorLeaked = false
+        }
         const haloCapture = op.kind === "effect" && (op.effect.shadow !== undefined || op.effect.glow !== undefined)
           ? getSubtreeCaptureBounds(op, [])
           : null
-        const clip = clipRect(op, ctx)
         const haloClip = haloCapture && op.kind === "effect" && op.clipBounds
           ? {
               left: Math.max(0, Math.round(op.clipBounds.x) - ctx.offsetX, haloCapture.left - ctx.offsetX),
@@ -980,15 +1101,23 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
           continue
         }
         if (!clip) continue
-        const ownLeft = Math.round(op.x) - ctx.offsetX
-        const ownTop = Math.round(op.y) - ctx.offsetY
-        const ownRight = ownLeft + Math.max(1, Math.round(op.width))
-        const ownBottom = ownTop + Math.max(1, Math.round(op.height))
-        const needsCrop = clip.left !== ownLeft || clip.top !== ownTop || clip.right !== ownRight || clip.bottom !== ownBottom
         const canCropAsSingleOp = op.kind !== "effect"
           || (op.effect._node?.children.length ?? 0) === 0
           && !op.backdrop
-        if (needsCrop && canCropAsSingleOp) {
+        if (clipWithScissor) {
+          // Paint the whole op and let the hardware scissor drop the part
+          // outside the clip. Text and images drawn before this op are
+          // composited after the geometry stream, so flush them first to keep
+          // the paint order the offscreen path had.
+          if (textEncoder.hasPending()) flushAll()
+          else flushRasterImages()
+          ensureLoadedLayer()
+          armScissorForClippedOp()
+          clip.left = ownLeft
+          clip.top = ownTop
+          clip.right = ownRight
+          clip.bottom = ownBottom
+        } else if (needsCrop && canCropAsSingleOp) {
           flushAll()
           const clipped = renderClippedOp(op, clip, ctx)
           if (!clipped) return { ok: false, rawLayer: null }
@@ -1712,5 +1841,6 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
   return {
     renderFrame,
     renderOpToImage,
+    renderOpToRasterImage,
   }
 }
