@@ -595,6 +595,30 @@ function renderToken(token: any, props: MarkdownProps, th: MarkdownTheme): JSX.E
 
 // ── Component ──
 
+/** Structural equality for tokenizer output (plain JSON-like trees). */
+function sameToken(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const keysA = Object.keys(a)
+  if (keysA.length !== Object.keys(b).length) return false
+  return keysA.every((key) =>
+    key in b && sameToken((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
+  )
+}
+
+/**
+ * One top-level block. `<Index>` keeps this mounted per index and only updates
+ * the token signal when the item at that index changes, so the render must
+ * track the accessor. The structural-equality memo keeps blocks whose content
+ * did not change from being re-created when the tokenizer returns fresh
+ * (but identical) objects on every update.
+ */
+function MarkdownBlock(blockProps: { token: () => any; props: MarkdownProps; theme: () => MarkdownTheme }) {
+  const token = createMemo(() => blockProps.token(), undefined, { equals: sameToken })
+  return <>{renderToken(token(), blockProps.props, blockProps.theme())}</>
+}
+
 /** @public */
 export function Markdown(props: MarkdownProps) {
   const th = () => ({ ...MD_DEFAULTS, ...props.theme })
@@ -611,7 +635,7 @@ export function Markdown(props: MarkdownProps) {
   return (
     <box width={props.width ?? "100%"} direction="column" gap={6}>
       <Index each={tokens()}>
-        {(token) => renderToken(token(), props, th())}
+        {(token) => <MarkdownBlock token={token} props={props} theme={th} />}
       </Index>
     </box>
   )
