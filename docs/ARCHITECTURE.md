@@ -143,7 +143,7 @@ stop.
 │  libvexart.{dylib,so,dll} — Rust cdylib            │
 │  Modules: paint (WGPU) / composite / layer         │
 │  registry / resource / image assets / text (MSDF)  │
-│  / Kitty encoder / SHM-file-direct transport       │
+│  / Kitty encoder / SHM-direct transport       │
 └──────────────────────┬─────────────────────────────┘
                        │  bytes to stdout (Kitty protocol)
                        ▼
@@ -209,7 +209,7 @@ No other binaries exist. No other languages. If a task proposes adding a third r
 |---|---|---|
 | App, Styled, Headless | TypeScript (with JSX) | Developer-facing API surface. Leverages SolidJS reactivity and Bun-native tooling. |
 | Engine | TypeScript | Public `mount`, `createTerminal`, hooks/types, and debug controls over the internal scene graph, Solid reactivity, walk-tree, Flexily layout, render graph generation, event dispatch, interaction, callback registry, handles, and compatibility/test/offscreen fallbacks. Bun runtime. |
-| libvexart | Rust (cdylib) | Paint pipelines (WGPU), composite, Kitty encoding, SHM/file/direct transport, layer target lifecycle, image assets, resources, and native stats. Cross-platform. |
+| libvexart | Rust (cdylib) | Paint pipelines (WGPU), composite, Kitty encoding, SHM/direct transport, layer target lifecycle, image assets, resources, and native stats. Cross-platform. |
 | Shaders | WGSL | One shader language, runs on Metal, Vulkan, DX12 via WGPU. |
 
 ### 2.5 Paint-forward ownership rule
@@ -226,7 +226,7 @@ Allowed TypeScript hot-path responsibilities:
 Allowed Rust hot-path responsibilities:
 
 - Execute WGPU paint pipelines, effect shaders, text paint, and paint-command dispatch.
-- Composite layer targets and own Kitty encoding plus SHM/file/direct terminal transport.
+- Composite layer targets and own Kitty encoding plus SHM/direct terminal transport.
 - Store image assets, GPU resources, pipeline caches, and native presentation stats.
 
 Forbidden target-state responsibilities:
@@ -1002,7 +1002,7 @@ export function getRendererResourceStats(): {
 | Thread | Owner | What runs there |
 |---|---|---|
 | **JS event loop** | Bun | Solid reconciler adapter, scene graph, reactivity, walk-tree, Flexily layout, render graph generation, hooks, callback registry, input byte parsing, event dispatch, compatibility/test/offscreen fallback |
-| **Rust sync thread** | Rust main | Paint-forward FFI calls from JS execute here; paint dispatch, composite, layer registry targets, image assets, Kitty encode/present, SHM/file/direct transport |
+| **Rust sync thread** | Rust main | Paint-forward FFI calls from JS execute here; paint dispatch, composite, layer registry targets, image assets, Kitty encode/present, SHM/direct transport |
 | **WGPU submission** | WGPU internal | Command buffer submission to GPU driver (Metal/Vulkan/DX12) |
 | **WGPU GPU callbacks** | WGPU internal | GPU fence callbacks, readback completion |
 | **Kitty writer** | Rust-owned | Buffered stdout writes from the Kitty encoder |
@@ -1491,7 +1491,7 @@ This section documents deviations between the current v0.1 codebase and the targ
 | TS owns layer GPU target handles and terminal image IDs | Rust `LayerRegistry` owns target/image lifecycle and resource accounting | Native layer registry |
 | Native ownership plan for scene graph / layout / render graph / event dispatch | Reverted; TS owns scene graph, reactivity, Flexily layout, render graph, and event dispatch | DEC-014 / Phase 14 |
 | Native scene/layout/render/event experimental flags | Removed from public `mount()` API | DEC-014 / Phase 14 |
-| Paint/composite/transport in TS hot path | Rust owns WGPU paint, composite, Kitty encoding, SHM/file/direct transport, and image assets (canvas is rasterized in TS and uploaded as RGBA) | DEC-014 / Phase 14 |
+| Paint/composite/transport in TS hot path | Rust owns WGPU paint, composite, Kitty encoding, SHM/direct transport, and image assets (canvas is rasterized in TS and uploaded as RGBA) | DEC-014 / Phase 14 |
 
 ---
 
@@ -1548,21 +1548,21 @@ vexart_composite_image_mask_rounded_rect_region
 vexart_composite_readback_rgba
 vexart_composite_readback_region_rgba
 
-// Kitty Transport & Presentation (10)
+// Kitty Transport & Presentation (8)
 vexart_kitty_set_transport
 vexart_kitty_shm_prepare
 vexart_kitty_shm_release
 vexart_kitty_emit_frame_with_stats
-vexart_kitty_emit_layer
-vexart_kitty_emit_layer_target
-vexart_kitty_emit_region_target
+vexart_kitty_emit_frame_shm_owned
+vexart_kitty_emit_frame_shm_ring
 vexart_kitty_delete_layer
-vexart_kitty_emit_placeholder_frame
 vexart_kitty_delete_placeholder
 
-// POSIX SHM Extended & Cleanup (3)
+// POSIX SHM Extended & Cleanup (5)
 vexart_kitty_emit_placeholder_shm_frame
+vexart_kitty_emit_placeholder_shm_ring
 vexart_kitty_shm_is_consumed
+vexart_kitty_shm_is_drained
 vexart_kitty_shm_cleanup_all
 
 // Native Layer Registry (5)

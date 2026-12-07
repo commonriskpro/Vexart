@@ -7,7 +7,7 @@
 
 This document is the definitive technical manual for Large Language Models (LLMs), autonomous agents, and code generation systems building terminal applications with **Vexart**. 
 
-Vexart is not a standard text-mode terminal library (such as `blessed` or `ink`), nor is it a web browser DOM. Vexart is a **pixel-native, GPU-accelerated terminal UI engine**. Applications are written in JSX using a SolidJS Universal Reconciler, laid out with sub-pixel precision using the Flexily engine (Flexbox & CSS Grid), and rasterized through native Rust/WGPU graphics pipelines directly to terminal windows supporting the Kitty Graphics Protocol (over POSIX Shared Memory, file transport, or direct APC streams).
+Vexart is not a standard text-mode terminal library (such as `blessed` or `ink`), nor is it a web browser DOM. Vexart is a **pixel-native, GPU-accelerated terminal UI engine**. Applications are written in JSX using a SolidJS Universal Reconciler, laid out with sub-pixel precision using the Flexily engine (Flexbox & CSS Grid), and rasterized through native Rust/WGPU graphics pipelines directly to terminal windows supporting the Kitty Graphics Protocol (over POSIX Shared Memory or direct APC streams).
 
 ### System Pipeline Architecture
 

@@ -51,7 +51,7 @@ Vexart strictly separates presentation, interaction behavior, visual theming, la
 │  - 50 C FFI exports (#[no_mangle] extern "C" fn vexart_*)               │
 │  - MSDF vector typography (fdsm, ttf-parser, fontdb) & dynamic atlas    │
 │  - Retained layer registry & LRU resource manager (128MB VRAM budget)   │
-│  - Kitty transport: Direct Base64 (4096B zlib), Temp File, POSIX SHM,  │
+│  - Kitty transport: Direct Base64 (4096B zlib), POSIX SHM,              │
 │    and Tmux Unicode Placeholder (U+10EEEE + combining marks via DCS)   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```

@@ -27,7 +27,7 @@ JSX (SolidJS createRenderer)
   → TypeScript scene graph + reactivity (Solid reconciler)
     → TypeScript walk-tree + Flexily layout + render graph + event dispatch
       → Rust libvexart (WGPU paint pipelines + text + image/canvas resources)
-        → Rust composite + Kitty encoding + SHM/file/direct transport
+        → Rust composite + Kitty encoding + SHM/direct transport
           → Terminal (Kitty, Ghostty, Herdr, WezTerm, tmux)
 ```
 
@@ -35,7 +35,7 @@ Current ownership boundary (DEC-014): TypeScript owns scene graph, reactivity,
 walk-tree, layout (Flexily), render graph construction, event dispatch, interaction,
 focus, hit-testing, and canvas rasterization (canvas commands are rasterized in JS
 and uploaded as RGBA textures). Rust owns WGPU paint pipelines, compositing, Kitty
-encoding, SHM/file/direct transport, image assets, GPU resources, and native
+encoding, SHM/direct transport, image assets, GPU resources, and native
 readback/presentation.
 
 The Rust-retained/native scene graph path is historical only. The active model is a
@@ -107,7 +107,7 @@ for details.
 3. **Render graph**: TS converts layout + resolved props into render graph queues.
 4. **Native rendering**: `@vexart/engine` calls `libvexart` via `bun:ffi`.
 5. **Presentation**: Rust/WGPU paints and composites targets, then emits Kitty frames,
-   layers, or dirty regions through direct/file/SHM transport.
+   layers, or dirty regions through direct/SHM transport.
 
 ## Style Guide
 

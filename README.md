@@ -61,7 +61,7 @@ await createApp(() => (
 
 > Vexart targets modern graphical terminals with Kitty graphics protocol and SGR-Pixel mode 1016 support (Ghostty, Kitty, WezTerm, foot, Contour). It exits with a clear error on unsupported terminals.
 >
-> tmux support is experimental and requires user-applied `allow-passthrough all` in tmux. The G-037 physical gate covers Kitty direct and private tmux+SHM runs; offscreen checks are not physical terminal evidence. There is no automatic direct/file fallback or ASCII/cell-based fallback; see [`docs/tmux.md`](docs/tmux.md) for setup and limitations.
+> tmux support is experimental and requires user-applied `allow-passthrough all` in tmux. The G-037 physical gate covers Kitty direct and private tmux+SHM runs; offscreen checks are not physical terminal evidence. There is no automatic direct fallback or ASCII/cell-based fallback; see [`docs/tmux.md`](docs/tmux.md) for setup and limitations.
 
 ## Quick Start
 
@@ -200,7 +200,7 @@ Dependencies flow downward across the active packages: `app → styled → headl
 A single Rust cdylib (`target/release/libvexart.{dylib,so,dll}`) exposing 50 C FFI functions handles all GPU and presentation work:
 - **Paint** — WGPU shaders: SDF rounded rects, shadows, gradients, blur, compositor
 - **MSDF text** — Multi-channel signed-distance-field font rendering + measurement; sharp at any size
-- **Presentation** — GPU readback → zlib compress → Kitty encoding → direct/file/SHM transport write. The entire output path lives in Rust — no pixel data crosses back to JS.
+- **Presentation** — GPU readback → zlib compress → Kitty encoding → direct/SHM transport write. The entire output path lives in Rust — no pixel data crosses back to JS.
 
 Built with:
 ```bash
