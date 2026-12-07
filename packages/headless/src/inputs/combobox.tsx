@@ -6,7 +6,7 @@
  * @public
  */
 
-import { createSignal } from "solid-js"
+import { createMemo, createSignal } from "solid-js"
 import type { JSX } from "solid-js"
 import { useFocus } from "@vexart/engine"
 import { useDisabled } from "../helpers/disabled"
@@ -83,12 +83,12 @@ export function Combobox(props: ComboboxProps) {
   const defaultFilter = (opt: ComboboxOption, q: string) =>
     opt.label.toLowerCase().includes(q.toLowerCase())
 
-  const filtered = () => {
+  const filtered = createMemo(() => {
     const q = query()
     if (!q) return props.options
     const filterFn = props.filter ?? defaultFilter
     return props.options.filter(opt => filterFn(opt, q))
-  }
+  })
 
   const filteredFor = (q: string) => {
     if (!q) return props.options

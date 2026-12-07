@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { createSignal } from "solid-js"
 import { createNode, solidRender, type TGENode } from "@vexart/engine/internal"
 import {
   Markdown,
@@ -117,6 +118,10 @@ describe("parseMarkdown (zero-dep built-in parser)", () => {
   })
 })
 
+function collectText(node: TGENode): string {
+  return node.text + node.children.map(collectText).join("")
+}
+
 suite("Markdown component", () => {
   test("renders out of the box with zero dependencies", () => {
     const root = createNode("root")
@@ -168,6 +173,42 @@ suite("Markdown component", () => {
     try {
       const mdBox = root.children[0]
       expect(mdBox).toBeDefined()
+    } finally {
+      dispose()
+    }
+  })
+
+  test("re-renders block content when streamed content changes in place", () => {
+    const root = createNode("root")
+    const [content, setContent] = createSignal("# Title\n\nHello")
+    const dispose = renderScene(root, () => <Markdown content={content()} width={500} />)
+
+    try {
+      const mdBox = root.children[0]
+      expect(collectText(mdBox)).toBe("TitleHello")
+      const titleBlock = mdBox.children[0]
+
+      // (a) last paragraph grows
+      setContent("# Title\n\nHello world, streaming")
+      expect(collectText(mdBox)).toBe("TitleHello world, streaming")
+      expect(mdBox.children[0]).toBe(titleBlock)
+
+      // (b) token type changes at the same index (paragraph -> heading)
+      setContent("# Title\n\n## Hello")
+      expect(mdBox.children.length).toBe(3)
+      expect(collectText(mdBox)).toBe("TitleHello")
+      expect(mdBox.children[0]).toBe(titleBlock)
+
+      // (c) tokens appended then removed (blank lines tokenize as "space" blocks)
+      setContent("# Title\n\n## Hello\n\nThird\n\nFourth")
+      expect(mdBox.children.length).toBe(7)
+      expect(collectText(mdBox)).toBe("TitleHelloThirdFourth")
+      expect(mdBox.children[0]).toBe(titleBlock)
+
+      setContent("# Title")
+      expect(mdBox.children.length).toBe(1)
+      expect(collectText(mdBox)).toBe("Title")
+      expect(mdBox.children[0]).toBe(titleBlock)
     } finally {
       dispose()
     }
