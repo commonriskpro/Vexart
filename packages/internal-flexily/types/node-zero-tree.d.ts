@@ -27,15 +27,16 @@ export type GridStateSnapshot = {
 };
 export declare function cloneGridCache(cache: GridIntrinsicCycleCache | undefined): GridIntrinsicCycleCache | undefined;
 /**
- * Update the ancestor bit used to guard Grid error transactions.
+ * Re-derive `_hasGridDescendant` from the maintained `_gridChildCount` and propagate a
+ * changed contribution to ancestors (O(1) per level; no sibling rescan).
  */
 export declare function refreshGridDescendant(node: Node): void;
 /**
- * Insert a child node at the specified index with cycle guard and sibling invalidation.
+ * Insert a child node at the specified index with cycle guard. Does not invalidate later siblings.
  */
 export declare function insertChildNode(parent: Node, child: Node, index: number): void;
 /**
- * Remove a child node from parent and invalidate sibling layout validity.
+ * Remove a child node from parent (O(1) lookup via `_siblingHint` when unmoved).
  */
 export declare function removeChildNode(parent: Node, child: Node): boolean;
 /**

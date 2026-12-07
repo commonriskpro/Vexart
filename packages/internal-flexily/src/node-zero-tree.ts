@@ -40,26 +40,47 @@ export function cloneGridCache(cache: GridIntrinsicCycleCache | undefined): Grid
 }
 
 /**
- * Update the ancestor bit used to guard Grid error transactions.
+ * Re-derive the ancestor bit used to guard Grid error transactions.
+ *
+ * `_hasGridDescendant` means "some child is a Grid container or itself has a
+ * Grid descendant". Rather than rescanning every child (O(siblings) per
+ * insert/remove), each node keeps `_gridChildCount`, the number of its children
+ * that currently contribute (`_gridMode || _hasGridDescendant`), and each child
+ * remembers in `_gridCounted` whether it is included in its parent's count.
+ * Call this after changing `node._gridChildCount` or `node._gridMode`; it
+ * propagates a changed contribution up the ancestor chain, stopping at the
+ * first node whose contribution did not change.
  */
 export function refreshGridDescendant(node: Node): void {
   let current: Node | null = node
   while (current !== null) {
-    let hasGrid = false
-    for (const child of current._children) {
-      if (child._gridMode || child._hasGridDescendant) {
-        hasGrid = true
-        break
-      }
-    }
-    if (current._hasGridDescendant === hasGrid) break
-    current._hasGridDescendant = hasGrid
-    current = current._parent
+    current._hasGridDescendant = current._gridChildCount > 0
+    const parent: Node | null = current._parent
+    if (parent === null) break
+    const contributes = current._gridMode || current._hasGridDescendant
+    if (contributes === current._gridCounted) break
+    current._gridCounted = contributes
+    parent._gridChildCount += contributes ? 1 : -1
+    current = parent
   }
 }
 
+/** Index of `child` in `parent._children`, or -1. The stored hint is verified by identity. */
+function indexOfChildNode(parent: Node, child: Node): number {
+  const children = parent._children
+  const hint = child._siblingHint
+  if (children[hint] === child) return hint
+  return children.indexOf(child)
+}
+
 /**
- * Insert a child node at the specified index with cycle guard and sibling invalidation.
+ * Insert a child node at the specified index with cycle guard.
+ *
+ * Later siblings are NOT invalidated: `layoutValid` only gates the constraint
+ * fingerprint in `layoutNode`, and a fingerprint hit is identical to a miss
+ * (a child's result is a pure function of its own subtree and the fingerprint
+ * inputs, which already include the shifted absolute position and the new
+ * available size). The parent is dirtied by the caller and re-runs its child loop.
  */
 export function insertChildNode(parent: Node, child: Node, index: number): void {
   if (child === parent) {
@@ -77,26 +98,33 @@ export function insertChildNode(parent: Node, child: Node, index: number): void 
     child._parent.removeChild(child)
   }
   child._parent = parent
-  const clampedIndex = Math.max(0, Math.min(index, parent._children.length))
-  parent._children.splice(clampedIndex, 0, child)
-  for (let i = clampedIndex + 1; i < parent._children.length; i++) {
-    parent._children[i]!._flex.layoutValid = false
+  const children = parent._children
+  const clampedIndex = Math.max(0, Math.min(index, children.length))
+  if (clampedIndex === children.length) children.push(child)
+  else children.splice(clampedIndex, 0, child)
+  child._siblingHint = clampedIndex
+  if (child._gridMode || child._hasGridDescendant) {
+    child._gridCounted = true
+    parent._gridChildCount++
+    refreshGridDescendant(parent)
   }
-  refreshGridDescendant(parent)
 }
 
 /**
- * Remove a child node from parent and invalidate sibling layout validity.
+ * Remove a child node from parent. Later siblings are not invalidated (see
+ * `insertChildNode`). `child._siblingHint` makes the lookup O(1) when the
+ * child has not moved since it was inserted; otherwise it falls back to a scan.
  */
 export function removeChildNode(parent: Node, child: Node): boolean {
-  const index = parent._children.indexOf(child)
+  const index = indexOfChildNode(parent, child)
   if (index !== -1) {
     parent._children.splice(index, 1)
     child._parent = null
-    for (let i = index; i < parent._children.length; i++) {
-      parent._children[i]!._flex.layoutValid = false
+    if (child._gridCounted) {
+      child._gridCounted = false
+      parent._gridChildCount--
+      refreshGridDescendant(parent)
     }
-    refreshGridDescendant(parent)
     return true
   }
   return false
@@ -111,8 +139,10 @@ export function freeNode(node: Node): void {
   }
   for (const child of node._children) {
     child._parent = null
+    child._gridCounted = false
   }
   node._children = []
+  node._gridChildCount = 0
   node._hasGridDescendant = false
 }
 
@@ -145,8 +175,10 @@ export function resetNode(node: Node): void {
   }
   for (const child of node._children) {
     child._parent = null
+    child._gridCounted = false
   }
   node._children.length = 0
+  node._gridChildCount = 0
   node._hasGridDescendant = false
 
   node.resetStyle()
@@ -209,6 +241,10 @@ export function resetNode(node: Node): void {
   node._flex.lastAbsY = NaN
   node._flex.layoutValid = false
   node._flex.lastDir = 0
+  node._flex.ownLeft = NaN
+  node._flex.ownTop = NaN
+  node._flex.ownWidth = NaN
+  node._flex.ownHeight = NaN
 
   node._isDirty = true
   node._hasNewLayout = false

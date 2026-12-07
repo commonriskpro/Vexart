@@ -14,6 +14,12 @@ export declare class Node extends NodeStyle {
     _parent: Node | null;
     _children: Node[];
     _hasGridDescendant: boolean;
+    /** Number of children with `_gridMode || _hasGridDescendant` (see refreshGridDescendant). */
+    _gridChildCount: number;
+    /** Whether this node is currently included in its parent's `_gridChildCount`. */
+    _gridCounted: boolean;
+    /** Last known index in `_parent._children`; verified by identity, may be stale. */
+    _siblingHint: number;
     _layoutMode: "flex" | "grid";
     _gridMode: boolean;
     _gridStyle: GridStyle | null;

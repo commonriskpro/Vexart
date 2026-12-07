@@ -10,19 +10,34 @@ import type { Node } from "./node-zero.js"
 import { traversalStack } from "./utils.js"
 
 /**
- * Mark subtree as having new layout and clear dirty flags (iterative to avoid stack overflow).
- * This is called after layout completes to reset dirty tracking for all nodes.
+ * Finish a layout pass: clear dirty flags (iterative to avoid stack overflow).
+ *
+ * Only dirty nodes are visited. The tree maintains the invariant
+ * "a dirty node's ancestors are dirty" (Node.markDirty stops at the first dirty
+ * ancestor precisely because everything above it is already dirty; new/reset
+ * nodes start dirty and insertChild marks the parent chain), so a clean node
+ * can never have a dirty descendant and the walk may prune at clean nodes.
+ * Cost is proportional to the number of dirty nodes plus the children of dirty
+ * containers (their flags are inspected), not to the size of the whole tree.
+ *
+ * Clearing must reach dirty nodes the layout pass itself never visited
+ * (display:none subtrees, absolute children skipped by the fingerprint, ...):
+ * a stale dirty flag there would make a later markDirty() stop early and leave
+ * clean ancestors above it, which would then serve stale layout.
+ *
+ * `_hasNewLayout` is set on every visited node; nodes that were recomputed
+ * without being dirty (constraint change) are flagged by layoutNode itself.
  */
 export function markSubtreeLayoutSeen(node: Node): void {
   traversalStack.length = 0
   traversalStack.push(node)
   while (traversalStack.length > 0) {
     const current = traversalStack.pop() as Node
-    // Clear dirty flag - layout is now complete
-    ;(current as Node)["_isDirty"] = false
-    ;(current as Node)["_hasNewLayout"] = true
+    if (!current["_isDirty"] && current !== node) continue
+    current["_isDirty"] = false
+    current["_hasNewLayout"] = true
     for (const child of current.children) {
-      traversalStack.push(child)
+      if (child["_isDirty"]) traversalStack.push(child)
     }
   }
 }
@@ -42,29 +57,4 @@ export function countNodes(node: Node): number {
     }
   }
   return count
-}
-
-/**
- * Propagate position delta to all descendants (iterative to avoid stack overflow).
- * Used when parent position changes but layout is cached.
- *
- * Only updates the constraint fingerprint's lastOffset values, NOT layout.top/left.
- * layout.top/left store RELATIVE positions (relative to parent's border box),
- * so they don't change when an ancestor moves — only the absolute offset
- * (tracked via lastOffsetX/Y) changes.
- */
-export function propagatePositionDelta(node: Node, deltaX: number, deltaY: number): void {
-  traversalStack.length = 0
-  // Start with all children of the node
-  for (const child of node.children) {
-    traversalStack.push(child)
-  }
-  while (traversalStack.length > 0) {
-    const current = traversalStack.pop() as Node
-    current.flex.lastOffsetX += deltaX
-    current.flex.lastOffsetY += deltaY
-    for (const child of current.children) {
-      traversalStack.push(child)
-    }
-  }
 }

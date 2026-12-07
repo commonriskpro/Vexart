@@ -56,8 +56,9 @@ import {
   resolvePositionEdge,
   isEdgeAuto,
   resolveEdgeBorderValue,
+  recordOwnLayout,
+  restoreOwnLayout,
 } from "./layout-helpers.js"
-import { propagatePositionDelta } from "./layout-traversal.js"
 import {
   resetLayoutStats,
   incLayoutNodeCalls,
@@ -67,7 +68,6 @@ import {
 } from "./layout-stats.js"
 import { measureNode } from "./layout-measure.js"
 import {
-  MAX_FLEX_LINES,
   _lineCrossSizes,
   _lineCrossOffsets,
   _lineChildren,
@@ -105,8 +105,11 @@ export function computeLayout(
   try {
     resetLayoutStats()
     getTrace()?.resetCounter()
-    // Clear layout cache from previous pass (important for correct layout after tree changes)
-    root.resetLayoutCache()
+    // NOTE: no whole-tree layout-cache wipe here. Cached sizing results are
+    // invalidated at mutation time by Node.markDirty() along the dirty chain
+    // (see "Incremental invalidation" in node-zero.ts), so a cache entry that
+    // survives to this point is by construction valid for an unchanged subtree
+    // and unchanged own style. Wiping every node made every pass O(total nodes).
     // Pass absolute position (0,0) for root node - used for Yoga-compatible edge rounding
     return layoutNode(root, availableWidth, availableHeight, 0, 0, 0, 0, direction) as GridCalculateResult | undefined
   } finally {
@@ -170,11 +173,25 @@ export function layoutNode(
     layout.top = 0
     layout.width = 0
     layout.height = 0
+    node._hasNewLayout = true
     return
   }
 
-  // Constraint fingerprinting: skip layout if constraints unchanged and node not dirty
+  // Constraint fingerprinting: skip layout if constraints unchanged and node not dirty.
   // Use Object.is() for NaN-safe comparison (NaN === NaN is false, Object.is(NaN, NaN) is true)
+  //
+  // A hit is only sound if the node's whole result is a pure function of
+  // (own subtree, availW, availH, direction, absX, absY). Subtree layout stores
+  // positions relative to the parent and absX/absY cover Yoga edge rounding, so
+  // the descendants are reusable verbatim. The node's own `layout.*` is NOT
+  // reusable verbatim: the parent overwrites it after this call returns (cross
+  // stretch, flex-distribution size override, relative position), so the
+  // current `layout.*` may hold the parent's override from an earlier pass whose
+  // conditions no longer apply. We therefore restore the node's own result from
+  // the copy saved at the end of its last full pass (see flex.own*), which is
+  // exactly what a full pass would write, and let the parent re-apply its
+  // overrides for THIS pass. (No offset-delta patching: it assumed the parent's
+  // previous override is still the right one.)
   const flex = node.flex
   if (
     flex.layoutValid &&
@@ -182,23 +199,18 @@ export function layoutNode(
     Object.is(flex.lastAvailW, availableWidth) &&
     Object.is(flex.lastAvailH, availableHeight) &&
     flex.lastDir === direction &&
+    // absX/absY are fingerprinted: Yoga edge rounding depends on them.
+    // (Relaxing this to integer shifts was tried and breaks the differential
+    // tests.)
     flex.lastAbsX === absX &&
     flex.lastAbsY === absY
   ) {
-    // Constraints unchanged - just update position based on offset delta
     _t?.fingerprintHit(_tn, availableWidth, availableHeight)
-    const deltaX = offsetX - flex.lastOffsetX
-    const deltaY = offsetY - flex.lastOffsetY
-    if (deltaX !== 0 || deltaY !== 0) {
-      layout.left += deltaX
-      layout.top += deltaY
-      flex.lastOffsetX = offsetX
-      flex.lastOffsetY = offsetY
-      // Propagate position delta to all children
-      propagatePositionDelta(node, deltaX, deltaY)
-    }
+    if (restoreOwnLayout(node)) node._hasNewLayout = true
     return
   }
+  // Recomputed (or first computed) in this pass: flag it for consumers.
+  node._hasNewLayout = true
   _t?.fingerprintMiss(_tn, availableWidth, availableHeight, {
     layoutValid: flex.layoutValid,
     isDirty: node.isDirty(),
@@ -1104,25 +1116,37 @@ export function layoutNode(
 
     // Save line data before Phase 8: recursive layoutNode calls for children
     // with sub-children overwrite the global pre-allocated _lineCrossSizes,
-    // _lineCrossOffsets, _lineJustifyStarts, and _lineItemSpacings arrays.
-    // For multi-line layouts, we copy the values into small local arrays.
-    // This allocation is rare (only for multi-line wrapping containers) and
-    // tiny (4 arrays x numLines x 8 bytes).
+    // _lineCrossOffsets, _lineJustifyStarts, _lineItemSpacings arrays and the
+    // _lineChildren[i] lengths. Every per-line value Phase 8 (and the cross-size
+    // computation after it) reads AFTER recursing must therefore come from a
+    // private copy, otherwise the result depends on whether the children were
+    // recomputed (they clobber the scratch) or reused via fingerprint hit (they
+    // do not). For multi-line layouts we copy into small local arrays (rare,
+    // tiny). For the single-line case only two values are read after the first
+    // child recursion, kept in scalars so the common path stays allocation-free.
     let savedLineCrossSizes: Float64Array | null = null
     let savedLineCrossOffsets: Float64Array | null = null
     let savedLineJustifyStarts: Float64Array | null = null
     let savedLineItemSpacings: Float64Array | null = null
+    let savedLineLengths: Int32Array | null = null
+    let savedLine0CrossOffset = 0
+    let savedLine0Length = 0
     if (numLines > 1) {
       savedLineCrossSizes = new Float64Array(numLines)
       savedLineCrossOffsets = new Float64Array(numLines)
       savedLineJustifyStarts = new Float64Array(numLines)
       savedLineItemSpacings = new Float64Array(numLines)
+      savedLineLengths = new Int32Array(numLines)
       for (let i = 0; i < numLines; i++) {
         savedLineCrossSizes[i] = _lineCrossSizes[i]!
         savedLineCrossOffsets[i] = _lineCrossOffsets[i]!
         savedLineJustifyStarts[i] = _lineJustifyStarts[i]!
         savedLineItemSpacings[i] = _lineItemSpacings[i]!
+        savedLineLengths[i] = _lineChildren[i]!.length
       }
+    } else {
+      savedLine0CrossOffset = _lineCrossOffsets[0]!
+      savedLine0Length = _lineChildren[0]!.length
     }
 
     // -----------------------------------------------------------------------
@@ -1183,7 +1207,7 @@ export function layoutNode(
       if (childLineIdx !== currentLineIdx) {
         currentLineIdx = childLineIdx
         lineChildIdx = 0 // Reset position within line
-        currentLineLength = _lineChildren[childLineIdx]!.length
+        currentLineLength = savedLineLengths ? savedLineLengths[childLineIdx]! : savedLine0Length
         // Reset mainPos for new line using line-specific justify offset
         // Use saved arrays for multi-line to avoid corruption by recursive layoutNode
         const lineOffset = savedLineJustifyStarts
@@ -1197,11 +1221,7 @@ export function layoutNode(
 
       // Get cross-axis offset for this child's line
       // Use saved arrays for multi-line to avoid corruption by recursive layoutNode
-      const lineCrossOffset = savedLineCrossOffsets
-        ? savedLineCrossOffsets[childLineIdx]!
-        : childLineIdx < MAX_FLEX_LINES
-          ? _lineCrossOffsets[childLineIdx]
-          : 0
+      const lineCrossOffset = savedLineCrossOffsets ? savedLineCrossOffsets[childLineIdx]! : savedLine0CrossOffset
 
       // For main-axis margins, use computed auto margin values
       // For cross-axis margins, use cached values (auto margins on cross axis handled separately)
@@ -2289,6 +2309,7 @@ export function layoutNode(
   flex.lastAvailH = availableHeight
   flex.lastOffsetX = offsetX
   flex.lastOffsetY = offsetY
+  recordOwnLayout(node)
   flex.lastAbsX = absX
   flex.lastAbsY = absY
   flex.lastDir = direction
