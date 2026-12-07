@@ -163,10 +163,63 @@ pub fn submit_readback_gpu_pass(
     Some(rx)
 }
 
+/// Granularity of the blocking wait in wgpu-hal's Metal backend: `Device::wait` loops
+/// `{ if completed { return }; thread::sleep(1 ms) }` (wgpu-hal 29.0.1, metal/device.rs).
+/// A blocking `poll(Wait)` therefore notices completion only on a tick boundary, which
+/// costs up to one tick (about 1.3 ms measured on Apple Silicon, since a 1 ms sleep
+/// oversleeps) of pure latency per call.
+const HAL_WAIT_TICK: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// How long `wait_for_map` spins on non-blocking polls before handing over to the
+/// blocking wait. Spinning only pays where the hal's tick quantization loses a
+/// meaningful fraction of the wait: the loss is at most one tick regardless of wait
+/// length, so past a few ticks it is small relative to the wait while the spin keeps
+/// a core at 100%. Measured 1080p readbacks complete in 2 ticks (about 85%) or 3 ticks
+/// (about 13%) of the quantized wait, i.e. within roughly 3 * 1.27 ms; 4 ticks covers
+/// that range with one tick of margin. Anything slower is GPU-bound work where the
+/// sleeping wait is the right tool. Worst case is this bound plus today's behaviour.
+const SPIN_BEFORE_WAIT: std::time::Duration = HAL_WAIT_TICK.saturating_mul(4);
+
+/// Block until the `map_async` result for `rx` is available. Returns true only when
+/// the buffer is in the Mapped state.
+///
+/// Phase 1 spins on `poll(Poll)` + `try_recv` for at most `SPIN_BEFORE_WAIT`, avoiding
+/// the hal sleep quantization. Phase 2 is the original blocking `poll(Wait)` + `recv`.
+fn wait_for_map(
+    device: &wgpu::Device,
+    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        let _ = device.poll(wgpu::PollType::Poll);
+        match rx.try_recv() {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => return false,
+            // Not ready yet (or sender dropped: let the blocking path report it).
+            Err(_) => {}
+        }
+        if start.elapsed() >= SPIN_BEFORE_WAIT {
+            break;
+        }
+        std::hint::spin_loop();
+        std::thread::yield_now();
+    }
+    if device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    matches!(rx.recv(), Ok(Ok(())))
+}
+
 /// Consume a staging buffer slot whose map_async was previously initiated.
 ///
-/// Tries non-blocking poll first to avoid CPU wait stalls when GPU work is already
-/// complete; falls back to device.poll(Wait) if needed. Runs the callback over
+/// Spins on non-blocking polls for a bounded window (see `wait_for_map`) and falls
+/// back to device.poll(Wait) if the GPU is slower than that. Runs the callback over
 /// the mapped bytes and safely unmaps the buffer upon return via UnmapGuard.
 pub fn consume_staging_slot<R, F>(
     device: &wgpu::Device,
@@ -178,25 +231,8 @@ pub fn consume_staging_slot<R, F>(
 where
     F: FnOnce(&[u8]) -> R,
 {
-    // Try non-blocking poll first to avoid synchronous CPU wait stalls if GPU work is complete.
-    let _ = device.poll(wgpu::PollType::Poll);
-    match rx.try_recv() {
-        Ok(Ok(())) => {}
-        _ => {
-            if device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .is_err()
-            {
-                return None;
-            }
-            match rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return None,
-            }
-        }
+    if !wait_for_map(device, &rx) {
+        return None;
     }
 
     // Arm the guard strictly after confirming the buffer entered the Mapped state.
