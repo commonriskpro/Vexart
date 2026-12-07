@@ -16,12 +16,14 @@ import type { Layer } from "../ffi/layers"
 import {
   intersectRect,
   rectArea,
+  rectBottom,
+  rectRight,
   type DamageRect,
   type TransformQuad,
 } from "../ffi/damage"
 import { shouldFreezeInteractionLayer } from "../reconciler/interaction"
 import type { LayerBoundary, LayerSlot } from "./types"
-import type { TGENode } from "../ffi/node"
+import { ensureCompositorExtra, type TGENode } from "../ffi/node"
 import type { LayerOpBucket } from "./pipeline-types"
 import {
   canUseRegionalRepaint,
@@ -137,6 +139,29 @@ export function cleanupOrphanLayers(
   return ioMs
 }
 
+/**
+ * The traversal reads the stability counters only through `>= 3` (auto-layer
+ * promotion needs `stable >= 3`, demotion `unstable >= 3`), and every writer is
+ * monotone in them (`++`, reset to 0, `max(1, x)`), so a counter that already
+ * reached the threshold decides identically whatever larger value it holds.
+ * The per-frame update therefore stops counting at the threshold, which turns
+ * the steady-state frame (every node stable, nothing intersecting) into reads
+ * with no stores.
+ */
+const STABILITY_THRESHOLD = 3
+
+function recordUnstableFrame(node: TGENode) {
+  const extra = ensureCompositorExtra(node)
+  if (extra.unstableFrames < STABILITY_THRESHOLD) extra.unstableFrames++
+  if (extra.stableFrames !== 0) extra.stableFrames = 0
+}
+
+function recordStableFrame(node: TGENode) {
+  const extra = ensureCompositorExtra(node)
+  if (extra.stableFrames < STABILITY_THRESHOLD) extra.stableFrames++
+  if (extra.unstableFrames !== 0) extra.unstableFrames = 0
+}
+
 export function updateLayerStabilityCounters(
   preparedSlots: PreparedLayerSlot[],
   slotBoundaryByKey: Map<string, LayerBoundary>,
@@ -145,20 +170,33 @@ export function updateLayerStabilityCounters(
   for (const prepared of preparedSlots) {
     if (prepared.isBackground) {
       const dirty = prepared.dirtyRect
-      for (const [, node] of nodeRefById) {
-        if (node.destroyed || node.kind === "text" || node.kind === "root") continue
-        if (node._layerKey === undefined || node._scrollContainerId !== 0 || (node._layerKey && node._layerKey !== "bg" && node._layerKey !== "root")) continue
-        const nodeDirty = dirty !== null && (
-          !node.layout ||
-          (node.layout.width > 0 && node.layout.height > 0 && intersectRect(node.layout, dirty) !== null)
-        )
-        if (nodeDirty) {
-          node._unstableFrameCount++
-          node._stableFrameCount = 0
-        } else {
-          node._stableFrameCount++
-          node._unstableFrameCount = 0
+      // Same arithmetic as `intersectRect(node.layout, dirty) !== null`, without
+      // allocating the intersection per node (NaN edges behave identically).
+      const dirtyX = dirty !== null ? dirty.x : 0
+      const dirtyY = dirty !== null ? dirty.y : 0
+      const dirtyRight = dirty !== null ? rectRight(dirty) : 0
+      const dirtyBottom = dirty !== null ? rectBottom(dirty) : 0
+      for (const node of nodeRefById.values()) {
+        if (node.destroyed) continue
+        const kind = node.kind
+        if (kind === "text" || kind === "root") continue
+        const layerKey = node._layerKey
+        if (layerKey === undefined || node._scrollContainerId !== 0 || (layerKey && layerKey !== "bg" && layerKey !== "root")) continue
+        let nodeDirty = false
+        if (dirty !== null) {
+          const layout = node.layout
+          if (!layout) {
+            nodeDirty = true
+          } else if (layout.width > 0 && layout.height > 0) {
+            const x = Math.max(layout.x, dirtyX)
+            const y = Math.max(layout.y, dirtyY)
+            const width = Math.min(layout.x + layout.width, dirtyRight) - x
+            const height = Math.min(layout.y + layout.height, dirtyBottom) - y
+            nodeDirty = !(width <= 0 || height <= 0)
+          }
         }
+        if (nodeDirty) recordUnstableFrame(node)
+        else recordStableFrame(node)
       }
       continue
     }
@@ -166,13 +204,8 @@ export function updateLayerStabilityCounters(
     if (!boundary) continue
     const node = nodeRefById.get(boundary.nodeId)
     if (!node) continue
-    if (prepared.dirtyRect) {
-      node._unstableFrameCount++
-      node._stableFrameCount = 0
-    } else {
-      node._stableFrameCount++
-      node._unstableFrameCount = 0
-    }
+    if (prepared.dirtyRect) recordUnstableFrame(node)
+    else recordStableFrame(node)
   }
 }
 
