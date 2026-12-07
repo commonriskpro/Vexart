@@ -136,8 +136,25 @@ export function decodeImageForNode(node: TGENode) {
   extra.cancel = () => { waiting.delete(publish) }
 }
 
+/** Decodes whose publication has not happened yet. Only the test helpers read it. */
+const inflightDecodes = new Set<Promise<void>>()
+
+/**
+ * Resolves once every decode started so far has been published to its nodes.
+ * Returns whether it had to wait for any. Internal: the offscreen render helpers
+ * use it so a capture never races the asynchronous file read and decode.
+ */
+export async function settleImageLoads(): Promise<boolean> {
+  let waited = false
+  while (inflightDecodes.size > 0) {
+    waited = true
+    await Promise.all(inflightDecodes)
+  }
+  return waited
+}
+
 function startDecode(src: string, epoch: number, subscribers: Set<ImageSubscriber>) {
-  void decodeImage(src).then((image) => {
+  const task = decodeImage(src).then((image) => {
     if (generation !== epoch || pendingDecodes.get(src) !== subscribers) return
     pendingDecodes.delete(src)
     if (image) {
@@ -160,6 +177,8 @@ function startDecode(src: string, epoch: number, subscribers: Set<ImageSubscribe
     for (const publish of subscribers) publish(image)
     subscribers.clear()
   })
+  inflightDecodes.add(task)
+  void task.finally(() => { inflightDecodes.delete(task) })
 }
 
 /**
