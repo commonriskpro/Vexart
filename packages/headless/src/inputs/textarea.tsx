@@ -343,8 +343,15 @@ export function Textarea(props: TextareaProps) {
       : DEFAULT_KEY_BINDINGS
 
   // Derived line state
-  const lines = () => textToLines(props.value)
-  const cursorPos = () => offsetToRowCol(lines(), editor.cursor())
+  // Memoized: every key press reads these many times (cursor, viewport, each
+  // rendered line). Recomputing the split per read made a key press cost
+  // O(visible lines x text length).
+  const lines = createMemo(() => textToLines(props.value))
+  const cursorPos = createMemo(
+    () => offsetToRowCol(lines(), editor.cursor()),
+    undefined,
+    { equals: (a, b) => a.row === b.row && a.col === b.col },
+  )
 
   function ensureCursorVisible() {
     const rc = offsetToRowCol(lines(), editor.cursor())
@@ -369,7 +376,7 @@ export function Textarea(props: TextareaProps) {
     }
 
     // Immediate fallback — default color
-    const fallback: HighlightToken[][] = content.split("\n").map((line) => [{ text: line, color: th().fg }])
+    const fallback: HighlightToken[][] = lines().map((line) => [{ text: line, color: th().fg }])
     setSyntaxTokens(fallback)
 
     let cancelled = false

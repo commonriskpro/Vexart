@@ -42,6 +42,7 @@ export {
   layoutSizingCalls,
   layoutPositioningCalls,
   layoutCacheHits,
+  layoutIncrementalPasses,
   resetLayoutStats,
 } from "./layout-stats.js"
 
@@ -65,6 +66,7 @@ import {
   incLayoutSizingCalls,
   incLayoutPositioningCalls,
   incLayoutCacheHits,
+  incLayoutIncrementalPasses,
 } from "./layout-stats.js"
 import { measureNode } from "./layout-measure.js"
 import {
@@ -119,6 +121,341 @@ export function computeLayout(
 }
 
 /**
+ * Phase 5 for ONE relative child: resolve its margins, flex base size, min/max,
+ * flex factors and store them on `child.flex`. Shared by the full child loop and
+ * by the one-dirty-child pass so both produce bit-identical item records.
+ * Returns a nested Grid failure to propagate, otherwise undefined.
+ */
+function collectFlexItem(
+  child: Node,
+  style: Node["style"],
+  isRow: boolean,
+  isReverse: boolean,
+  effectiveReverse: boolean,
+  mainAxisSize: number,
+  crossAxisSize: number,
+  contentWidth: number,
+  direction: number,
+  _t: ReturnType<typeof getTrace>,
+  _tn: number,
+): GridCalculateResult | undefined {
+  const childStyle = child.style
+  const cflex = child.flex
+
+  // Check for auto margins on main axis
+  // Physical indices depend on axis and effective reverse (including RTL):
+  // - Row LTR: main-start=left(0), main-end=right(2)
+  // - Row RTL: main-start=right(2), main-end=left(0)
+  // - Row-reverse LTR: main-start=right(2), main-end=left(0)
+  // - Row-reverse RTL: main-start=left(0), main-end=right(2)
+  // - Column: main-start=top(1), main-end=bottom(3) (RTL doesn't affect column)
+  // - Column-reverse: main-start=bottom(3), main-end=top(1)
+  // For row layouts, use effectiveReverse (which XORs RTL with isReverse)
+  const mainStartIndex = isRow ? (effectiveReverse ? 2 : 0) : isReverse ? 3 : 1
+  const mainEndIndex = isRow ? (effectiveReverse ? 0 : 2) : isReverse ? 1 : 3
+  cflex.mainStartMarginAuto = isEdgeAuto(childStyle.margin, mainStartIndex, style.flexDirection, direction)
+  cflex.mainEndMarginAuto = isEdgeAuto(childStyle.margin, mainEndIndex, style.flexDirection, direction)
+
+  // Cache all 4 resolved margins once (CSS spec: percentages resolve against containing block's WIDTH)
+  // This avoids repeated resolveEdgeValue calls throughout the layout pass
+  cflex.marginL = resolveEdgeValue(childStyle.margin, 0, style.flexDirection, contentWidth, direction)
+  cflex.marginT = resolveEdgeValue(childStyle.margin, 1, style.flexDirection, contentWidth, direction)
+  cflex.marginR = resolveEdgeValue(childStyle.margin, 2, style.flexDirection, contentWidth, direction)
+  cflex.marginB = resolveEdgeValue(childStyle.margin, 3, style.flexDirection, contentWidth, direction)
+
+  // Resolve non-auto margins (auto margins resolve to 0 initially)
+  // Use effectiveReverse for row layouts (accounts for RTL)
+  cflex.mainStartMarginValue = cflex.mainStartMarginAuto
+    ? 0
+    : isRow
+      ? effectiveReverse
+        ? cflex.marginR
+        : cflex.marginL
+      : isReverse
+        ? cflex.marginB
+        : cflex.marginT
+  cflex.mainEndMarginValue = cflex.mainEndMarginAuto
+    ? 0
+    : isRow
+      ? effectiveReverse
+        ? cflex.marginL
+        : cflex.marginR
+      : isReverse
+        ? cflex.marginT
+        : cflex.marginB
+
+  // Total non-auto margin for flex calculations
+  cflex.mainMargin = cflex.mainStartMarginValue + cflex.mainEndMarginValue
+
+  // Determine base size (flex-basis or explicit size)
+  // Guard: percent against NaN (unconstrained) resolves to 0 (CSS/Yoga behavior)
+  let baseSize = 0
+  if (childStyle.flexBasis.unit === C.UNIT_POINT) {
+    baseSize = childStyle.flexBasis.value
+  } else if (childStyle.flexBasis.unit === C.UNIT_PERCENT) {
+    baseSize = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize * (childStyle.flexBasis.value / 100)
+  } else {
+    const sizeVal = isRow ? childStyle.width : childStyle.height
+    if (sizeVal.unit === C.UNIT_POINT) {
+      baseSize = sizeVal.value
+    } else if (sizeVal.unit === C.UNIT_PERCENT) {
+      baseSize = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize * (sizeVal.value / 100)
+    } else if (child.hasMeasureFunc()) {
+      // For auto-sized children with measureFunc,
+      // pre-measure to get intrinsic content size as flex base size.
+      // CSS spec section 9.2: flex base size is content-based regardless of flexGrow.
+      //
+      // When flexGrow > 0, measure UNCONSTRAINED on main axis to get max-content
+      // size. This ensures proportional distribution based on content (e.g., two
+      // text nodes with widths 10 and 20 get proportional shares of free space).
+      // When flexGrow === 0, measure AT_MOST container (original behavior for
+      // justify-content calculation).
+      const crossMargin = isRow ? cflex.marginT + cflex.marginB : cflex.marginL + cflex.marginR
+      const availCross = crossAxisSize - crossMargin
+      // Measure function takes PHYSICAL (width, height), not logical (main, cross).
+      // For row: main=width, cross=height. For column: main=height, cross=width.
+      const wantMaxContent = childStyle.flexGrow > 0
+      const mW = isRow
+        ? wantMaxContent
+          ? Infinity
+          : Number.isNaN(mainAxisSize)
+            ? Infinity
+            : mainAxisSize
+        : Number.isNaN(availCross)
+          ? Infinity
+          : availCross
+      const mH = isRow
+        ? Number.isNaN(availCross)
+          ? Infinity
+          : availCross
+        : wantMaxContent
+          ? Infinity
+          : Number.isNaN(mainAxisSize)
+            ? Infinity
+            : mainAxisSize
+      const mWMode = isRow
+        ? wantMaxContent
+          ? C.MEASURE_MODE_UNDEFINED
+          : C.MEASURE_MODE_AT_MOST
+        : Number.isNaN(availCross)
+          ? C.MEASURE_MODE_UNDEFINED
+          : C.MEASURE_MODE_AT_MOST
+      const mHMode = isRow
+        ? C.MEASURE_MODE_UNDEFINED
+        : wantMaxContent
+          ? C.MEASURE_MODE_UNDEFINED
+          : C.MEASURE_MODE_AT_MOST
+      const measured = child.cachedMeasure(mW, mWMode, mH, mHMode)!
+      baseSize = isRow ? measured.width : measured.height
+    } else if (child.children.length > 0) {
+      // For auto-sized children WITH children but no measureFunc,
+      // recursively compute intrinsic size by laying out with unconstrained main axis
+      // Check cache first to avoid redundant recursive calls
+      const sizingW = isRow ? NaN : crossAxisSize
+      const sizingH = isRow ? crossAxisSize : NaN
+      const cached = child.getCachedLayout(sizingW, sizingH)
+      if (cached) {
+        incLayoutCacheHits()
+        _t?.cacheHit(_tn, sizingW, sizingH, cached.width, cached.height)
+        baseSize = isRow ? cached.width : cached.height
+      } else {
+        _t?.cacheMiss(_tn, sizingW, sizingH)
+        // Use measureNode for sizing-only pass (faster than full layoutNode)
+        // Save layout before measureNode — it overwrites node.layout.width/height
+        // with intrinsic measurements (unconstrained widths -> text doesn't wrap ->
+        // shorter height). Without save/restore, layoutNode's fingerprint check
+        // in Phase 9 would skip re-computation and preserve the corrupted values.
+        const savedW = child.layout.width
+        const savedH = child.layout.height
+        measureNode(child, sizingW, sizingH, direction)
+        const measuredW = child.layout.width
+        const measuredH = child.layout.height
+        child.layout.width = savedW
+        child.layout.height = savedH
+        _t?.measureSaveRestore(_tn, savedW, savedH, measuredW, measuredH)
+        const gridFailure = nestedGridFailure(child)
+        if (gridFailure) return gridFailure
+        baseSize = isRow ? measuredW : measuredH
+        // Cache the result for potential reuse
+        child.setCachedLayout(sizingW, sizingH, measuredW, measuredH)
+      }
+    } else {
+      // For auto-sized LEAF children without measureFunc, use padding + border as minimum
+      // This ensures elements with only padding still have proper size
+      // CSS spec: percentage padding resolves against containing block's WIDTH only
+      // Use resolveEdgeValue to respect logical EDGE_START/END
+      // For row: mainAxisSize is contentWidth; for column: crossAxisSize is contentWidth
+      const parentWidth = isRow ? mainAxisSize : crossAxisSize
+      const childPadding = isRow
+        ? resolveEdgeValue(childStyle.padding, 0, childStyle.flexDirection, parentWidth, direction) +
+          resolveEdgeValue(childStyle.padding, 2, childStyle.flexDirection, parentWidth, direction)
+        : resolveEdgeValue(childStyle.padding, 1, childStyle.flexDirection, parentWidth, direction) +
+          resolveEdgeValue(childStyle.padding, 3, childStyle.flexDirection, parentWidth, direction)
+      const childBorder = isRow
+        ? resolveEdgeBorderValue(childStyle.border, 0, childStyle.flexDirection, direction) +
+          resolveEdgeBorderValue(childStyle.border, 2, childStyle.flexDirection, direction)
+        : resolveEdgeBorderValue(childStyle.border, 1, childStyle.flexDirection, direction) +
+          resolveEdgeBorderValue(childStyle.border, 3, childStyle.flexDirection, direction)
+      baseSize = childPadding + childBorder
+    }
+  }
+
+  // Min/max on main axis
+  const minVal = isRow ? childStyle.minWidth : childStyle.minHeight
+  const maxVal = isRow ? childStyle.maxWidth : childStyle.maxHeight
+  cflex.minMain = minVal.unit !== C.UNIT_UNDEFINED ? resolveValue(minVal, mainAxisSize) : 0
+  cflex.maxMain = maxVal.unit !== C.UNIT_UNDEFINED ? resolveValue(maxVal, mainAxisSize) : Infinity
+
+  // Store flex factors from style
+  cflex.flexGrow = childStyle.flexGrow
+  // CSS spec 4.5: overflow containers have automatic min-size = 0 and can shrink
+  // below content size. Yoga defaults flexShrink to 0, preventing this. For
+  // overflow:hidden/scroll children, ensure flexShrink >= 1 so they participate
+  // in negative free space distribution (matching CSS behavior).
+  //
+  // Measured items with flexGrow > 0 use max-content as base size (CSS section 9.2).
+  // When their total base sizes exceed the container, they must be shrinkable so
+  // the flex algorithm can distribute negative free space. Without this, a single
+  // flexGrow text node whose content exceeds the container would overflow instead
+  // of filling the remaining space.
+  let shrink = childStyle.flexShrink
+  if (childStyle.overflow !== C.OVERFLOW_VISIBLE) shrink = Math.max(shrink, 1)
+  if (child.hasMeasureFunc() && childStyle.flexGrow > 0) shrink = Math.max(shrink, 1)
+  // Fit-content children must shrink when they exceed available space.
+  // CSS fit-content = min(max-content, available) — the child should never
+  // overflow the parent when there's negative free space.
+  const mainDim = isRow ? childStyle.width : childStyle.height
+  if (mainDim.unit === C.UNIT_FIT_CONTENT || mainDim.unit === C.UNIT_SNUG_CONTENT) {
+    shrink = Math.max(shrink, 1)
+  }
+  cflex.flexShrink = shrink
+
+  // Store base and main size (start from base size - distribution happens from here)
+  cflex.baseSize = baseSize
+  cflex.mainSize = baseSize
+  cflex.frozen = false // Will be set during distribution
+  return undefined
+}
+
+const NO_CHILDREN: readonly Node[] = []
+
+/**
+ * Move children `from..to-1` by `delta` along the main axis without
+ * recomputing them. Only reached for children recorded `shiftSafe`, for which a
+ * pass at the shifted position produces exactly the shifted result: their
+ * relative main position moves by `delta`, their fingerprint position moves by
+ * `delta`, and nothing else about them changes.
+ */
+function shiftSiblings(siblings: readonly Node[], from: number, to: number, delta: number, isRow: boolean): void {
+  for (let i = from; i < to; i++) {
+    const sibling = siblings[i]!
+    const f = sibling.flex
+    f.mainPosStart += delta
+    if (isRow) {
+      sibling.layout.left += delta
+      f.lastAbsX += delta
+      f.lastOffsetX += delta
+    } else {
+      sibling.layout.top += delta
+      f.lastAbsY += delta
+      f.lastOffsetY += delta
+    }
+    sibling._hasNewLayout = true
+  }
+}
+
+/**
+ * Incremental child pass, step 1: decide whether this pass can revisit only the
+ * children that turned dirty since the last pass, and if so redo their Phase 5
+ * item records.
+ *
+ * Sound because the previous pass of this node (a full pass or an incremental
+ * one) left records proving that a child's result cannot depend on its
+ * siblings except through a main-axis offset (see `fpEligibleOut` in
+ * layoutNode), the node itself did not change (`_selfDirty`), and the pass
+ * constraints are exactly the ones the records were made for. Every clean
+ * child therefore has exactly the item record it would get again.
+ *
+ * Returns the number of dirty children to position (sorted by index in
+ * `node._dirtyKids`), -1 to run the full child loop, or a nested Grid failure.
+ */
+function prepareIncrementalChildren(
+  node: Node,
+  style: Node["style"],
+  availableWidth: number,
+  availableHeight: number,
+  direction: number,
+  absX: number,
+  absY: number,
+  isRow: boolean,
+  isReverse: boolean,
+  effectiveReverse: boolean,
+  mainAxisSize: number,
+  crossAxisSize: number,
+  contentWidth: number,
+  _t: ReturnType<typeof getTrace>,
+  _tn: number,
+): number | GridCalculateResult {
+  const flex = node.flex
+  if (
+    node._selfDirty ||
+    node._dirtyOverflow ||
+    !Object.is(flex.lastAvailW, availableWidth) ||
+    !Object.is(flex.lastAvailH, availableHeight) ||
+    flex.lastDir !== direction ||
+    flex.lastAbsX !== absX ||
+    flex.lastAbsY !== absY
+  ) {
+    return -1
+  }
+  const kids = node._dirtyKids
+  const total = node._dirtyKidCount
+  // Validate and sort by index (insertion sort, at most MAX_DIRTY_KIDS), drop duplicates.
+  for (let i = 0; i < total; i++) {
+    const kid = kids[i]!
+    if (kid._parent !== node || kid.flex.relativeIndex < 0) return -1
+    const key = kid.flex.relativeIndex
+    let j = i - 1
+    while (j >= 0 && kids[j]!.flex.relativeIndex > key) {
+      kids[j + 1] = kids[j]!
+      j--
+    }
+    kids[j + 1] = kid
+  }
+  let count = 0
+  for (let i = 0; i < total; i++) {
+    if (count > 0 && kids[count - 1] === kids[i]) continue
+    kids[count++] = kids[i]!
+  }
+  for (let i = 0; i < count; i++) {
+    const kid = kids[i]!
+    const kidStyle = kid.style
+    if (kidStyle.display === C.DISPLAY_NONE || kidStyle.positionType === C.POSITION_TYPE_ABSOLUTE) return -1
+    if (kidStyle.alignSelf === C.ALIGN_BASELINE) return -1
+    const gridFailure = collectFlexItem(
+      kid,
+      style,
+      isRow,
+      isReverse,
+      effectiveReverse,
+      mainAxisSize,
+      crossAxisSize,
+      contentWidth,
+      direction,
+      _t,
+      _tn,
+    )
+    if (gridFailure) return gridFailure
+    const cf = kid.flex
+    if (cf.flexGrow !== 0 || cf.flexShrink !== 0 || cf.mainStartMarginAuto || cf.mainEndMarginAuto) return -1
+    // Nothing flexes: the final main size is the base size clamped (Phase 6a).
+    cf.mainSize = Math.max(cf.minMain, Math.min(cf.maxMain, cf.mainSize))
+  }
+  node._dirtyKidCount = count
+  return count
+}
+
+/**
  * Layout a node and its children.
  *
  * @param absX - Absolute X position from document root (for Yoga-compatible edge rounding)
@@ -137,6 +474,8 @@ export function layoutNode(
   // Read the stable mode bit directly; this is on the hot path for every Flex
   // node and must not pay for a method dispatch per node.
   if ((node as unknown as { readonly _gridMode: boolean })._gridMode) {
+    // Grid rounds in its own way: never treat it as shift-invariant.
+    node.flex.intSafe = false
     return layoutGridNode(node, availableWidth, availableHeight, offsetX, offsetY, absX, absY, direction)
   }
   incLayoutNodeCalls()
@@ -174,6 +513,7 @@ export function layoutNode(
     layout.width = 0
     layout.height = 0
     node._hasNewLayout = true
+    node.flex.intSafe = true
     return
   }
 
@@ -386,6 +726,7 @@ export function layoutNode(
     layout.height = Math.round(nodeHeight)
     layout.left = Math.round(offsetX + marginLeft)
     layout.top = Math.round(offsetY + marginTop)
+    flex.intSafe = true
     return
   }
 
@@ -402,6 +743,7 @@ export function layoutNode(
     layout.height = Math.round(nodeHeight)
     layout.left = Math.round(offsetX + marginLeft)
     layout.top = Math.round(offsetY + marginTop)
+    flex.intSafe = true
     return
   }
 
@@ -429,210 +771,64 @@ export function layoutNode(
   let totalBaseMain = 0
   let relativeCount = 0
   let totalAutoMargins = 0 // Count auto margins during this pass
+  let flexItems = 0 // Children that can grow or shrink
   let hasBaselineAlignment = style.alignItems === C.ALIGN_BASELINE
 
-  for (const child of node.children) {
+  // Incremental child pass: when the last pass left valid per-child records and
+  // only a few children turned dirty, revisit just those (see
+  // `prepareIncrementalChildren`). `dirtyCount` is the number of children to
+  // revisit; -1 means "run the full child loop".
+  let dirtyCount = -1
+  if (flex.fpValid) {
+    const prepared = prepareIncrementalChildren(
+      node,
+      style,
+      availableWidth,
+      availableHeight,
+      direction,
+      absX,
+      absY,
+      isRow,
+      isReverse,
+      effectiveReverse,
+      mainAxisSize,
+      crossAxisSize,
+      contentWidth,
+      _t,
+      _tn,
+    )
+    if (typeof prepared !== "number") return prepared
+    dirtyCount = prepared
+  }
+  const fast = dirtyCount >= 0
+  // A pass that fails halfway must not leave records that look valid.
+  flex.fpValid = false
+  if (fast) relativeCount = node.children.length
+
+  for (const child of fast ? NO_CHILDREN : node.children) {
     // Mark relativeIndex (-1 for absolute/hidden, 0+ for relative)
     if (child.style.display === C.DISPLAY_NONE || child.style.positionType === C.POSITION_TYPE_ABSOLUTE) {
       child.flex.relativeIndex = -1
       continue
     }
     child.flex.relativeIndex = relativeCount++
-    const childStyle = child.style
+    const gridFailure = collectFlexItem(
+      child,
+      style,
+      isRow,
+      isReverse,
+      effectiveReverse,
+      mainAxisSize,
+      crossAxisSize,
+      contentWidth,
+      direction,
+      _t,
+      _tn,
+    )
+    if (gridFailure) return gridFailure
     const cflex = child.flex
-
-    // Check for auto margins on main axis
-    // Physical indices depend on axis and effective reverse (including RTL):
-    // - Row LTR: main-start=left(0), main-end=right(2)
-    // - Row RTL: main-start=right(2), main-end=left(0)
-    // - Row-reverse LTR: main-start=right(2), main-end=left(0)
-    // - Row-reverse RTL: main-start=left(0), main-end=right(2)
-    // - Column: main-start=top(1), main-end=bottom(3) (RTL doesn't affect column)
-    // - Column-reverse: main-start=bottom(3), main-end=top(1)
-    // For row layouts, use effectiveReverse (which XORs RTL with isReverse)
-    const mainStartIndex = isRow ? (effectiveReverse ? 2 : 0) : isReverse ? 3 : 1
-    const mainEndIndex = isRow ? (effectiveReverse ? 0 : 2) : isReverse ? 1 : 3
-    cflex.mainStartMarginAuto = isEdgeAuto(childStyle.margin, mainStartIndex, style.flexDirection, direction)
-    cflex.mainEndMarginAuto = isEdgeAuto(childStyle.margin, mainEndIndex, style.flexDirection, direction)
-
-    // Cache all 4 resolved margins once (CSS spec: percentages resolve against containing block's WIDTH)
-    // This avoids repeated resolveEdgeValue calls throughout the layout pass
-    cflex.marginL = resolveEdgeValue(childStyle.margin, 0, style.flexDirection, contentWidth, direction)
-    cflex.marginT = resolveEdgeValue(childStyle.margin, 1, style.flexDirection, contentWidth, direction)
-    cflex.marginR = resolveEdgeValue(childStyle.margin, 2, style.flexDirection, contentWidth, direction)
-    cflex.marginB = resolveEdgeValue(childStyle.margin, 3, style.flexDirection, contentWidth, direction)
-
-    // Resolve non-auto margins (auto margins resolve to 0 initially)
-    // Use effectiveReverse for row layouts (accounts for RTL)
-    cflex.mainStartMarginValue = cflex.mainStartMarginAuto
-      ? 0
-      : isRow
-        ? effectiveReverse
-          ? cflex.marginR
-          : cflex.marginL
-        : isReverse
-          ? cflex.marginB
-          : cflex.marginT
-    cflex.mainEndMarginValue = cflex.mainEndMarginAuto
-      ? 0
-      : isRow
-        ? effectiveReverse
-          ? cflex.marginL
-          : cflex.marginR
-        : isReverse
-          ? cflex.marginT
-          : cflex.marginB
-
-    // Total non-auto margin for flex calculations
-    cflex.mainMargin = cflex.mainStartMarginValue + cflex.mainEndMarginValue
-
-    // Determine base size (flex-basis or explicit size)
-    // Guard: percent against NaN (unconstrained) resolves to 0 (CSS/Yoga behavior)
-    let baseSize = 0
-    if (childStyle.flexBasis.unit === C.UNIT_POINT) {
-      baseSize = childStyle.flexBasis.value
-    } else if (childStyle.flexBasis.unit === C.UNIT_PERCENT) {
-      baseSize = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize * (childStyle.flexBasis.value / 100)
-    } else {
-      const sizeVal = isRow ? childStyle.width : childStyle.height
-      if (sizeVal.unit === C.UNIT_POINT) {
-        baseSize = sizeVal.value
-      } else if (sizeVal.unit === C.UNIT_PERCENT) {
-        baseSize = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize * (sizeVal.value / 100)
-      } else if (child.hasMeasureFunc()) {
-        // For auto-sized children with measureFunc,
-        // pre-measure to get intrinsic content size as flex base size.
-        // CSS spec section 9.2: flex base size is content-based regardless of flexGrow.
-        //
-        // When flexGrow > 0, measure UNCONSTRAINED on main axis to get max-content
-        // size. This ensures proportional distribution based on content (e.g., two
-        // text nodes with widths 10 and 20 get proportional shares of free space).
-        // When flexGrow === 0, measure AT_MOST container (original behavior for
-        // justify-content calculation).
-        const crossMargin = isRow ? cflex.marginT + cflex.marginB : cflex.marginL + cflex.marginR
-        const availCross = crossAxisSize - crossMargin
-        // Measure function takes PHYSICAL (width, height), not logical (main, cross).
-        // For row: main=width, cross=height. For column: main=height, cross=width.
-        const wantMaxContent = childStyle.flexGrow > 0
-        const mW = isRow
-          ? wantMaxContent
-            ? Infinity
-            : Number.isNaN(mainAxisSize)
-              ? Infinity
-              : mainAxisSize
-          : Number.isNaN(availCross)
-            ? Infinity
-            : availCross
-        const mH = isRow
-          ? Number.isNaN(availCross)
-            ? Infinity
-            : availCross
-          : wantMaxContent
-            ? Infinity
-            : Number.isNaN(mainAxisSize)
-              ? Infinity
-              : mainAxisSize
-        const mWMode = isRow
-          ? wantMaxContent
-            ? C.MEASURE_MODE_UNDEFINED
-            : C.MEASURE_MODE_AT_MOST
-          : Number.isNaN(availCross)
-            ? C.MEASURE_MODE_UNDEFINED
-            : C.MEASURE_MODE_AT_MOST
-        const mHMode = isRow
-          ? C.MEASURE_MODE_UNDEFINED
-          : wantMaxContent
-            ? C.MEASURE_MODE_UNDEFINED
-            : C.MEASURE_MODE_AT_MOST
-        const measured = child.cachedMeasure(mW, mWMode, mH, mHMode)!
-        baseSize = isRow ? measured.width : measured.height
-      } else if (child.children.length > 0) {
-        // For auto-sized children WITH children but no measureFunc,
-        // recursively compute intrinsic size by laying out with unconstrained main axis
-        // Check cache first to avoid redundant recursive calls
-        const sizingW = isRow ? NaN : crossAxisSize
-        const sizingH = isRow ? crossAxisSize : NaN
-        const cached = child.getCachedLayout(sizingW, sizingH)
-        if (cached) {
-          incLayoutCacheHits()
-          _t?.cacheHit(_tn, sizingW, sizingH, cached.width, cached.height)
-          baseSize = isRow ? cached.width : cached.height
-        } else {
-          _t?.cacheMiss(_tn, sizingW, sizingH)
-          // Use measureNode for sizing-only pass (faster than full layoutNode)
-          // Save layout before measureNode — it overwrites node.layout.width/height
-          // with intrinsic measurements (unconstrained widths -> text doesn't wrap ->
-          // shorter height). Without save/restore, layoutNode's fingerprint check
-          // in Phase 9 would skip re-computation and preserve the corrupted values.
-          const savedW = child.layout.width
-          const savedH = child.layout.height
-          measureNode(child, sizingW, sizingH, direction)
-          const measuredW = child.layout.width
-          const measuredH = child.layout.height
-          child.layout.width = savedW
-          child.layout.height = savedH
-          _t?.measureSaveRestore(_tn, savedW, savedH, measuredW, measuredH)
-          const gridFailure = nestedGridFailure(child)
-          if (gridFailure) return gridFailure
-          baseSize = isRow ? measuredW : measuredH
-          // Cache the result for potential reuse
-          child.setCachedLayout(sizingW, sizingH, measuredW, measuredH)
-        }
-      } else {
-        // For auto-sized LEAF children without measureFunc, use padding + border as minimum
-        // This ensures elements with only padding still have proper size
-        // CSS spec: percentage padding resolves against containing block's WIDTH only
-        // Use resolveEdgeValue to respect logical EDGE_START/END
-        // For row: mainAxisSize is contentWidth; for column: crossAxisSize is contentWidth
-        const parentWidth = isRow ? mainAxisSize : crossAxisSize
-        const childPadding = isRow
-          ? resolveEdgeValue(childStyle.padding, 0, childStyle.flexDirection, parentWidth, direction) +
-            resolveEdgeValue(childStyle.padding, 2, childStyle.flexDirection, parentWidth, direction)
-          : resolveEdgeValue(childStyle.padding, 1, childStyle.flexDirection, parentWidth, direction) +
-            resolveEdgeValue(childStyle.padding, 3, childStyle.flexDirection, parentWidth, direction)
-        const childBorder = isRow
-          ? resolveEdgeBorderValue(childStyle.border, 0, childStyle.flexDirection, direction) +
-            resolveEdgeBorderValue(childStyle.border, 2, childStyle.flexDirection, direction)
-          : resolveEdgeBorderValue(childStyle.border, 1, childStyle.flexDirection, direction) +
-            resolveEdgeBorderValue(childStyle.border, 3, childStyle.flexDirection, direction)
-        baseSize = childPadding + childBorder
-      }
-    }
-
-    // Min/max on main axis
-    const minVal = isRow ? childStyle.minWidth : childStyle.minHeight
-    const maxVal = isRow ? childStyle.maxWidth : childStyle.maxHeight
-    cflex.minMain = minVal.unit !== C.UNIT_UNDEFINED ? resolveValue(minVal, mainAxisSize) : 0
-    cflex.maxMain = maxVal.unit !== C.UNIT_UNDEFINED ? resolveValue(maxVal, mainAxisSize) : Infinity
-
-    // Store flex factors from style
-    cflex.flexGrow = childStyle.flexGrow
-    // CSS spec 4.5: overflow containers have automatic min-size = 0 and can shrink
-    // below content size. Yoga defaults flexShrink to 0, preventing this. For
-    // overflow:hidden/scroll children, ensure flexShrink >= 1 so they participate
-    // in negative free space distribution (matching CSS behavior).
-    //
-    // Measured items with flexGrow > 0 use max-content as base size (CSS section 9.2).
-    // When their total base sizes exceed the container, they must be shrinkable so
-    // the flex algorithm can distribute negative free space. Without this, a single
-    // flexGrow text node whose content exceeds the container would overflow instead
-    // of filling the remaining space.
-    let shrink = childStyle.flexShrink
-    if (childStyle.overflow !== C.OVERFLOW_VISIBLE) shrink = Math.max(shrink, 1)
-    if (child.hasMeasureFunc() && childStyle.flexGrow > 0) shrink = Math.max(shrink, 1)
-    // Fit-content children must shrink when they exceed available space.
-    // CSS fit-content = min(max-content, available) — the child should never
-    // overflow the parent when there's negative free space.
-    const mainDim = isRow ? childStyle.width : childStyle.height
-    if (mainDim.unit === C.UNIT_FIT_CONTENT || mainDim.unit === C.UNIT_SNUG_CONTENT) {
-      shrink = Math.max(shrink, 1)
-    }
-    cflex.flexShrink = shrink
-
-    // Store base and main size (start from base size - distribution happens from here)
-    cflex.baseSize = baseSize
-    cflex.mainSize = baseSize
-    cflex.frozen = false // Will be set during distribution
+    const childStyle = child.style
+    const baseSize = cflex.baseSize
 
     // Free space calculation uses BASE sizes (per Yoga/CSS spec algorithm)
     // The freeze loop handles min/max clamping iteratively
@@ -641,6 +837,7 @@ export function layoutNode(
     // Count auto margins for later distribution
     if (cflex.mainStartMarginAuto) totalAutoMargins++
     if (cflex.mainEndMarginAuto) totalAutoMargins++
+    if (cflex.flexGrow !== 0 || cflex.flexShrink !== 0) flexItems++
 
     // Check for baseline alignment
     if (!hasBaselineAlignment && childStyle.alignSelf === C.ALIGN_BASELINE) {
@@ -649,504 +846,538 @@ export function layoutNode(
   }
 
   log.debug?.("layoutNode: node.children=%d, relativeCount=%d", node.children.length, relativeCount)
+  let fpEligibleOut = false
+  let fpUsedMainOut = 0
+  let fpUnsafeOut = 0
+  let fpAbsUnsafeOut = 0
   if (relativeCount > 0) {
-    // -----------------------------------------------------------------------
-    // PHASE 6a: Flex Line Breaking and Space Distribution
-    // -----------------------------------------------------------------------
-    // Break children into lines (for flex-wrap).
-    // Distribute free space using grow/shrink factors.
-    // Apply min/max constraints.
-
-    // Break children into flex lines for wrap support (zero allocation - sets child.flex.lineIndex)
-    const numLines = breakIntoLines(node, relativeCount, mainAxisSize, mainGap, style.flexWrap)
+    // A one-dirty-child pass keeps every per-line value from the previous pass:
+    // the gate in `fpEligible` only allows a single, non-wrapping, flex-start
+    // line with no flexing items, whose line values are constants.
+    let numLines = 1
     const crossGap = isRow ? style.gap[1] : style.gap[0]
-
-    // Process each line: distribute flex space
-    // Uses pre-collected _lineChildren to avoid O(n*m) iteration
-    for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
-      const lineChildren = _lineChildren[lineIdx]!
-      const lineLength = lineChildren.length
-      if (lineLength === 0) continue
-
-      // Calculate total base main and gaps for this line
-      let lineTotalBaseMain = 0
-      for (let i = 0; i < lineLength; i++) {
-        const c = lineChildren[i]!
-        lineTotalBaseMain += c.flex.baseSize + c.flex.mainMargin
-      }
-      const lineTotalGaps = lineLength > 1 ? mainGap * (lineLength - 1) : 0
-
-      // Distribute free space using grow or shrink factors
-      let effectiveMainSize = mainAxisSize
-      if (Number.isNaN(mainAxisSize)) {
-        // Shrink-wrap mode - check if max constraint applies
-        const maxMainVal = isRow ? style.maxWidth : style.maxHeight
-        if (maxMainVal.unit !== C.UNIT_UNDEFINED) {
-          const maxMain = resolveValue(maxMainVal, isRow ? availableWidth : availableHeight)
-          if (!Number.isNaN(maxMain) && lineTotalBaseMain + lineTotalGaps > maxMain) {
-            const innerMain = isRow ? innerLeft + innerRight : innerTop + innerBottom
-            effectiveMainSize = maxMain - innerMain
-          }
-        }
-      }
-
-      if (!Number.isNaN(effectiveMainSize)) {
-        const adjustedFreeSpace = effectiveMainSize - lineTotalBaseMain - lineTotalGaps
-        distributeFlexSpaceForLine(lineChildren, adjustedFreeSpace)
-      }
-
-      // Apply min/max constraints to final sizes
-      for (let i = 0; i < lineLength; i++) {
-        const f = lineChildren[i]!.flex
-        f.mainSize = Math.max(f.minMain, Math.min(f.maxMain, f.mainSize))
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // PHASE 6b: Justify-Content and Auto Margins (Per-Line)
-    // -----------------------------------------------------------------------
-    // Distribute remaining free space on main axis PER LINE.
-    // Auto margins absorb space first, then justify-content applies.
-    // This fixes multi-line wrap layouts to match CSS spec behavior.
-
-    // Compute per-line justify-content and auto margins
-    for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
-      const lineChildren = _lineChildren[lineIdx]!
-      const lineLength = lineChildren.length
-      if (lineLength === 0) {
-        _lineJustifyStarts[lineIdx] = 0
-        _lineItemSpacings[lineIdx] = mainGap
-        continue
-      }
-
-      // Calculate used main axis space for this line
-      let lineUsedMain = 0
-      let lineAutoMargins = 0
-      for (let i = 0; i < lineLength; i++) {
-        const c = lineChildren[i]!
-        lineUsedMain += c.flex.mainSize + c.flex.mainMargin
-        if (c.flex.mainStartMarginAuto) lineAutoMargins++
-        if (c.flex.mainEndMarginAuto) lineAutoMargins++
-      }
-      const lineGaps = lineLength > 1 ? mainGap * (lineLength - 1) : 0
-      lineUsedMain += lineGaps
-
-      // For auto-sized containers (NaN mainAxisSize), there's no remaining space to justify
-      const lineRemainingSpace = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize - lineUsedMain
-
-      // Handle auto margins on main axis (per-line)
-      // Auto margins absorb free space BEFORE justify-content
-      const lineHasAutoMargins = lineAutoMargins > 0
-
-      if (lineHasAutoMargins) {
-        // Auto margins absorb remaining space for this line
-        // CSS spec: auto margins don't absorb negative free space (overflow case)
-        const positiveRemaining = Math.max(0, lineRemainingSpace)
-        const autoMarginValue = positiveRemaining / lineAutoMargins
-        for (let i = 0; i < lineLength; i++) {
-          const child = lineChildren[i]!
-          if (child.flex.mainStartMarginAuto) {
-            child.flex.mainStartMarginValue = autoMarginValue
-          }
-          if (child.flex.mainEndMarginAuto) {
-            child.flex.mainEndMarginValue = autoMarginValue
-          }
-        }
-      }
-
-      // Calculate justify-content offset and spacing for this line
-      let lineStartOffset = 0
-      let lineItemSpacing = mainGap
-
-      // justify-content is ignored when any auto margins exist on this line
-      if (!lineHasAutoMargins) {
-        // CSS spec behavior for overflow (negative remaining space):
-        // - flex-end/center: allow negative offset (items can overflow at start)
-        // - space-between/around/evenly: fall back to flex-start (no negative spacing)
-        switch (style.justifyContent) {
-          case C.JUSTIFY_FLEX_END:
-            // Allow negative offset for overflow (matches Yoga/CSS behavior)
-            lineStartOffset = lineRemainingSpace
-            break
-          case C.JUSTIFY_CENTER:
-            // Allow negative offset for overflow (matches Yoga/CSS behavior)
-            lineStartOffset = lineRemainingSpace / 2
-            break
-          case C.JUSTIFY_SPACE_BETWEEN:
-            // Only apply space-between when remaining space is positive
-            if (lineLength > 1 && lineRemainingSpace > 0) {
-              lineItemSpacing = mainGap + lineRemainingSpace / (lineLength - 1)
-            }
-            break
-          case C.JUSTIFY_SPACE_AROUND:
-            // Only apply space-around when remaining space is positive
-            if (lineLength > 0 && lineRemainingSpace > 0) {
-              const extraSpace = lineRemainingSpace / lineLength
-              lineStartOffset = extraSpace / 2
-              lineItemSpacing = mainGap + extraSpace
-            }
-            break
-          case C.JUSTIFY_SPACE_EVENLY:
-            // Only apply space-evenly when remaining space is positive
-            if (lineLength > 0 && lineRemainingSpace > 0) {
-              const extraSpace = lineRemainingSpace / (lineLength + 1)
-              lineStartOffset = extraSpace
-              lineItemSpacing = mainGap + extraSpace
-            }
-            break
-        }
-      }
-
-      _lineJustifyStarts[lineIdx] = lineStartOffset
-      _lineItemSpacings[lineIdx] = lineItemSpacing
-    }
-
-    // For backwards compatibility, set global values for single-line case
-    const startOffset = _lineJustifyStarts[0]
-    const itemSpacing = _lineItemSpacings[0]
-
-    // NOTE: We do NOT round sizes here. Instead, we use edge-based rounding below.
-    // This ensures adjacent elements share exact boundaries without gaps.
-    // The key insight: round(pos) gives the edge position, width = round(end) - round(start)
-
-    // -----------------------------------------------------------------------
-    // PHASE 6c: Baseline Alignment (Pre-computation)
-    // -----------------------------------------------------------------------
-    // For align-items: baseline, compute each child's baseline and find max.
-    // Uses baselineFunc if provided, otherwise falls back to content box bottom.
-
-    // Compute baseline alignment info if needed (hasBaselineAlignment computed in flex info pass)
-    // For ALIGN_BASELINE in row direction, we need to know the max baseline first
-    // Zero-alloc: store baseline in child.flex.baseline, not a temporary array
+    let startOffset = 0
+    let itemSpacing = mainGap
+    // Baseline state: only meaningful when `hasBaselineAlignment` (never in a
+    // one-dirty-child pass).
     let maxBaseline = 0
     // baselineZoneHeight: the effective cross-axis size that non-baseline children
     // align within when baseline alignment is present. This is max(maxBaseline, maxChildHeight).
     // Only meaningful when alignItems != ALIGN_BASELINE but some children have alignSelf=baseline.
     let baselineZoneHeight = 0
     const alignItemsIsBaseline = style.alignItems === C.ALIGN_BASELINE
-
-    if (hasBaselineAlignment && isRow) {
-      // First pass: compute each child's baseline and find the maximum
-      let maxChildHeight = 0
-      for (const child of node.children) {
-        if (child.flex.relativeIndex < 0) continue
-        const childStyle = child.style
-
-        // Get cross-axis (top) margin for this child - use cached value
-        const topMargin = child.flex.marginT
-
-        // Compute child's dimensions - need to do a mini-layout or use the cached size
-        // For children with explicit dimensions, use those
-        // For auto-sized children, we need to layout them first
-        let childWidth: number
-        let childHeight: number
-        const widthDim = childStyle.width
-        const heightDim = childStyle.height
-
-        // Get width for baseline function
-        if (widthDim.unit === C.UNIT_POINT) {
-          childWidth = widthDim.value
-        } else if (widthDim.unit === C.UNIT_PERCENT && !Number.isNaN(mainAxisSize)) {
-          childWidth = mainAxisSize * (widthDim.value / 100)
-        } else {
-          childWidth = child.flex.mainSize
-        }
-
-        // Get height for baseline
-        if (heightDim.unit === C.UNIT_POINT) {
-          childHeight = heightDim.value
-        } else if (heightDim.unit === C.UNIT_PERCENT && !Number.isNaN(crossAxisSize)) {
-          childHeight = crossAxisSize * (heightDim.value / 100)
-        } else {
-          // Auto height - need to layout to get intrinsic size
-          // Check cache first to avoid redundant recursive calls
-          const cached = child.getCachedLayout(child.flex.mainSize, NaN)
-          if (cached) {
-            incLayoutCacheHits()
-            _t?.cacheHit(_tn, child.flex.mainSize, NaN, cached.width, cached.height)
-            childWidth = cached.width
-            childHeight = cached.height
-          } else {
-            _t?.cacheMiss(_tn, child.flex.mainSize, NaN)
-            // Use measureNode for sizing-only pass (faster than full layoutNode)
-            // Save layout before measureNode — it overwrites node.layout.width/height
-            // with intrinsic measurements. Without save/restore, layoutNode's fingerprint
-            // check in Phase 9 would skip re-computation and preserve corrupted values.
-            const savedW = child.layout.width
-            const savedH = child.layout.height
-            measureNode(child, child.flex.mainSize, NaN, direction)
-            childWidth = child.layout.width
-            childHeight = child.layout.height
-            child.layout.width = savedW
-            child.layout.height = savedH
-            _t?.measureSaveRestore(_tn, savedW, savedH, childWidth, childHeight)
-            const gridFailure = nestedGridFailure(child)
-            if (gridFailure) return gridFailure
-            child.setCachedLayout(child.flex.mainSize, NaN, childWidth, childHeight)
-          }
-        }
-
-        // Compute baseline: use baselineFunc if available, otherwise use bottom of content box
-        // Store directly in child.flex.baseline (zero-alloc)
-        if (child.baselineFunc !== null) {
-          // Custom baseline function provided (e.g., for text nodes)
-          child.flex.baseline = topMargin + child.baselineFunc(childWidth, childHeight)
-        } else {
-          // Fallback: bottom of content box (default for non-text elements)
-          // Note: We don't recursively propagate first-child baselines to avoid O(n^depth) cost
-          // This is a simplification from CSS spec but acceptable for TUI use cases
-          child.flex.baseline = topMargin + childHeight
-        }
-
-        // Track max child height (including margin) for baseline zone calculation
-        maxChildHeight = Math.max(maxChildHeight, topMargin + childHeight + child.flex.marginB)
-
-        // When alignItems is baseline, ALL children participate in baseline computation.
-        // When alignItems is NOT baseline, only children with alignSelf=baseline participate.
-        // This matches Yoga's behavior: non-baseline children are positioned within the
-        // "baseline zone" (the effective height determined by baseline-aligned children),
-        // not the full container cross-axis.
-        if (alignItemsIsBaseline || childStyle.alignSelf === C.ALIGN_BASELINE) {
-          maxBaseline = Math.max(maxBaseline, child.flex.baseline)
-        }
-      }
-
-      // Baseline zone height: the max of maxBaseline and the tallest child.
-      // Non-baseline children are aligned within this zone, not the full container.
-      baselineZoneHeight = Math.max(maxBaseline, maxChildHeight)
-    }
-
-    // -----------------------------------------------------------------------
-    // PHASE 7a: Estimate Flex Line Cross-Axis Sizes (Tentative)
-    // -----------------------------------------------------------------------
-    // Estimate cross-axis size of each flex line from definite child dimensions.
-    // Auto-sized children use 0 here; actual sizes computed during Phase 8.
-    // These are tentative values used for alignContent distribution.
-
-    // Compute line cross-axis sizes and offsets for flex-wrap
-    // Each child already has lineIndex set by breakIntoLines
-    // Use pre-allocated _lineCrossOffsets and _lineCrossSizes arrays
-    let cumulativeCrossOffset = 0
-    const isWrapReverse = style.flexWrap === C.WRAP_WRAP_REVERSE
-
-    for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
-      _lineCrossOffsets[lineIdx] = cumulativeCrossOffset
-
-      // Calculate max cross size for this line using pre-collected _lineChildren
-      const lineChildren = _lineChildren[lineIdx]!
-      const lineLength = lineChildren.length
-      let maxLineCross = 0
-      for (let i = 0; i < lineLength; i++) {
-        const child = lineChildren[i]!
-        // Estimate child cross size (will be computed more precisely during layout)
-        const childStyle = child.style
-        const crossDim = isRow ? childStyle.height : childStyle.width
-        // Use cached margins
-        const crossMarginStart = isRow ? child.flex.marginT : child.flex.marginL
-        const crossMarginEnd = isRow ? child.flex.marginB : child.flex.marginR
-
-        let childCross = 0
-        if (crossDim.unit === C.UNIT_POINT) {
-          childCross = crossDim.value
-        } else if (crossDim.unit === C.UNIT_PERCENT && !Number.isNaN(crossAxisSize)) {
-          childCross = crossAxisSize * (crossDim.value / 100)
-        } else if (child.hasMeasureFunc()) {
-          // Auto-sized with measureFunc: get tentative cross size from cached measure.
-          // Phase 5 already called cachedMeasure, so this is typically a cache hit (no alloc).
-          const crossMargin = crossMarginStart + crossMarginEnd
-          const availCross = Number.isNaN(crossAxisSize) ? Infinity : crossAxisSize - crossMargin
-          // Use child's resolved mainSize (from flex distribution) instead of parent's
-          // mainAxisSize. After Phase 6a, child.flex.mainSize may be smaller than
-          // mainAxisSize (e.g., due to wrapping). Measuring at parent width would
-          // underestimate text wrapping height (fewer lines → shorter cross size).
-          const childMainSize = child.flex.mainSize
-          const mW = isRow ? childMainSize : availCross
-          const mH = isRow ? availCross : childMainSize
-          const mWMode = Number.isNaN(mW) ? C.MEASURE_MODE_UNDEFINED : C.MEASURE_MODE_AT_MOST
-          const mHMode = Number.isNaN(mH) ? C.MEASURE_MODE_UNDEFINED : C.MEASURE_MODE_AT_MOST
-          const measured = child.cachedMeasure(
-            Number.isNaN(mW) ? Infinity : mW,
-            mWMode,
-            Number.isNaN(mH) ? Infinity : mH,
-            mHMode,
-          )
-          if (measured) {
-            childCross = isRow ? measured.height : measured.width
-          }
-        } else if (child.children.length > 0) {
-          // Auto-sized container children (no measureFunc, has children):
-          // Compute intrinsic cross-axis size by measuring with unconstrained
-          // dimensions. This gives the shrink-wrap size, which is what we need
-          // for line cross-size estimation. Passing NaN for both axes ensures
-          // measureNode returns the content-determined size rather than
-          // filling the available space.
-          const savedW = child.layout.width
-          const savedH = child.layout.height
-          measureNode(child, NaN, NaN, direction)
-          childCross = isRow ? child.layout.height : child.layout.width
-          child.layout.width = savedW
-          child.layout.height = savedH
-          const gridFailure = nestedGridFailure(child)
-          if (gridFailure) return gridFailure
-        }
-        maxLineCross = Math.max(maxLineCross, childCross + crossMarginStart + crossMarginEnd)
-      }
-      // Use measured max cross size. If all children are auto-sized (maxLineCross === 0),
-      // use 0 — NOT crossAxisSize/numLines, which would consume all free space and
-      // prevent alignContent from distributing it. Actual sizes are computed in Phase 8.
-      const lineCrossSize = maxLineCross
-      _lineCrossSizes[lineIdx] = lineCrossSize
-      cumulativeCrossOffset += lineCrossSize + crossGap
-    }
-
-    // -----------------------------------------------------------------------
-    // PHASE 7b: Apply alignContent
-    // -----------------------------------------------------------------------
-    // Distribute flex lines within the container's cross-axis.
-    // Only applies when flex-wrap creates multiple lines.
-
-    // Apply alignContent to distribute lines in the cross axis
-    // Note: While CSS spec says alignContent only applies to multi-line containers,
-    // Yoga applies ALIGN_STRETCH to single-line layouts as well. We match Yoga behavior.
-    if (!Number.isNaN(crossAxisSize) && numLines > 0) {
-      const totalLineCrossSize = cumulativeCrossOffset - crossGap // Remove trailing gap
-      const freeSpace = crossAxisSize - totalLineCrossSize
-      const alignContent = style.alignContent
-
-      // Apply alignContent offset based on free space.
-      // flex-end and center apply with both positive and negative free space.
-      // space-between/around/evenly only distribute with positive free space;
-      // with negative space they collapse to flex-start or center (CSS spec).
-      // stretch only expands lines with positive free space.
-      switch (alignContent) {
-        case C.ALIGN_FLEX_END:
-          // Lines packed at end (works with negative free space too — shifts lines up)
-          for (let i = 0; i < numLines; i++) {
-            _lineCrossOffsets[i]! += freeSpace
-          }
-          break
-
-        case C.ALIGN_CENTER:
-          // Lines centered (works with negative free space — equal overflow both sides)
-          {
-            const centerOffset = freeSpace / 2
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossOffsets[i]! += centerOffset
-            }
-          }
-          break
-
-        case C.ALIGN_SPACE_BETWEEN:
-          // First line at start, last at end, evenly distributed
-          // With negative free space: collapses to flex-start (no adjustment)
-          if (freeSpace > 0 && numLines > 1) {
-            const gap = freeSpace / (numLines - 1)
-            for (let i = 1; i < numLines; i++) {
-              _lineCrossOffsets[i]! += gap * i
-            }
-          }
-          break
-
-        case C.ALIGN_SPACE_AROUND:
-          // Even spacing with half-space at edges
-          // With negative free space: collapses to center (CSS spec)
-          if (freeSpace > 0) {
-            const halfGap = freeSpace / (numLines * 2)
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossOffsets[i]! += halfGap + halfGap * 2 * i
-            }
-          } else {
-            // Negative space: center fallback
-            const centerOffset = freeSpace / 2
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossOffsets[i]! += centerOffset
-            }
-          }
-          break
-
-        case C.ALIGN_SPACE_EVENLY:
-          // Equal spacing between lines and at edges
-          // With negative free space: collapses to center (CSS spec)
-          if (freeSpace > 0 && numLines > 0) {
-            const gap = freeSpace / (numLines + 1)
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossOffsets[i]! += gap * (i + 1)
-            }
-          } else if (freeSpace < 0) {
-            // Negative space: center fallback
-            const centerOffset = freeSpace / 2
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossOffsets[i]! += centerOffset
-            }
-          }
-          break
-
-        case C.ALIGN_STRETCH:
-          // Distribute extra space evenly among lines (only with positive free space)
-          if (freeSpace > 0 && numLines > 0) {
-            const extraPerLine = freeSpace / numLines
-            for (let i = 0; i < numLines; i++) {
-              _lineCrossSizes[i]! += extraPerLine
-              // Recalculate offset for subsequent lines
-              if (i > 0) {
-                _lineCrossOffsets[i] = _lineCrossOffsets[i - 1]! + _lineCrossSizes[i - 1]! + crossGap
-              }
-            }
-          }
-          break
-
-        // ALIGN_FLEX_START is the default - lines already at start
-      }
-
-      // For wrap-reverse, lines should be positioned from the end of the cross axis
-      // The lines are already in reversed order from breakIntoLines().
-      // We just need to shift them so they align to the end instead of the start.
-      if (isWrapReverse) {
-        let totalLineCrossSize = 0
-        for (let i = 0; i < numLines; i++) {
-          totalLineCrossSize += _lineCrossSizes[i]!
-        }
-        totalLineCrossSize += crossGap * (numLines - 1)
-        const crossStartOffset = crossAxisSize - totalLineCrossSize
-        for (let i = 0; i < numLines; i++) {
-          _lineCrossOffsets[i]! += crossStartOffset
-        }
-      }
-    }
-
-    // Save line data before Phase 8: recursive layoutNode calls for children
-    // with sub-children overwrite the global pre-allocated _lineCrossSizes,
-    // _lineCrossOffsets, _lineJustifyStarts, _lineItemSpacings arrays and the
-    // _lineChildren[i] lengths. Every per-line value Phase 8 (and the cross-size
-    // computation after it) reads AFTER recursing must therefore come from a
-    // private copy, otherwise the result depends on whether the children were
-    // recomputed (they clobber the scratch) or reused via fingerprint hit (they
-    // do not). For multi-line layouts we copy into small local arrays (rare,
-    // tiny). For the single-line case only two values are read after the first
-    // child recursion, kept in scalars so the common path stays allocation-free.
     let savedLineCrossSizes: Float64Array | null = null
     let savedLineCrossOffsets: Float64Array | null = null
     let savedLineJustifyStarts: Float64Array | null = null
     let savedLineItemSpacings: Float64Array | null = null
     let savedLineLengths: Int32Array | null = null
     let savedLine0CrossOffset = 0
-    let savedLine0Length = 0
-    if (numLines > 1) {
-      savedLineCrossSizes = new Float64Array(numLines)
-      savedLineCrossOffsets = new Float64Array(numLines)
-      savedLineJustifyStarts = new Float64Array(numLines)
-      savedLineItemSpacings = new Float64Array(numLines)
-      savedLineLengths = new Int32Array(numLines)
-      for (let i = 0; i < numLines; i++) {
-        savedLineCrossSizes[i] = _lineCrossSizes[i]!
-        savedLineCrossOffsets[i] = _lineCrossOffsets[i]!
-        savedLineJustifyStarts[i] = _lineJustifyStarts[i]!
-        savedLineItemSpacings[i] = _lineItemSpacings[i]!
-        savedLineLengths[i] = _lineChildren[i]!.length
+    let savedLine0Length = relativeCount
+    if (!fast) {
+      // -----------------------------------------------------------------------
+      // PHASE 6a: Flex Line Breaking and Space Distribution
+      // -----------------------------------------------------------------------
+      // Break children into lines (for flex-wrap).
+      // Distribute free space using grow/shrink factors.
+      // Apply min/max constraints.
+
+      // Break children into flex lines for wrap support (zero allocation - sets child.flex.lineIndex)
+      numLines = breakIntoLines(node, relativeCount, mainAxisSize, mainGap, style.flexWrap)
+
+      // Process each line: distribute flex space
+      // Uses pre-collected _lineChildren to avoid O(n*m) iteration
+      for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
+        const lineChildren = _lineChildren[lineIdx]!
+        const lineLength = lineChildren.length
+        if (lineLength === 0) continue
+
+        // Calculate total base main and gaps for this line
+        let lineTotalBaseMain = 0
+        for (let i = 0; i < lineLength; i++) {
+          const c = lineChildren[i]!
+          lineTotalBaseMain += c.flex.baseSize + c.flex.mainMargin
+        }
+        const lineTotalGaps = lineLength > 1 ? mainGap * (lineLength - 1) : 0
+
+        // Distribute free space using grow or shrink factors
+        let effectiveMainSize = mainAxisSize
+        if (Number.isNaN(mainAxisSize)) {
+          // Shrink-wrap mode - check if max constraint applies
+          const maxMainVal = isRow ? style.maxWidth : style.maxHeight
+          if (maxMainVal.unit !== C.UNIT_UNDEFINED) {
+            const maxMain = resolveValue(maxMainVal, isRow ? availableWidth : availableHeight)
+            if (!Number.isNaN(maxMain) && lineTotalBaseMain + lineTotalGaps > maxMain) {
+              const innerMain = isRow ? innerLeft + innerRight : innerTop + innerBottom
+              effectiveMainSize = maxMain - innerMain
+            }
+          }
+        }
+
+        if (!Number.isNaN(effectiveMainSize)) {
+          const adjustedFreeSpace = effectiveMainSize - lineTotalBaseMain - lineTotalGaps
+          distributeFlexSpaceForLine(lineChildren, adjustedFreeSpace)
+        }
+
+        // Apply min/max constraints to final sizes
+        for (let i = 0; i < lineLength; i++) {
+          const f = lineChildren[i]!.flex
+          f.mainSize = Math.max(f.minMain, Math.min(f.maxMain, f.mainSize))
+        }
       }
-    } else {
-      savedLine0CrossOffset = _lineCrossOffsets[0]!
-      savedLine0Length = _lineChildren[0]!.length
+
+      // -----------------------------------------------------------------------
+      // PHASE 6b: Justify-Content and Auto Margins (Per-Line)
+      // -----------------------------------------------------------------------
+      // Distribute remaining free space on main axis PER LINE.
+      // Auto margins absorb space first, then justify-content applies.
+      // This fixes multi-line wrap layouts to match CSS spec behavior.
+
+      // Compute per-line justify-content and auto margins
+      for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
+        const lineChildren = _lineChildren[lineIdx]!
+        const lineLength = lineChildren.length
+        if (lineLength === 0) {
+          _lineJustifyStarts[lineIdx] = 0
+          _lineItemSpacings[lineIdx] = mainGap
+          continue
+        }
+
+        // Calculate used main axis space for this line
+        let lineUsedMain = 0
+        let lineAutoMargins = 0
+        for (let i = 0; i < lineLength; i++) {
+          const c = lineChildren[i]!
+          lineUsedMain += c.flex.mainSize + c.flex.mainMargin
+          if (c.flex.mainStartMarginAuto) lineAutoMargins++
+          if (c.flex.mainEndMarginAuto) lineAutoMargins++
+        }
+        const lineGaps = lineLength > 1 ? mainGap * (lineLength - 1) : 0
+        lineUsedMain += lineGaps
+
+        // For auto-sized containers (NaN mainAxisSize), there's no remaining space to justify
+        const lineRemainingSpace = Number.isNaN(mainAxisSize) ? 0 : mainAxisSize - lineUsedMain
+
+        // Handle auto margins on main axis (per-line)
+        // Auto margins absorb free space BEFORE justify-content
+        const lineHasAutoMargins = lineAutoMargins > 0
+
+        if (lineHasAutoMargins) {
+          // Auto margins absorb remaining space for this line
+          // CSS spec: auto margins don't absorb negative free space (overflow case)
+          const positiveRemaining = Math.max(0, lineRemainingSpace)
+          const autoMarginValue = positiveRemaining / lineAutoMargins
+          for (let i = 0; i < lineLength; i++) {
+            const child = lineChildren[i]!
+            if (child.flex.mainStartMarginAuto) {
+              child.flex.mainStartMarginValue = autoMarginValue
+            }
+            if (child.flex.mainEndMarginAuto) {
+              child.flex.mainEndMarginValue = autoMarginValue
+            }
+          }
+        }
+
+        // Calculate justify-content offset and spacing for this line
+        let lineStartOffset = 0
+        let lineItemSpacing = mainGap
+
+        // justify-content is ignored when any auto margins exist on this line
+        if (!lineHasAutoMargins) {
+          // CSS spec behavior for overflow (negative remaining space):
+          // - flex-end/center: allow negative offset (items can overflow at start)
+          // - space-between/around/evenly: fall back to flex-start (no negative spacing)
+          switch (style.justifyContent) {
+            case C.JUSTIFY_FLEX_END:
+              // Allow negative offset for overflow (matches Yoga/CSS behavior)
+              lineStartOffset = lineRemainingSpace
+              break
+            case C.JUSTIFY_CENTER:
+              // Allow negative offset for overflow (matches Yoga/CSS behavior)
+              lineStartOffset = lineRemainingSpace / 2
+              break
+            case C.JUSTIFY_SPACE_BETWEEN:
+              // Only apply space-between when remaining space is positive
+              if (lineLength > 1 && lineRemainingSpace > 0) {
+                lineItemSpacing = mainGap + lineRemainingSpace / (lineLength - 1)
+              }
+              break
+            case C.JUSTIFY_SPACE_AROUND:
+              // Only apply space-around when remaining space is positive
+              if (lineLength > 0 && lineRemainingSpace > 0) {
+                const extraSpace = lineRemainingSpace / lineLength
+                lineStartOffset = extraSpace / 2
+                lineItemSpacing = mainGap + extraSpace
+              }
+              break
+            case C.JUSTIFY_SPACE_EVENLY:
+              // Only apply space-evenly when remaining space is positive
+              if (lineLength > 0 && lineRemainingSpace > 0) {
+                const extraSpace = lineRemainingSpace / (lineLength + 1)
+                lineStartOffset = extraSpace
+                lineItemSpacing = mainGap + extraSpace
+              }
+              break
+          }
+        }
+
+        _lineJustifyStarts[lineIdx] = lineStartOffset
+        _lineItemSpacings[lineIdx] = lineItemSpacing
+      }
+
+      // For backwards compatibility, set global values for single-line case
+      startOffset = _lineJustifyStarts[0]!
+      itemSpacing = _lineItemSpacings[0]!
+
+      // NOTE: We do NOT round sizes here. Instead, we use edge-based rounding below.
+      // This ensures adjacent elements share exact boundaries without gaps.
+      // The key insight: round(pos) gives the edge position, width = round(end) - round(start)
+
+      // -----------------------------------------------------------------------
+      // PHASE 6c: Baseline Alignment (Pre-computation)
+      // -----------------------------------------------------------------------
+      // For align-items: baseline, compute each child's baseline and find max.
+      // Uses baselineFunc if provided, otherwise falls back to content box bottom.
+
+      // Compute baseline alignment info if needed (hasBaselineAlignment computed in flex info pass)
+      // For ALIGN_BASELINE in row direction, we need to know the max baseline first
+      // Zero-alloc: store baseline in child.flex.baseline, not a temporary array
+      // baselineZoneHeight: the effective cross-axis size that non-baseline children
+      // align within when baseline alignment is present. This is max(maxBaseline, maxChildHeight).
+      // Only meaningful when alignItems != ALIGN_BASELINE but some children have alignSelf=baseline.
+
+      if (hasBaselineAlignment && isRow) {
+        // First pass: compute each child's baseline and find the maximum
+        let maxChildHeight = 0
+        for (const child of node.children) {
+          if (child.flex.relativeIndex < 0) continue
+          const childStyle = child.style
+
+          // Get cross-axis (top) margin for this child - use cached value
+          const topMargin = child.flex.marginT
+
+          // Compute child's dimensions - need to do a mini-layout or use the cached size
+          // For children with explicit dimensions, use those
+          // For auto-sized children, we need to layout them first
+          let childWidth: number
+          let childHeight: number
+          const widthDim = childStyle.width
+          const heightDim = childStyle.height
+
+          // Get width for baseline function
+          if (widthDim.unit === C.UNIT_POINT) {
+            childWidth = widthDim.value
+          } else if (widthDim.unit === C.UNIT_PERCENT && !Number.isNaN(mainAxisSize)) {
+            childWidth = mainAxisSize * (widthDim.value / 100)
+          } else {
+            childWidth = child.flex.mainSize
+          }
+
+          // Get height for baseline
+          if (heightDim.unit === C.UNIT_POINT) {
+            childHeight = heightDim.value
+          } else if (heightDim.unit === C.UNIT_PERCENT && !Number.isNaN(crossAxisSize)) {
+            childHeight = crossAxisSize * (heightDim.value / 100)
+          } else {
+            // Auto height - need to layout to get intrinsic size
+            // Check cache first to avoid redundant recursive calls
+            const cached = child.getCachedLayout(child.flex.mainSize, NaN)
+            if (cached) {
+              incLayoutCacheHits()
+              _t?.cacheHit(_tn, child.flex.mainSize, NaN, cached.width, cached.height)
+              childWidth = cached.width
+              childHeight = cached.height
+            } else {
+              _t?.cacheMiss(_tn, child.flex.mainSize, NaN)
+              // Use measureNode for sizing-only pass (faster than full layoutNode)
+              // Save layout before measureNode — it overwrites node.layout.width/height
+              // with intrinsic measurements. Without save/restore, layoutNode's fingerprint
+              // check in Phase 9 would skip re-computation and preserve corrupted values.
+              const savedW = child.layout.width
+              const savedH = child.layout.height
+              measureNode(child, child.flex.mainSize, NaN, direction)
+              childWidth = child.layout.width
+              childHeight = child.layout.height
+              child.layout.width = savedW
+              child.layout.height = savedH
+              _t?.measureSaveRestore(_tn, savedW, savedH, childWidth, childHeight)
+              const gridFailure = nestedGridFailure(child)
+              if (gridFailure) return gridFailure
+              child.setCachedLayout(child.flex.mainSize, NaN, childWidth, childHeight)
+            }
+          }
+
+          // Compute baseline: use baselineFunc if available, otherwise use bottom of content box
+          // Store directly in child.flex.baseline (zero-alloc)
+          if (child.baselineFunc !== null) {
+            // Custom baseline function provided (e.g., for text nodes)
+            child.flex.baseline = topMargin + child.baselineFunc(childWidth, childHeight)
+          } else {
+            // Fallback: bottom of content box (default for non-text elements)
+            // Note: We don't recursively propagate first-child baselines to avoid O(n^depth) cost
+            // This is a simplification from CSS spec but acceptable for TUI use cases
+            child.flex.baseline = topMargin + childHeight
+          }
+
+          // Track max child height (including margin) for baseline zone calculation
+          maxChildHeight = Math.max(maxChildHeight, topMargin + childHeight + child.flex.marginB)
+
+          // When alignItems is baseline, ALL children participate in baseline computation.
+          // When alignItems is NOT baseline, only children with alignSelf=baseline participate.
+          // This matches Yoga's behavior: non-baseline children are positioned within the
+          // "baseline zone" (the effective height determined by baseline-aligned children),
+          // not the full container cross-axis.
+          if (alignItemsIsBaseline || childStyle.alignSelf === C.ALIGN_BASELINE) {
+            maxBaseline = Math.max(maxBaseline, child.flex.baseline)
+          }
+        }
+
+        // Baseline zone height: the max of maxBaseline and the tallest child.
+        // Non-baseline children are aligned within this zone, not the full container.
+        baselineZoneHeight = Math.max(maxBaseline, maxChildHeight)
+      }
+
+      // -----------------------------------------------------------------------
+      // PHASE 7a: Estimate Flex Line Cross-Axis Sizes (Tentative)
+      // -----------------------------------------------------------------------
+      // Estimate cross-axis size of each flex line from definite child dimensions.
+      // Auto-sized children use 0 here; actual sizes computed during Phase 8.
+      // These are tentative values used for alignContent distribution.
+
+      // Compute line cross-axis sizes and offsets for flex-wrap
+      // Each child already has lineIndex set by breakIntoLines
+      // Use pre-allocated _lineCrossOffsets and _lineCrossSizes arrays
+      let cumulativeCrossOffset = 0
+      const isWrapReverse = style.flexWrap === C.WRAP_WRAP_REVERSE
+      // The tentative line cross size is only read by Phase 7b (alignContent
+      // offsets / wrap-reverse) and by multi-line sizing. A single line with
+      // alignContent flex-start/stretch/space-between never reads it (stretch
+      // only grows the size, space-between needs 2+ lines), and Phase 8 stretches
+      // single-line children against `crossAxisSize`. Measuring every child's
+      // intrinsic cross size (measureNode recursion over whole subtrees) to feed
+      // a value nobody reads made every pass of a long list O(total descendants).
+      // Containers that may hold a Grid keep the measure: it is also where a
+      // nested Grid failure is detected.
+      const crossEstimateLive =
+        numLines > 1 ||
+        isWrapReverse ||
+        node.hasGridDescendant() ||
+        (style.alignContent !== C.ALIGN_FLEX_START &&
+          style.alignContent !== C.ALIGN_STRETCH &&
+          style.alignContent !== C.ALIGN_SPACE_BETWEEN)
+
+      for (let lineIdx = 0; lineIdx < numLines; lineIdx++) {
+        _lineCrossOffsets[lineIdx] = cumulativeCrossOffset
+
+        // Calculate max cross size for this line using pre-collected _lineChildren
+        const lineChildren = _lineChildren[lineIdx]!
+        const lineLength = crossEstimateLive ? lineChildren.length : 0
+        let maxLineCross = 0
+        for (let i = 0; i < lineLength; i++) {
+          const child = lineChildren[i]!
+          // Estimate child cross size (will be computed more precisely during layout)
+          const childStyle = child.style
+          const crossDim = isRow ? childStyle.height : childStyle.width
+          // Use cached margins
+          const crossMarginStart = isRow ? child.flex.marginT : child.flex.marginL
+          const crossMarginEnd = isRow ? child.flex.marginB : child.flex.marginR
+
+          let childCross = 0
+          if (crossDim.unit === C.UNIT_POINT) {
+            childCross = crossDim.value
+          } else if (crossDim.unit === C.UNIT_PERCENT && !Number.isNaN(crossAxisSize)) {
+            childCross = crossAxisSize * (crossDim.value / 100)
+          } else if (child.hasMeasureFunc()) {
+            // Auto-sized with measureFunc: get tentative cross size from cached measure.
+            // Phase 5 already called cachedMeasure, so this is typically a cache hit (no alloc).
+            const crossMargin = crossMarginStart + crossMarginEnd
+            const availCross = Number.isNaN(crossAxisSize) ? Infinity : crossAxisSize - crossMargin
+            // Use child's resolved mainSize (from flex distribution) instead of parent's
+            // mainAxisSize. After Phase 6a, child.flex.mainSize may be smaller than
+            // mainAxisSize (e.g., due to wrapping). Measuring at parent width would
+            // underestimate text wrapping height (fewer lines → shorter cross size).
+            const childMainSize = child.flex.mainSize
+            const mW = isRow ? childMainSize : availCross
+            const mH = isRow ? availCross : childMainSize
+            const mWMode = Number.isNaN(mW) ? C.MEASURE_MODE_UNDEFINED : C.MEASURE_MODE_AT_MOST
+            const mHMode = Number.isNaN(mH) ? C.MEASURE_MODE_UNDEFINED : C.MEASURE_MODE_AT_MOST
+            const measured = child.cachedMeasure(
+              Number.isNaN(mW) ? Infinity : mW,
+              mWMode,
+              Number.isNaN(mH) ? Infinity : mH,
+              mHMode,
+            )
+            if (measured) {
+              childCross = isRow ? measured.height : measured.width
+            }
+          } else if (child.children.length > 0) {
+            // Auto-sized container children (no measureFunc, has children):
+            // Compute intrinsic cross-axis size by measuring with unconstrained
+            // dimensions. This gives the shrink-wrap size, which is what we need
+            // for line cross-size estimation. Passing NaN for both axes ensures
+            // measureNode returns the content-determined size rather than
+            // filling the available space.
+            const savedW = child.layout.width
+            const savedH = child.layout.height
+            measureNode(child, NaN, NaN, direction)
+            childCross = isRow ? child.layout.height : child.layout.width
+            child.layout.width = savedW
+            child.layout.height = savedH
+            const gridFailure = nestedGridFailure(child)
+            if (gridFailure) return gridFailure
+          }
+          maxLineCross = Math.max(maxLineCross, childCross + crossMarginStart + crossMarginEnd)
+        }
+        // Use measured max cross size. If all children are auto-sized (maxLineCross === 0),
+        // use 0 — NOT crossAxisSize/numLines, which would consume all free space and
+        // prevent alignContent from distributing it. Actual sizes are computed in Phase 8.
+        const lineCrossSize = maxLineCross
+        _lineCrossSizes[lineIdx] = lineCrossSize
+        cumulativeCrossOffset += lineCrossSize + crossGap
+      }
+
+      // -----------------------------------------------------------------------
+      // PHASE 7b: Apply alignContent
+      // -----------------------------------------------------------------------
+      // Distribute flex lines within the container's cross-axis.
+      // Only applies when flex-wrap creates multiple lines.
+
+      // Apply alignContent to distribute lines in the cross axis
+      // Note: While CSS spec says alignContent only applies to multi-line containers,
+      // Yoga applies ALIGN_STRETCH to single-line layouts as well. We match Yoga behavior.
+      if (!Number.isNaN(crossAxisSize) && numLines > 0) {
+        const totalLineCrossSize = cumulativeCrossOffset - crossGap // Remove trailing gap
+        const freeSpace = crossAxisSize - totalLineCrossSize
+        const alignContent = style.alignContent
+
+        // Apply alignContent offset based on free space.
+        // flex-end and center apply with both positive and negative free space.
+        // space-between/around/evenly only distribute with positive free space;
+        // with negative space they collapse to flex-start or center (CSS spec).
+        // stretch only expands lines with positive free space.
+        switch (alignContent) {
+          case C.ALIGN_FLEX_END:
+            // Lines packed at end (works with negative free space too — shifts lines up)
+            for (let i = 0; i < numLines; i++) {
+              _lineCrossOffsets[i]! += freeSpace
+            }
+            break
+
+          case C.ALIGN_CENTER:
+            // Lines centered (works with negative free space — equal overflow both sides)
+            {
+              const centerOffset = freeSpace / 2
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossOffsets[i]! += centerOffset
+              }
+            }
+            break
+
+          case C.ALIGN_SPACE_BETWEEN:
+            // First line at start, last at end, evenly distributed
+            // With negative free space: collapses to flex-start (no adjustment)
+            if (freeSpace > 0 && numLines > 1) {
+              const gap = freeSpace / (numLines - 1)
+              for (let i = 1; i < numLines; i++) {
+                _lineCrossOffsets[i]! += gap * i
+              }
+            }
+            break
+
+          case C.ALIGN_SPACE_AROUND:
+            // Even spacing with half-space at edges
+            // With negative free space: collapses to center (CSS spec)
+            if (freeSpace > 0) {
+              const halfGap = freeSpace / (numLines * 2)
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossOffsets[i]! += halfGap + halfGap * 2 * i
+              }
+            } else {
+              // Negative space: center fallback
+              const centerOffset = freeSpace / 2
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossOffsets[i]! += centerOffset
+              }
+            }
+            break
+
+          case C.ALIGN_SPACE_EVENLY:
+            // Equal spacing between lines and at edges
+            // With negative free space: collapses to center (CSS spec)
+            if (freeSpace > 0 && numLines > 0) {
+              const gap = freeSpace / (numLines + 1)
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossOffsets[i]! += gap * (i + 1)
+              }
+            } else if (freeSpace < 0) {
+              // Negative space: center fallback
+              const centerOffset = freeSpace / 2
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossOffsets[i]! += centerOffset
+              }
+            }
+            break
+
+          case C.ALIGN_STRETCH:
+            // Distribute extra space evenly among lines (only with positive free space)
+            if (freeSpace > 0 && numLines > 0) {
+              const extraPerLine = freeSpace / numLines
+              for (let i = 0; i < numLines; i++) {
+                _lineCrossSizes[i]! += extraPerLine
+                // Recalculate offset for subsequent lines
+                if (i > 0) {
+                  _lineCrossOffsets[i] = _lineCrossOffsets[i - 1]! + _lineCrossSizes[i - 1]! + crossGap
+                }
+              }
+            }
+            break
+
+          // ALIGN_FLEX_START is the default - lines already at start
+        }
+
+        // For wrap-reverse, lines should be positioned from the end of the cross axis
+        // The lines are already in reversed order from breakIntoLines().
+        // We just need to shift them so they align to the end instead of the start.
+        if (isWrapReverse) {
+          let totalLineCrossSize = 0
+          for (let i = 0; i < numLines; i++) {
+            totalLineCrossSize += _lineCrossSizes[i]!
+          }
+          totalLineCrossSize += crossGap * (numLines - 1)
+          const crossStartOffset = crossAxisSize - totalLineCrossSize
+          for (let i = 0; i < numLines; i++) {
+            _lineCrossOffsets[i]! += crossStartOffset
+          }
+        }
+      }
+
+      // Save line data before Phase 8: recursive layoutNode calls for children
+      // with sub-children overwrite the global pre-allocated _lineCrossSizes,
+      // _lineCrossOffsets, _lineJustifyStarts, _lineItemSpacings arrays and the
+      // _lineChildren[i] lengths. Every per-line value Phase 8 (and the cross-size
+      // computation after it) reads AFTER recursing must therefore come from a
+      // private copy, otherwise the result depends on whether the children were
+      // recomputed (they clobber the scratch) or reused via fingerprint hit (they
+      // do not). For multi-line layouts we copy into small local arrays (rare,
+      // tiny). For the single-line case only two values are read after the first
+      // child recursion, kept in scalars so the common path stays allocation-free.
+      if (numLines > 1) {
+        savedLineCrossSizes = new Float64Array(numLines)
+        savedLineCrossOffsets = new Float64Array(numLines)
+        savedLineJustifyStarts = new Float64Array(numLines)
+        savedLineItemSpacings = new Float64Array(numLines)
+        savedLineLengths = new Int32Array(numLines)
+        for (let i = 0; i < numLines; i++) {
+          savedLineCrossSizes[i] = _lineCrossSizes[i]!
+          savedLineCrossOffsets[i] = _lineCrossOffsets[i]!
+          savedLineJustifyStarts[i] = _lineJustifyStarts[i]!
+          savedLineItemSpacings[i] = _lineItemSpacings[i]!
+          savedLineLengths[i] = _lineChildren[i]!.length
+        }
+      } else {
+        savedLine0CrossOffset = _lineCrossOffsets[0]!
+        savedLine0Length = _lineChildren[0]!.length
+      }
+
     }
 
     // -----------------------------------------------------------------------
@@ -1197,10 +1428,31 @@ export function layoutNode(
       numLines,
     )
 
-    for (const child of node.children) {
+    // One-dirty-child pass: only the dirty children are positioned (in order);
+    // everything between them is moved by the accumulated main-axis delta after
+    // each one (see `shiftSiblings`). Full pass: every child.
+    const workKids: readonly Node[] = fast ? node._dirtyKids : node.children
+    const workCount = fast ? dirtyCount : workKids.length
+    let shiftAcc = 0
+    let unsafeAfter = 0
+    let absUnsafeAfter = 0
+
+    for (let workIdx = 0; workIdx < workCount; workIdx++) {
+      const child = workKids[workIdx]!
       if (child.flex.relativeIndex < 0) continue
       const cflex = child.flex
       const childStyle = child.style
+
+      if (fast) {
+        // Resume from this child's recorded position (all earlier children are
+        // untouched, later ones are shifted by `shiftAcc`). The single line has
+        // constant start offset 0 and spacing `mainGap` (gate in fpEligible).
+        mainPos = cflex.mainPosStart + shiftAcc
+        currentLineIdx = 0
+        lineChildIdx = cflex.relativeIndex
+        currentLineLength = savedLine0Length
+        currentItemSpacing = mainGap
+      }
 
       // Check if we've moved to a new line (for flex-wrap)
       const childLineIdx = cflex.lineIndex
@@ -1218,6 +1470,8 @@ export function layoutNode(
           : _lineItemSpacings[childLineIdx]!
         mainPos = effectiveReverse ? effectiveMainAxisSize - lineOffset : lineOffset
       }
+      const mainPosStart = mainPos
+      cflex.mainPosStart = mainPosStart
 
       // Get cross-axis offset for this child's line
       // Use saved arrays for multi-line to avoid corruption by recursive layoutNode
@@ -1371,11 +1625,16 @@ export function layoutNode(
       // Only use measure function for intrinsic sizing when flexGrow is NOT set
       // When flexGrow > 0, the flex algorithm determines size, not the content
       const shouldMeasure = child.hasMeasureFunc() && child.children.length === 0 && !hasFlexGrow
+      // The measure below is offered the space left after the previous siblings
+      // (`mainAxisSize - mainPos`) on the main axis: such a child cannot simply
+      // be moved along the main axis.
+      let measureDependsOnMainPos = false
       if (shouldMeasure) {
         const widthAuto = childStyle.width.unit === C.UNIT_AUTO || childStyle.width.unit === C.UNIT_UNDEFINED
         const heightAuto = childStyle.height.unit === C.UNIT_AUTO || childStyle.height.unit === C.UNIT_UNDEFINED
 
         if (widthAuto || heightAuto) {
+          measureDependsOnMainPos = isRow ? widthAuto : heightAuto
           // Call measure function with available space
           const widthMode = widthAuto ? C.MEASURE_MODE_AT_MOST : C.MEASURE_MODE_EXACTLY
           const heightMode = heightAuto ? C.MEASURE_MODE_UNDEFINED : C.MEASURE_MODE_EXACTLY
@@ -1758,6 +2017,48 @@ export function layoutNode(
           mainPos! += currentItemSpacing!
         }
       }
+      // Can this child later be moved along the main axis by an integer without
+      // being recomputed? Every rounding that involves absolute coordinates
+      // (its own edge, its size edge, its relative position, and everything
+      // inside its subtree -> `intSafe`) must have an integer argument, so
+      // that round(x + k) === round(x) + k holds exactly and the main-axis
+      // positions are exact integer sums.
+      const absSafe =
+        child.flex.intSafe &&
+        Number.isInteger(absChildLeft) &&
+        Number.isInteger(absChildTop) &&
+        Number.isInteger(constrainedMainSize)
+      cflex.absSafe = absSafe
+      if (!absSafe) absUnsafeAfter++
+      const relMain = isRow ? fractionalLeft + posOffsetX : fractionalTop + posOffsetY
+      const safe =
+        absSafe &&
+        !measureDependsOnMainPos &&
+        Number.isInteger(relMain) &&
+        Number.isInteger(mainPosStart) &&
+        Number.isInteger(mainPos)
+      cflex.shiftSafe = safe
+      if (!safe) unsafeAfter++
+
+      if (fast) {
+        // Children after this one moved by the change in where this one ends.
+        const siblings = node.children
+        const at = cflex.relativeIndex
+        const next = at + 1
+        if (next < siblings.length) {
+          shiftAcc = mainPos - siblings[next]!.flex.mainPosStart
+          if (!Number.isInteger(shiftAcc)) {
+            // The dirty child ended at a fractional offset: its siblings cannot be
+            // moved exactly. Redo this node as a full pass (everything moved so
+            // far is consistent with its own recorded position).
+            node._selfDirty = true
+            flex.fpValid = false
+            return layoutNode(node, availableWidth, availableHeight, offsetX, offsetY, absX, absY, direction)
+          }
+          const nextDirty = workIdx + 1 < workCount ? workKids[workIdx + 1]!.flex.relativeIndex : siblings.length
+          if (shiftAcc !== 0) shiftSiblings(siblings, next, nextDirty, shiftAcc, isRow)
+        }
+      }
       relIdx++
       lineChildIdx++
     }
@@ -1769,13 +2070,38 @@ export function layoutNode(
 
     // For auto-sized containers (including root), shrink-wrap to content
     // Compute actual used main space from child layouts (not pre-computed flex.mainSize which may be 0)
+    // The per-child extent is recorded (`flex.usedMain`) so a one-dirty-child
+    // pass can update the sum by the dirty children's deltas instead of
+    // revisiting every child. Integer extents make the incremental sum exact;
+    // a non-integer extent makes the child (and so the record) not shift-safe.
     let actualUsedMain = 0
-    for (const child of node.children) {
-      if (child.flex.relativeIndex < 0) continue
-      const childMainSize = isRow ? child.layout.width : child.layout.height
-      const totalMainMargin = child.flex.mainStartMarginValue + child.flex.mainEndMarginValue
-      actualUsedMain += childMainSize + totalMainMargin
+    if (fast) {
+      actualUsedMain = flex.fpUsedMain
+      for (let w = 0; w < dirtyCount; w++) {
+        const child = node._dirtyKids[w]!
+        const cf = child.flex
+        const used = (isRow ? child.layout.width : child.layout.height) + cf.mainStartMarginValue + cf.mainEndMarginValue
+        actualUsedMain += used - cf.usedMain
+        cf.usedMain = used
+        if (cf.shiftSafe && !Number.isInteger(used)) {
+          cf.shiftSafe = false
+          unsafeAfter++
+        }
+      }
+    } else {
+      for (const child of node.children) {
+        if (child.flex.relativeIndex < 0) continue
+        const cf = child.flex
+        const used = (isRow ? child.layout.width : child.layout.height) + cf.mainStartMarginValue + cf.mainEndMarginValue
+        cf.usedMain = used
+        if (cf.shiftSafe && !Number.isInteger(used)) {
+          cf.shiftSafe = false
+          unsafeAfter++
+        }
+        actualUsedMain += used
+      }
     }
+    fpUsedMainOut = actualUsedMain
     actualUsedMain += totalGaps
 
     // Skip main-axis shrink-wrap when aspect ratio determined this dimension
@@ -1791,8 +2117,17 @@ export function layoutNode(
     // For cross axis, compute shrink-wrap size
     // For multi-line (flex-wrap), sum line cross sizes + cross gaps
     // For single line, use max child cross size (existing behavior)
+    // Only the auto-cross-size shrink-wrap below reads the total: skip the O(n)
+    // scan of children when the cross size is definite.
+    const crossShrinkWrap =
+      !hasAR &&
+      (isRow
+        ? style.height.unit !== C.UNIT_POINT && style.height.unit !== C.UNIT_PERCENT && Number.isNaN(availableHeight)
+        : style.width.unit !== C.UNIT_POINT && style.width.unit !== C.UNIT_PERCENT && Number.isNaN(availableWidth))
     let totalCrossSize = 0
-    if (numLines > 1) {
+    if (!crossShrinkWrap) {
+      // not needed
+    } else if (numLines > 1) {
       // Multi-line: sum line cross sizes + cross gaps between lines
       // Use saved arrays to avoid corruption by recursive layoutNode
       for (let i = 0; i < numLines; i++) {
@@ -1838,6 +2173,41 @@ export function layoutNode(
       // Auto-width column: shrink-wrap to total cross size (accounts for multi-line)
       nodeWidth = totalCrossSize + innerLeft + innerRight
     }
+
+    // Record whether the next pass may revisit only the dirty children. Every
+    // clause removes one way a child's change could alter its siblings'
+    // results other than by a uniform main-axis shift:
+    //  - one non-wrapping flex-start line, forward direction, no baseline:
+    //    line values (offset 0, spacing = gap) do not depend on the totals;
+    //  - nothing flexes (no grow/shrink factor, no auto main margin): a child's
+    //    final main size is its own clamped base size;
+    //  - definite main and cross size and no cross shrink-wrap: Phase 9b/9c and
+    //    the max-cross scan do not apply, and `usedMain` is the only aggregate;
+    //  - every child is a relative flex item (none absolute or hidden) so a
+    //    child's `relativeIndex` is its index, and Phase 11 has nothing to do;
+    //  - no Grid inside (its failures are detected where the dead cross estimate
+    //    is skipped);
+    //  - integer gap and every child shift-safe (exact integer position sums).
+    fpEligibleOut =
+      relativeCount === node.children.length &&
+      numLines === 1 &&
+      style.flexWrap === C.WRAP_NO_WRAP &&
+      !effectiveReverse &&
+      !hasBaselineAlignment &&
+      style.justifyContent === C.JUSTIFY_FLEX_START &&
+      (style.alignContent === C.ALIGN_FLEX_START ||
+        style.alignContent === C.ALIGN_STRETCH ||
+        style.alignContent === C.ALIGN_SPACE_BETWEEN) &&
+      !Number.isNaN(mainAxisSize) &&
+      !Number.isNaN(crossAxisSize) &&
+      !crossShrinkWrap &&
+      totalAutoMargins === 0 &&
+      flexItems === 0 &&
+      !node.hasGridDescendant() &&
+      Number.isInteger(mainGap) &&
+      unsafeAfter === 0
+    fpUnsafeOut = unsafeAfter
+    fpAbsUnsafeOut = absUnsafeAfter
   }
 
   // -----------------------------------------------------------------------
@@ -2067,10 +2437,14 @@ export function layoutNode(
   const absContentBoxW = absPaddingBoxW - paddingLeft - paddingRight
   const absContentBoxH = absPaddingBoxH - paddingTop - paddingBottom
 
-  // Layout absolute positioned children (relativeIndex === -1 but not display:none)
-  for (const child of node.children) {
+  // Layout absolute positioned children (relativeIndex === -1 but not display:none).
+  // When every child is a relative flex item there are none: skip the scan.
+  let hasAbsolute = false
+  const phase11Children: readonly Node[] = relativeCount < node.children.length ? node.children : NO_CHILDREN
+  for (const child of phase11Children) {
     if (child.style.display === C.DISPLAY_NONE) continue
     if (child.style.positionType !== C.POSITION_TYPE_ABSOLUTE) continue
+    hasAbsolute = true
     const childStyle = child.style
     // CSS spec: percentage margins resolve against containing block's WIDTH only
     // Use resolveEdgeValue to respect logical EDGE_START/END
@@ -2314,5 +2688,28 @@ export function layoutNode(
   flex.lastAbsY = absY
   flex.lastDir = direction
   flex.layoutValid = true
+  // This pass consumed the dirty bookkeeping and left per-child records.
+  node._selfDirty = false
+  node._dirtyKidCount = 0
+  node._dirtyKids.length = 0
+  node._dirtyOverflow = false
+  if (fast) incLayoutIncrementalPasses()
+  flex.fpValid = fpEligibleOut
+  flex.fpUsedMain = fpUsedMainOut
+  flex.fpUnsafe = fpUnsafeOut
+  flex.fpAbsUnsafe = fpAbsUnsafeOut
+  // Invariant to an integer shift of absX/absY: every abs-dependent rounding in
+  // this subtree has an integer argument (Phase 8 per child, Phase 10 here);
+  // Phase 9b/9c relayouts and absolute children are not tracked, so they opt out.
+  flex.intSafe =
+    fpAbsUnsafeOut === 0 &&
+    !hasAbsolute &&
+    !(Number.isNaN(crossAxisSize) && relativeCount > 0) &&
+    Number.isInteger(absX) &&
+    Number.isInteger(absY) &&
+    Number.isInteger(absNodeLeft) &&
+    Number.isInteger(absNodeTop) &&
+    Number.isInteger(absNodeRight) &&
+    Number.isInteger(absNodeBottom)
   _t?.layoutExit(_tn, layout.width, layout.height)
 }

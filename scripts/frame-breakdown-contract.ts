@@ -1,6 +1,6 @@
 import type { TGENode, TransformConfig } from "../packages/engine/src/ffi/node"
 
-export const FRAME_BREAKDOWN_REPORT_VERSION = 4
+export const FRAME_BREAKDOWN_REPORT_VERSION = 5
 export const DEFAULT_FRAME_BREAKDOWN_REPORT_PATH = "/tmp/vexart-frame-breakdown-report.json"
 export const MEASUREMENT_SCOPE = "internal-frame-timing"
 export const TRANSPORT_OBSERVATION = "requested-mode"
@@ -33,6 +33,82 @@ export const SCENARIO = {
 export type ScenarioName = (typeof SCENARIO)[keyof typeof SCENARIO]
 export type TransmissionMode = "direct" | "shm"
 
+/**
+ * Whether every measured frame of a scenario must reach the native emitter.
+ *
+ * "always": visible pixels change every frame, so a frame that is not emitted
+ * means the measurement is invalid (shm ring full or no consumer, a stalled
+ * driver, or a dedup that wrongly swallowed a changed frame).
+ * "may-skip": identical frames (static scenes) or no frame at all (noop) are
+ * legitimately skipped, so the emitted count is reported but not enforced.
+ */
+export type EmissionExpectation = "always" | "may-skip"
+
+export const SCENARIO_EMISSION: Record<ScenarioName, EmissionExpectation> = {
+  [SCENARIO.DASHBOARD_SMOKE]: "may-skip",
+  [SCENARIO.DASHBOARD_1080P]: "may-skip",
+  [SCENARIO.NOOP_RETAINED]: "may-skip",
+  [SCENARIO.DIRTY_REGION]: "always",
+  [SCENARIO.COMPOSITOR_ONLY]: "always",
+  [SCENARIO.HOVER_TRANSITION]: "always",
+  [SCENARIO.SCROLL_HEAVY]: "always",
+  [SCENARIO.DASHBOARD_ANIMATED]: "always",
+  [SCENARIO.LONG_LIST_COLOR]: "always",
+  [SCENARIO.LONG_LIST_HEIGHT]: "always",
+  [SCENARIO.TEXT_HEAVY]: "always",
+}
+
+/** How the measured frames of one scenario ended up at the native emitter. */
+export interface EmissionCounts {
+  framesMeasured: number
+  /** Presentation that wrote pixels (shm: payload > 0; direct: native emit reached, see note below). */
+  framesEmitted: number
+  /** Native emitter ran and reported nothing to send (shm: stats with payload 0 = identical frame skipped). */
+  framesSkipped: number
+  /** No presentation reported at all: shm ring full / nobody consuming, or nothing was drawn. */
+  framesNotPresented: number
+}
+
+/**
+ * Returns a message when a scenario's emission counts make its timings
+ * untrustworthy, or null. On `direct` the native stats carry no byte counts, so
+ * a skipped identical frame is indistinguishable from an emitted one there;
+ * only "not presented" is detectable.
+ */
+export function emissionProblem(name: ScenarioName, counts: EmissionCounts): string | null {
+  if (SCENARIO_EMISSION[name] !== "always") return null
+  if (counts.framesEmitted >= counts.framesMeasured) return null
+  return `${name}: only ${counts.framesEmitted}/${counts.framesMeasured} measured frames were emitted `
+    + `(${counts.framesSkipped} skipped as identical, ${counts.framesNotPresented} never presented: shm ring full, no consumer, or nothing drawn). `
+    + "Emit cost is under-reported, so these timings are invalid."
+}
+
+export type ConsumerMode = "auto" | "builtin" | "none"
+
+interface TerminalHints {
+  isTTY: boolean
+  env: Record<string, string | undefined>
+}
+
+/** True when stdout is a terminal known to consume Kitty graphics (and shm segments) itself. */
+export function stdoutIsKittyTerminal(hints: TerminalHints): boolean {
+  if (!hints.isTTY) return false
+  const env = hints.env
+  if (env.TMUX) return false
+  return env.TERM === "xterm-kitty"
+    || env.KITTY_WINDOW_ID !== undefined
+    || env.TERM_PROGRAM === "ghostty"
+    || env.TERM_PROGRAM === "WezTerm"
+}
+
+/** Whether the benchmark must run its own shm consumer for this invocation. */
+export function needsBuiltinConsumer(mode: ConsumerMode, transport: TransmissionMode, hints: TerminalHints): boolean {
+  if (transport !== "shm") return false
+  if (mode === "builtin") return true
+  if (mode === "none") return false
+  return !stdoutIsKittyTerminal(hints)
+}
+
 export interface FrameBreakdownOptions {
   frames: number
   warmup: number
@@ -40,6 +116,7 @@ export interface FrameBreakdownOptions {
   transport: TransmissionMode
   nativePresentation: boolean
   scenarioFilter: string | null
+  consumer: ConsumerMode
 }
 
 export function parseFrameBreakdownOptions(
@@ -52,6 +129,7 @@ export function parseFrameBreakdownOptions(
   let transport = defaults.transport ?? "shm"
   let nativePresentation = defaults.nativePresentation ?? true
   let scenarioFilter = defaults.scenarioFilter ?? null
+  let consumer: ConsumerMode = defaults.consumer ?? "auto"
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -78,6 +156,12 @@ export function parseFrameBreakdownOptions(
       scenarioFilter = args[++i] ?? null
     } else if (arg.startsWith("--scenarios=")) {
       scenarioFilter = arg.slice("--scenarios=".length)
+    } else if (arg === "--consumer") {
+      const value = args[++i]
+      if (value === "auto" || value === "builtin" || value === "none") consumer = value
+    } else if (arg.startsWith("--consumer=")) {
+      const value = arg.slice("--consumer=".length)
+      if (value === "auto" || value === "builtin" || value === "none") consumer = value
     }
   }
 
@@ -88,6 +172,7 @@ export function parseFrameBreakdownOptions(
     transport,
     nativePresentation,
     scenarioFilter,
+    consumer,
   }
 }
 

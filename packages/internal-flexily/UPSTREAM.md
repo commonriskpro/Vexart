@@ -71,4 +71,35 @@ esta tarea.
   contadores con una recomputacion por fuerza bruta tras cada mutacion aleatoria.
 - `src/incremental.test.ts`: `Spec.grid` + pruebas de estres estructural (insercion/borrado masivo por
   delante/medio/final/azar, reordenar, re-padre, contenedores grid que aparecen/desaparecen) contra arbol nuevo.
+- `src/layout-zero.ts` (+ `node-zero.ts`, `layout-traversal.ts`, `types.ts`, `node-zero-tree.ts`): **pase incremental
+  por hijo sucio** ("one-dirty-child pass"). Antes, un hijo sucio entre N hermanos obligaba al padre a recorrer los N
+  (recolectar, lineas, posicionar, sumar, medir). Ahora:
+  - `markDirty()` marca `_selfDirty` solo en el nodo sobre el que se llama y registra, en cada padre que pasa de
+    limpio a sucio, el hijo en `_dirtyKids` (maximo 16; mas => `_dirtyOverflow` y pase completo). El pase del padre
+    consume y vacia esa lista; `markSubtreeLayoutSeen` invalida (`fpValid=false`) los nodos sucios cuyo pase no corrio.
+  - Al terminar un pase, un contenedor deja `flex.fpValid` solo si cumple TODO: una linea sin wrap, `flex-start`,
+    direccion no inversa (ni RTL en fila), sin baseline, `alignContent` flex-start/stretch/space-between, tamano
+    principal y cruzado definidos y sin shrink-wrap cruzado, ningun hijo con grow/shrink ni margen auto principal,
+    todos los hijos relativos (ninguno absoluto/oculto), sin Grid dentro, gap entero y todos los hijos `shiftSafe`.
+  - Con `fpValid`, sin cambio propio (`!_selfDirty`) y con la misma huella (availW/H, dir, absX/absY),
+    `prepareIncrementalChildren` rehace solo el registro Fase 5 de los hijos sucios (`collectFlexItem`, extraido del
+    bucle) y la Fase 8 posiciona solo esos hijos desde `flex.mainPosStart`; los hermanos siguientes se desplazan
+    `shiftSiblings` por el cambio de extension (`layout.top/left`, `lastAbs*`, `mainPosStart`). Fase 9 usa `fpUsedMain`
+    actualizado por deltas. Si el delta no es entero se rehace el nodo con un pase completo.
+  - `shiftSafe` (por hijo) = su subarbol es invariante a desplazamientos enteros de absX/absY (`intSafe`), todos los
+    argumentos de redondeo absolutos del padre son enteros (round(x+k)=round(x)+k exacto, sumas de posicion exactas),
+    y no es una hoja de medida cuyo espacio disponible dependa de `mainPos`. `intSafe` se calcula al final de cada
+    pase completo (hojas/oculto: true; Grid y nodos con hijos absolutos o Fase 9b/9c: false).
+  - Fase 7a: la estimacion de tamano cruzado por linea (`measureNode` recursivo de cada hijo) se omite cuando no
+    puede leerse (una linea, sin wrap-reverse, `alignContent` flex-start/stretch/space-between, sin Grid dentro).
+    Era computo muerto O(descendientes) en cada pase de un contenedor. Fase 9: el escaneo del maximo cruzado solo
+    corre si hay shrink-wrap cruzado; Fase 11 se omite si todos los hijos son relativos.
+  - Campos nuevos: `FlexInfo.fpValid/fpUsedMain/fpUnsafe/fpAbsUnsafe/mainPosStart/usedMain/shiftSafe/absSafe/intSafe`,
+    `Node._selfDirty/_dirtyKids/_dirtyKidCount/_dirtyOverflow`, contador `layoutIncrementalPasses` (`layout-stats.ts`);
+    `restoreGridState` y `resetNode` los reinician; `types/*.d.ts` actualizados a mano.
+  - `src/fast-path.test.ts`: diferencial aleatorio (semilla fija, ~2100 arboles x 8-20 rondas, 1-3 mutaciones por
+    ronda) contra un arbol nuevo, con wrap, grow/shrink, todos los justify, align-content, gaps, inversas, baseline,
+    porcentajes, min/max, basis, margenes auto, hijos absolutos/ocultos, fracciones, RTL; cubre tambien el caso
+    "contenedor raiz de tamano auto". Probado por mutacion (ver abajo en el informe): romper el desplazamiento, el
+    gate de flex, el de align-content, la integridad o la suma `usedMain` hace fallar el test.
 Estos son los puntos a re-aplicar tras actualizar upstream.

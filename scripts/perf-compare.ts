@@ -2,9 +2,10 @@
  * perf-compare.ts — Compare two frame-breakdown reports side by side.
  *
  * Usage:
- *   bun run scripts/perf-compare.ts --before scripts/frame-breakdown-pre-optimization.json --after scripts/frame-breakdown-report.json
- *   bun run scripts/perf-compare.ts --before scripts/frame-breakdown-pre-optimization.json --after scripts/frame-breakdown-report.json --fail-on-regression
+ *   bun run scripts/perf-compare.ts --before scripts/frame-breakdown-pre-optimization.json --after /tmp/vexart-frame-breakdown-report.json
+ *   bun run scripts/perf-compare.ts --before scripts/frame-breakdown-pre-optimization.json --after /tmp/vexart-frame-breakdown-report.json --fail-on-regression
  *
+ * The default report written by frame-breakdown is /tmp/vexart-frame-breakdown-report.json.
  * Compares p50, p95, and avg for key pipeline stages across all shared scenarios.
  * With --fail-on-regression, exits 1 if any stage p95 regressed by more than 15%.
  */

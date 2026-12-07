@@ -40,6 +40,8 @@ import {
   vexartCompositeTargetResetScissor,
   vexartCompositeRenderImageLayer,
   vexartCompositeRenderImageTransformLayer,
+  vexartCompositeRenderClippedRegion,
+  vexartCompositeClipEmulationSelftest,
   copyGpuTargetRegionToImage,
   type GpuRasterImage,
   vexartCompositeImageFilterBackdrop,
@@ -60,9 +62,60 @@ function failGpuOnly(message: string): never {
 let scissorClipEnabled = true
 
 /**
+ * How a clip-straddling op is painted. All three produce identical bytes:
+ *   - `legacy`: paint into a temp target, copy to an image, crop, copy again,
+ *     composite (the reference chain);
+ *   - `fused`: paint into a temp target and composite the cropped window with
+ *     one native pass that reproduces the chain's 8-bit roundings;
+ *   - `emulated`: additionally draw single-shape `rectangle` ops straight into
+ *     the destination under the hardware scissor, with the chain's roundings
+ *     reproduced in the fragment shader (only if the native self-test proves
+ *     the emulation exact on this GPU; otherwise it behaves as `fused`).
+ * Opaque square-cornered ops use the plain scissor in `fused` and `emulated`.
+ */
+export type ClipPathMode = "legacy" | "fused" | "emulated"
+let clipPathMode: ClipPathMode = "emulated"
+
+/** How many ops took each clip path since the last reset (non-vacuity checks). */
+export interface ClipPathStats {
+  /** Ops composited through the fused pass. */
+  fused: number
+  /** Rounded/translucent `rectangle` ops drawn with the emulation shader. */
+  emulated: number
+  /** Ops composited through the legacy offscreen chain. */
+  legacy: number
+  /** Ops clipped by the plain scissor (opaque, square-cornered). */
+  scissor: number
+}
+const clipPathStats: ClipPathStats = { fused: 0, emulated: 0, legacy: 0, scissor: 0 }
+
+/**
+ * Test-only: selects the clip path. `legacy` also disables the plain scissor so
+ * every clip-straddling op takes the reference chain.
+ * @internal
+ */
+export function setClipPathForTesting(mode: ClipPathMode): void {
+  clipPathMode = mode
+  scissorClipEnabled = mode !== "legacy"
+}
+
+/** @internal */
+export function getClipPathStats(): ClipPathStats {
+  return { ...clipPathStats }
+}
+
+/** @internal */
+export function resetClipPathStats(): void {
+  clipPathStats.fused = 0
+  clipPathStats.emulated = 0
+  clipPathStats.legacy = 0
+  clipPathStats.scissor = 0
+}
+
+/**
  * Test-only switch for the in-stream scissor clip path. Disabling it forces
- * every clip-straddling op through the offscreen crop-and-composite path, so
- * tests can assert that both paths produce identical pixels.
+ * every clip-straddling op through a temp-target path (fused unless
+ * `setClipPathForTesting("legacy")` is active).
  * @internal
  */
 export function setScissorClipEnabledForTesting(enabled: boolean): void {
@@ -92,11 +145,17 @@ const isOpaque = (rgba: number) => (rgba & 0xff) === 0xff
  *     with translucent stops produce fractional-alpha fragments), and
  *   - not scaled by opacity, filtered, transformed or backed by a backdrop.
  *
+ * Rounded or translucent `rectangle` ops are the exception: they qualify when the
+ * emulation (`fs_emul`, cmd_kind 22) is enabled, because that shader reproduces
+ * the offscreen chain's roundings itself. A single `shape_rect` draw paints each
+ * pixel once, which is what makes the per-fragment reproduction equal to the
+ * chain. Borders, per-corner radii, gradients and effects do not qualify yet.
+ *
  * The scissor rectangle must also equal the clip box `clipRect` computes. They
  * only differ when the clip starts left of or above the target origin, where
  * the scissor start is clamped to 0 without shrinking its size.
  */
-function canClipWithScissor(op: RenderGraphOp, ctx: RendererBackendPaintContext): boolean {
+function canClipWithScissor(op: RenderGraphOp, ctx: RendererBackendPaintContext, emulation: () => boolean): boolean {
   if (!scissorClipEnabled) return false
   const clipBounds = op.clipBounds
   if (clipBounds) {
@@ -104,7 +163,11 @@ function canClipWithScissor(op: RenderGraphOp, ctx: RendererBackendPaintContext)
   }
   switch (op.kind) {
     case "rectangle":
-      return op.radius <= 0 && isOpaque(op.color)
+      // Opaque square rectangles blend identically in one pass. Rounded or
+      // translucent ones need the emulated rounding (a single shape draw whose
+      // fragments are all painted by the shader that reproduces the chain).
+      if (op.radius <= 0 && isOpaque(op.color)) return true
+      return clipPathMode === "emulated" && emulation()
     case "border":
       return op.radius <= 0 && !op.cornerRadii && isOpaque(op.color)
     case "effect": {
@@ -154,6 +217,13 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
   const { getVexartCtx, targetManager, textEncoder } = options
 
   let frameGeneration = 0
+  // Result of the native self-test, run once on the first rounded/translucent
+  // clipped rectangle (about 20 ms cold, so not at backend init).
+  let emulationExact: boolean | null = null
+  const emulationAvailable = () => {
+    if (emulationExact === null) emulationExact = vexartCompositeClipEmulationSelftest(getVexartCtx())
+    return emulationExact
+  }
 
   function renderOpToImage(
     op: RenderGraphOp,
@@ -164,6 +234,45 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
     ops?: RenderGraphOp[],
   ): VexartImageHandle | null {
     return renderOpToRasterImage(op, width, height, offsetX, offsetY, ops)?.handle ?? null
+  }
+
+  /**
+   * Paints `ops` into a fresh temp target of `width` x `height` and returns it
+   * (or null on failure). The caller owns the target and must either hand it to
+   * `vexartCompositeRenderClippedRegion`, which consumes it, or destroy it.
+   */
+  function renderOpToTarget(
+    op: RenderGraphOp,
+    width: number,
+    height: number,
+    offsetX: number,
+    offsetY: number,
+    ops?: RenderGraphOp[],
+  ): VexartTargetHandle | null {
+    const vctx = getVexartCtx()
+    const target = vexartCompositeTargetCreate(vctx, width, height)
+    if (!target) return null
+    const deferredText = textEncoder.drainPending()
+    let painted = false
+    try {
+      const spriteCtx: RendererBackendPaintContext = {
+        targetWidth: width,
+        targetHeight: height,
+        backing: null,
+        target: { width, height },
+        commands: [],
+        graph: { ops: ops ?? [op] },
+        offsetX,
+        offsetY,
+        frame: null,
+        layer: null,
+      }
+      painted = renderFrame(spriteCtx, target).ok
+      return painted ? target : null
+    } finally {
+      textEncoder.restorePending(deferredText)
+      if (!painted) vexartCompositeTargetDestroy(vctx, target)
+    }
   }
 
   function renderOpToRasterImage(
@@ -709,6 +818,11 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
     return { handle: image, width, height }
   }
 
+  /** A clipped op painted off-screen, ready to composite into the destination. */
+  type ClippedSource =
+    | { fusedTarget?: undefined; handle: VexartImageHandle; width: number; height: number }
+    | { fusedTarget: VexartTargetHandle; cropX: number; cropY: number; handle?: undefined }
+
   const renderClippedOp = (
     op: RenderGraphOp,
     clip: { left: number; top: number; right: number; bottom: number },
@@ -756,6 +870,10 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       return renderStyledImage(op, imageHandle, { x: cropX, y: cropY, width: cropWidth, height: cropHeight }, op.rect.effect?.opacity ?? 1)
     }
     const sourceOp = { ...op, clipBounds: undefined }
+    if (clipPathMode !== "legacy") {
+      const fusedTarget = renderOpToTarget(sourceOp, width, height, bounds.left + ctx.offsetX, bounds.top + ctx.offsetY, [sourceOp])
+      return fusedTarget ? { fusedTarget, cropX, cropY } : null
+    }
     const source = renderOpToImage(
       sourceOp,
       width,
@@ -786,6 +904,11 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
     const cropWidth = clip.right - clip.left
     const cropHeight = clip.bottom - clip.top
     if (cropX < 0 || cropY < 0 || cropX + cropWidth > width || cropY + cropHeight > height) return null
+    if (clipPathMode !== "legacy") {
+      const sourceOp = { ...op, clipBounds: undefined }
+      const fusedTarget = renderOpToTarget(sourceOp, width, height, capture.left, capture.top, [sourceOp])
+      return fusedTarget ? { fusedTarget, cropX, cropY } : null
+    }
     const source = renderOpToImage(
       { ...op, clipBounds: undefined },
       width,
@@ -1030,10 +1153,62 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       }
     }
 
-    vexartCompositeTargetBeginLayer(vctx, targetHandle, 0, 0x00000000)
-    layerOpen = true
+    /**
+     * Composites a clipped op, painted off-screen by `renderClippedOp` /
+     * `renderClippedEffectOp`, into the destination at `rect`. Returns false on
+     * a native failure.
+     *
+     * Ownership of a fused source target passes to native on success: it is
+     * retained by the destination layer and recycled only after that layer's
+     * encoder is submitted. That is why no destroy is issued here, and why the
+     * source cannot be overwritten by a same-sized target while the pass that
+     * samples it is still unsubmitted.
+     */
+    const compositeClipped = (
+      clipped: ClippedSource,
+      rect: { left: number; top: number; right: number; bottom: number },
+    ) => {
+      if (clipped.fusedTarget !== undefined) {
+        const ok = vexartCompositeRenderClippedRegion(
+          vctx, targetHandle, clipped.fusedTarget,
+          rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+          clipped.cropX, clipped.cropY,
+        )
+        if (!ok) {
+          vexartCompositeTargetDestroy(vctx, clipped.fusedTarget)
+          return false
+        }
+        clipPathStats.fused += 1
+      } else {
+        const instance = packImageTransformInstance(
+          (rect.left / ctx.target.width) * 2 - 1,
+          1 - (rect.top / ctx.target.height) * 2,
+          (rect.right / ctx.target.width) * 2 - 1,
+          1 - (rect.top / ctx.target.height) * 2,
+          (rect.left / ctx.target.width) * 2 - 1,
+          1 - (rect.bottom / ctx.target.height) * 2,
+          (rect.right / ctx.target.width) * 2 - 1,
+          1 - (rect.bottom / ctx.target.height) * 2,
+          1,
+        )
+        vexartCompositeRenderImageTransformLayer(vctx, targetHandle, clipped.handle, instance)
+        transientFullFrameImages.push(clipped.handle)
+        clipPathStats.legacy += 1
+      }
+      first = false
+      targetMutationVersion += 1
+      markDirty(rect.left, rect.top, rect.right, rect.bottom)
+      return true
+    }
+
+    // Journal the target when a backdrop op worth caching is present, then
+    // start from a clear: the digest is only valid for a history that begins
+    // with BeginLayer(load=0).
+    targetManager.prepareBackdropJournal(targetHandle, ctx.graph.ops)
 
     try {
+      vexartCompositeTargetBeginLayer(vctx, targetHandle, 0, 0x00000000)
+      layerOpen = true
       const skippedSubtreeOps = new Set<number>()
       const layerTransformOwnerId = ctx.layer?.subtreeTransform
         ? Number(ctx.layer.key.slice("layer:".length))
@@ -1052,7 +1227,7 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
         const ownRight = ownLeft + Math.max(1, Math.round(op.width))
         const ownBottom = ownTop + Math.max(1, Math.round(op.height))
         const needsCrop = !!clip && (clip.left !== ownLeft || clip.top !== ownTop || clip.right !== ownRight || clip.bottom !== ownBottom)
-        const clipWithScissor = needsCrop && canClipWithScissor(op, ctx)
+        const clipWithScissor = needsCrop && canClipWithScissor(op, ctx, emulationAvailable)
         if (scissorLeaked && !clipWithScissor) {
           // A scissor-clipped op armed the scissor early; ops outside that
           // path must still see the scissor state the stream had before it.
@@ -1082,22 +1257,7 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
           const clipped = renderClippedEffectOp(op, haloClip, ctx)
           if (!clipped) return { ok: false, rawLayer: null }
           ensureLoadedLayer()
-          const clippedInstance = packImageTransformInstance(
-            (haloClip.left / ctx.target.width) * 2 - 1,
-            1 - (haloClip.top / ctx.target.height) * 2,
-            (haloClip.right / ctx.target.width) * 2 - 1,
-            1 - (haloClip.top / ctx.target.height) * 2,
-            (haloClip.left / ctx.target.width) * 2 - 1,
-            1 - (haloClip.bottom / ctx.target.height) * 2,
-            (haloClip.right / ctx.target.width) * 2 - 1,
-            1 - (haloClip.bottom / ctx.target.height) * 2,
-            1,
-          )
-          vexartCompositeRenderImageTransformLayer(vctx, targetHandle, clipped.handle, clippedInstance)
-          transientFullFrameImages.push(clipped.handle)
-          first = false
-          targetMutationVersion += 1
-          markDirty(haloClip.left, haloClip.top, haloClip.right, haloClip.bottom)
+          if (!compositeClipped(clipped, haloClip)) return { ok: false, rawLayer: null }
           continue
         }
         if (!clip) continue
@@ -1105,6 +1265,7 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
           || (op.effect._node?.children.length ?? 0) === 0
           && !op.backdrop
         if (clipWithScissor) {
+          if (op.kind !== "rectangle") clipPathStats.scissor += 1
           // Paint the whole op and let the hardware scissor drop the part
           // outside the clip. Text and images drawn before this op are
           // composited after the geometry stream, so flush them first to keep
@@ -1122,29 +1283,21 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
           const clipped = renderClippedOp(op, clip, ctx)
           if (!clipped) return { ok: false, rawLayer: null }
           ensureLoadedLayer()
-          const clippedInstance = packImageTransformInstance(
-            (clip.left / ctx.target.width) * 2 - 1,
-            1 - (clip.top / ctx.target.height) * 2,
-            (clip.right / ctx.target.width) * 2 - 1,
-            1 - (clip.top / ctx.target.height) * 2,
-            (clip.left / ctx.target.width) * 2 - 1,
-            1 - (clip.bottom / ctx.target.height) * 2,
-            (clip.right / ctx.target.width) * 2 - 1,
-            1 - (clip.bottom / ctx.target.height) * 2,
-            1,
-          )
-          vexartCompositeRenderImageTransformLayer(vctx, targetHandle, clipped.handle, clippedInstance)
-          transientFullFrameImages.push(clipped.handle)
-          first = false
-          targetMutationVersion += 1
-          markDirty(clip.left, clip.top, clip.right, clip.bottom)
+          if (!compositeClipped(clipped, clip)) return { ok: false, rawLayer: null }
           continue
         }
         if (op.kind === "rectangle") {
           flushRasterImages()
           const boxW = clip.right - clip.left
           const boxH = clip.bottom - clip.top
-          geometryStream.appendShapeRect(
+          // A scissor-clipped rounded or translucent rectangle is one shape draw
+          // whose roundings the emulation shader reproduces (see canClipWithScissor).
+          const emulated = clipWithScissor && (op.radius > 0 || !isOpaque(op.color))
+          if (clipWithScissor) clipPathStats[emulated ? "emulated" : "scissor"] += 1
+          const appendRect = emulated
+            ? geometryStream.appendShapeRectEmulated.bind(geometryStream)
+            : geometryStream.appendShapeRect.bind(geometryStream)
+          appendRect(
             (clip.left / ctx.target.width) * 2 - 1,
             1 - (clip.top / ctx.target.height) * 2,
             (boxW / ctx.target.width) * 2,
@@ -1359,25 +1512,29 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
               vexartCompositeTargetEndLayer(vctx, targetHandle)
               layerOpen = false
             }
-            const sprite = targetManager.getBackdropSprite(effectOp, ctx, targetHandle, frameGeneration, targetMutationVersion)
+            const sprite = targetManager.getBackdropSprite(effectOp, ctx, targetHandle, frameGeneration, targetMutationVersion, cornerRadii)
             if (!sprite) return { ok: false, rawLayer: null }
-            const maskRectBuf = new Float32Array(6)
-            maskRectBuf[0] = 0
-            maskRectBuf[1] = cornerRadii.tl
-            maskRectBuf[2] = cornerRadii.tr
-            maskRectBuf[3] = cornerRadii.br
-            maskRectBuf[4] = cornerRadii.bl
-            maskRectBuf[5] = 1
-            const masked = vexartCompositeImageMaskRoundedRect(vctx, sprite.handle, maskRectBuf)
+            let drawHandle = sprite.handle
+            if (!sprite.masked) {
+              const maskRectBuf = new Float32Array(6)
+              maskRectBuf[0] = 0
+              maskRectBuf[1] = cornerRadii.tl
+              maskRectBuf[2] = cornerRadii.tr
+              maskRectBuf[3] = cornerRadii.br
+              maskRectBuf[4] = cornerRadii.bl
+              maskRectBuf[5] = 1
+              drawHandle = vexartCompositeImageMaskRoundedRect(vctx, sprite.handle, maskRectBuf)
+            }
             vexartCompositeRenderImageLayer(
-              vctx, targetHandle, masked,
+              vctx, targetHandle, drawHandle,
               sprite.bounds.left,
               sprite.bounds.top,
               sprite.bounds.right - sprite.bounds.left,
               sprite.bounds.bottom - sprite.bounds.top,
               first ? 0 : 1, 0x00000000,
             )
-            vexartRemoveImage(vctx, masked)
+            // A cached sprite already carries the mask and is owned by the cache.
+            if (!sprite.masked) vexartRemoveImage(vctx, drawHandle)
             first = false
             targetMutationVersion += 1
             markDirty(sprite.bounds.left, sprite.bounds.top, sprite.bounds.right, sprite.bounds.bottom)
@@ -1833,6 +1990,7 @@ export function createGpuOpPacker(options: GpuOpPackerOptions): GpuOpPacker {
       }
       transientFullFrameImages = parentTransientFullFrameImages
       releaseGeometryStream(geometryStream)
+      targetManager.releaseBackdropJournal(targetHandle)
     }
 
     return { ok: true as const, rawLayer: null }

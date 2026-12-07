@@ -16,7 +16,7 @@ import {
   packShapeRectDirect, packShapeRectCornersDirect,
   packGlowDirect, packShadowDirect,
   packLinearGradientDirect, packRadialGradientDirect,
-  CMD_SHAPE_RECT, STRIDE_SHAPE_RECT,
+  CMD_SHAPE_RECT, CMD_SHAPE_RECT_EMULATED, STRIDE_SHAPE_RECT,
   CMD_SHAPE_RECT_CORNERS, STRIDE_SHAPE_RECT_CORNERS,
   CMD_GLOW, STRIDE_GLOW,
   CMD_LINEAR_GRADIENT, STRIDE_LINEAR_GRADIENT,
@@ -27,6 +27,7 @@ import {
   type WgpuCanvasCornerRadii,
 } from "./gpu-pack"
 import type { BackdropFilterParams } from "./render-graph"
+import { setStableImagePredicate } from "./target-journal"
 
 // ── Handle types ─────────────────────────────────────────────────────────
 
@@ -69,6 +70,9 @@ function ensureBatchBuf(size: number) {
 // around nativeImageHandle as the authoritative path.
 export const _vexartImageHandles = new WeakMap<Uint8Array, bigint>()
 export const activeImageHandles = new Set<bigint>()
+// A live native image handle is an exact content identity (monotonic ids, no
+// in-place mutation), which is what lets the target journal hash it.
+setStableImagePredicate((handle) => activeImageHandles.has(handle))
 
 export type ImageCleanupData = { vctx: bigint; handle: bigint }
 export const _handleUnregisterTokens = new Map<bigint, object>()
@@ -146,6 +150,33 @@ export function vexartCompositeRenderImageTransformLayer(
     vctx, target, image, ptr(instanceData), clearRgba >>> 0,
   ) as number
   if (result !== 0) throw new Error(`vexart_composite_render_image_transform_layer failed: ${result}`)
+}
+
+const _clippedParams = new Uint32Array(6)
+const _selftestOut = new Uint32Array(1)
+
+/**
+ * Blends the window (`srcX`,`srcY`,`w`,`h`) of the temp target `src` onto
+ * `dest` at (`destX`,`destY`) through the fused clip pass. Returns false on a
+ * native error. On success native CONSUMES `src`: it is retained by `dest`'s
+ * open layer and returns to the texture pool only after that layer's encoder
+ * is submitted, so the caller must not destroy it. On failure `src` is still
+ * the caller's and must be destroyed.
+ */
+export function vexartCompositeRenderClippedRegion(
+  vctx: bigint, dest: bigint, src: bigint,
+  destX: number, destY: number, w: number, h: number, srcX: number, srcY: number,
+): boolean {
+  _clippedParams[0] = destX; _clippedParams[1] = destY; _clippedParams[2] = w
+  _clippedParams[3] = h; _clippedParams[4] = srcX; _clippedParams[5] = srcY
+  return (getSymbols().vexart_composite_render_clipped_region(vctx, dest, src, ptr(_clippedParams)) as number) === 0
+}
+
+/** True when the `shape_rect` clip-chain emulation is byte-exact on this GPU. */
+export function vexartCompositeClipEmulationSelftest(vctx: bigint): boolean {
+  _selftestOut[0] = 0
+  const result = getSymbols().vexart_composite_clip_emulation_selftest(vctx, ptr(_selftestOut)) as number
+  return result === 0 && _selftestOut[0] === 1
 }
 
 export function vexartCompositeCopyRegionToImage(
@@ -508,6 +539,20 @@ export class GeometryStream {
     fill: number, stroke: number, strokeWidth: number,
   ): void {
     const off = this.reserve(CMD_SHAPE_RECT, STRIDE_SHAPE_RECT)
+    packShapeRectDirect(this.view, off, x, y, w, h, boxW, boxH, radius, fill, stroke, strokeWidth)
+  }
+
+  /**
+   * `shape_rect` whose output reproduces the offscreen clip chain's 8-bit
+   * roundings (cmd_kind 22). Only valid for a single non-overlapping draw per op
+   * and only when the native self-test proved the emulation exact.
+   */
+  public appendShapeRectEmulated(
+    x: number, y: number, w: number, h: number,
+    boxW: number, boxH: number, radius: number,
+    fill: number, stroke: number, strokeWidth: number,
+  ): void {
+    const off = this.reserve(CMD_SHAPE_RECT_EMULATED, STRIDE_SHAPE_RECT)
     packShapeRectDirect(this.view, off, x, y, w, h, boxW, boxH, radius, fill, stroke, strokeWidth)
   }
 

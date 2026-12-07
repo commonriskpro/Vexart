@@ -18,7 +18,7 @@ import type { Node } from "./node-zero.js";
 import type { GridCalculateResult } from "./grid/grid-model.js";
 export { isRowDirection, isReverseDirection, resolveEdgeValue, isEdgeAuto, resolveEdgeBorderValue, } from "./layout-helpers.js";
 export { markSubtreeLayoutSeen, countNodes } from "./layout-traversal.js";
-export { layoutNodeCalls, measureNodeCalls, layoutSizingCalls, layoutPositioningCalls, layoutCacheHits, resetLayoutStats, } from "./layout-stats.js";
+export { layoutNodeCalls, measureNodeCalls, layoutSizingCalls, layoutPositioningCalls, layoutCacheHits, layoutIncrementalPasses, resetLayoutStats, } from "./layout-stats.js";
 export { measureNode } from "./layout-measure.js";
 /**
  * Compute layout for a node tree.

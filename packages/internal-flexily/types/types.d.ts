@@ -135,6 +135,24 @@ export interface FlexInfo {
     ownTop: number;
     ownWidth: number;
     ownHeight: number;
+    /** Container: the last pass left per-child records that a one-dirty-child pass may reuse. */
+    fpValid: boolean;
+    /** Container: sum of its relative children's `usedMain` (excludes gaps). */
+    fpUsedMain: number;
+    /** Container: number of relative children that are not `shiftSafe`. */
+    fpUnsafe: number;
+    /** Container: number of relative children that are not `absSafe`. */
+    fpAbsUnsafe: number;
+    /** Child: main-axis position at which the parent placed it. */
+    mainPosStart: number;
+    /** Child: main-axis extent the parent added to its used main size. */
+    usedMain: number;
+    /** Child: its parent can move it along the main axis by an integer without recomputing it. */
+    shiftSafe: boolean;
+    /** Child: shift-invariant subtree and integer abs roundings in the parent's placement. */
+    absSafe: boolean;
+    /** Node: own result and subtree invariant to an integer shift of absX/absY. */
+    intSafe: boolean;
 }
 /**
  * Computed layout result for a node.

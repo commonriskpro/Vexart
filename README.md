@@ -328,10 +328,12 @@ bun run test:visual:update   # Regenerate visual test references
 bun run build:dist           # Build distributable Vexart npm package
 
 # Performance
-bun run perf:baseline        # Save avg frame time baseline
+bun run perf:baseline        # Re-record scripts/perf-baseline.json (3 rounds, machine recorded; do it per machine)
 bun run perf:check           # Compare current vs saved baseline (exits 1 on regression)
-bun run perf:snapshot        # Full frame breakdown (7 scenarios, per-stage timing)
-bun run perf:compare         # Diff current vs pre-optimization baseline
+bun run perf:snapshot        # Full frame breakdown (11 scenarios, per-stage timing) -> /tmp/vexart-frame-breakdown-report.json
+bun run perf:transport:direct # direct transport run + time budgets on the per-scenario floor (scripts/frame-breakdown-budgets.json)
+bun run perf:transport:shm   # shm transport run + the same floor budgets (PRD 7.3 percentiles reported, not gated); spawns a built-in consumer when stdout is not a Kitty terminal
+bun run perf:compare         # Diff the last snapshot vs the pre-optimization baseline
 bun run test:golden          # Save visual golden snapshot
 bun run test:golden:check    # Compare render output vs golden (pixel-perfect)
 ```

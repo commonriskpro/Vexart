@@ -720,3 +720,133 @@ pub fn composite_layers_batch(
 
     OK
 }
+
+/// Fused clipped-region composite.
+///
+/// `src` is a premultiplied target holding one op painted at its full size.
+/// The window starting at (`src_x`,`src_y`) is blended onto `dest` at
+/// (`dest_x`,`dest_y`) with size `w` x `h`, reproducing the 8-bit quantisation
+/// steps of the legacy chain (copy to straight image, crop onto a transparent
+/// target, copy again, straight-alpha composite) so the bytes are identical.
+///
+/// Ownership: on success `src` is CONSUMED. It moves into the destination
+/// layer's `retained_sources` and returns to the texture pool only after the
+/// layer's encoder is submitted (`target_end_layer`), because the pass recorded
+/// here samples it. The caller must not destroy `src` after OK; on error `src`
+/// is left untouched and still owned by the caller.
+pub fn composite_render_clipped_region(
+    pctx: &mut PaintContext,
+    dest: u64,
+    src: u64,
+    params: &[u32; 6],
+) -> i32 {
+    let [dest_x, dest_y, w, h, src_x, src_y] = *params;
+    if dest == 0 || src == 0 || dest == src || w == 0 || h == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let (tw, th, scissor) = match pctx.targets.get(dest) {
+        Some(r) if r.active_layer.is_some() => (
+            r.width,
+            r.height,
+            r.active_layer.as_ref().and_then(|l| l.scissor).or(r.scissor),
+        ),
+        Some(_) => return ERR_INVALID_ARG,
+        None => return ERR_INVALID_HANDLE,
+    };
+    match pctx.targets.get(src) {
+        Some(r) if r.active_layer.is_none() => {
+            if src_x.saturating_add(w) > r.width || src_y.saturating_add(h) > r.height {
+                return ERR_INVALID_ARG;
+            }
+        }
+        Some(_) => return ERR_INVALID_ARG,
+        None => return ERR_INVALID_HANDLE,
+    }
+    let src_bg_ptr: *const wgpu::BindGroup = {
+        let rec = pctx.targets.get_mut(src).expect("checked above");
+        rec.ensure_sample_bind_group(
+            &pctx.wgpu.device,
+            &pctx.wgpu.image_bind_group_layout,
+            &pctx.wgpu.cached_sampler,
+        ) as *const wgpu::BindGroup
+    };
+    let instance = BridgeImageInstance {
+        x: (dest_x as f32 / tw as f32) * 2.0 - 1.0,
+        y: 1.0 - (dest_y as f32 / th as f32) * 2.0,
+        w: (w as f32 / tw as f32) * 2.0,
+        h: -((h as f32 / th as f32) * 2.0),
+        // destination pixel -> source texel offset
+        opacity: src_x as f32 - dest_x as f32,
+        _pad0: src_y as f32 - dest_y as f32,
+        _pad1: 0.0,
+        _pad2: 0.0,
+    };
+    let instance_bytes = bytes_of(&instance);
+    let offset = pctx.alloc_vertex_space(instance_bytes.len());
+    pctx.wgpu
+        .queue
+        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
+
+    let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(dest).expect("checked above");
+    // SAFETY: view and active_layer are disjoint fields of the same TargetRecord.
+    let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
+    let layer = unsafe { (*rec_ptr).active_layer.as_mut().expect("checked above") };
+    let clear_op = if layer.first_pass {
+        layer.first_pass = false;
+        if layer.first_load_mode == 0 {
+            let c = layer.clear_rgba;
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: ((c >> 24) & 0xff) as f64 / 255.0,
+                g: ((c >> 16) & 0xff) as f64 / 255.0,
+                b: ((c >> 8) & 0xff) as f64 / 255.0,
+                a: (c & 0xff) as f64 / 255.0,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        }
+    } else {
+        wgpu::LoadOp::Load
+    };
+    layer.finish_pass();
+    {
+        let mut pass = layer.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vexart-clip-fuse-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: view_ref,
+                resolve_target: None,
+                ops: wgpu::Operations { load: clear_op, store: wgpu::StoreOp::Store },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pctx.wgpu.pipelines.clip_fuse);
+        pass.set_vertex_buffer(
+            0,
+            pctx.vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64),
+        );
+        // SAFETY: the source record (and its cached bind group) outlives the pass.
+        pass.set_bind_group(0, unsafe { &*src_bg_ptr }, &[]);
+        if let Some(s) = scissor {
+            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw, th) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.draw(0..6, 0..1);
+            }
+        } else {
+            pass.draw(0..6, 0..1);
+        }
+    }
+    // Consume the source: it must outlive the destination encoder's submit.
+    if let Some(record) = pctx.targets.remove(src) {
+        if let Some(layer) = pctx
+            .targets
+            .get_mut(dest)
+            .and_then(|r| r.active_layer.as_mut())
+        {
+            layer.retained_sources.push(record);
+        }
+    }
+    OK
+}

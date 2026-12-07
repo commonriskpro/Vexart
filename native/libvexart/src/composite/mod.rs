@@ -19,12 +19,15 @@ pub use target_ops::{
 
 // Re-export image layer blitting and affine quad transforms
 pub use image_layer::{
-    composite_layers_batch, composite_render_image_layer,
+    composite_layers_batch, composite_render_clipped_region, composite_render_image_layer,
     composite_render_image_transform_layer, composite_update_uniform,
     BridgeLayerBatchItem,
 };
 
 // Re-export region copy and GPU readback
+pub mod clip_selftest;
+pub use clip_selftest::clip_chain_emulation_exact;
+
 pub use copy::{copy_region_to_image, readback_region_rgba, readback_rgba};
 
 // Re-export visual filter and mask effects
@@ -45,3 +48,7 @@ pub(crate) use crate::types::FrameStats;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "clip_fuse_tests.rs"]
+mod clip_fuse_tests;

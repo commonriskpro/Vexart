@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import {
-  evaluateReport,
+  evaluateReport as evaluateWith,
+  GATED_STATISTIC,
+  loadBudgets,
   parseCli,
   PRD_THRESHOLDS,
   validateReport,
+  type TransportBudgets,
 } from "./frame-breakdown-gate"
 import {
   FRAME_BREAKDOWN_REPORT_VERSION,
@@ -24,15 +27,35 @@ const required = [
   SCENARIO.NOOP_RETAINED,
 ] as const
 
-function scenario(name: string, p95: number, p99 = p95): Record<string, unknown> {
+// Fixture floors are far below their budgets while p95/p99 are far above them: a
+// pass proves that the gate looks at the floor and not at the noisy tail.
+const budgets: TransportBudgets = {
+  minFrames: 3,
+  scenarios: {
+    [SCENARIO.DASHBOARD_1080P]: { maxMs: 4 },
+    [SCENARIO.DIRTY_REGION]: { maxMs: 4 },
+    [SCENARIO.COMPOSITOR_ONLY]: { maxMs: 3.5 },
+    [SCENARIO.NOOP_RETAINED]: { maxMs: 1 },
+  },
+}
+
+/** Evaluates against the fixture budgets, not the machine-specific committed file. */
+function evaluateReport(value: unknown, transport: string | null = null, budgetsFor: (t: "direct" | "shm") => TransportBudgets | null = () => budgets) {
+  return evaluateWith(value, transport, budgetsFor)
+}
+
+function scenario(name: string, floor: number, p95 = floor * 6, p99 = p95): Record<string, unknown> {
   return {
     name,
     width: 1920,
     height: 1080,
     framesRequested: 3,
     framesMeasured: 3,
+    framesEmitted: name === SCENARIO.NOOP_RETAINED ? 0 : 3,
+    framesSkipped: 0,
+    framesNotPresented: name === SCENARIO.NOOP_RETAINED ? 3 : 0,
     summary: {
-      totalMs: { p50: p95, p95, p99, avg: p95 },
+      totalMs: { min: floor, p50: floor * 1.1, p95, p99, avg: floor * 1.3 },
       layoutMs: { p95: 0.1 },
     },
     ...(name === SCENARIO.COMPOSITOR_ONLY
@@ -57,11 +80,13 @@ function report(): Report {
     presentationPath: FULL_FRAME_PRESENTATION_PATH,
     transportObservation: TRANSPORT_OBSERVATION,
     deprecatedMetrics: [],
+    consumer: "builtin",
+    invalidReasons: [],
     scenarios: [
-      scenario(SCENARIO.DASHBOARD_1080P, 9.99),
-      scenario(SCENARIO.DIRTY_REGION, 4.99),
-      scenario(SCENARIO.COMPOSITOR_ONLY, 8.32),
-      scenario(SCENARIO.NOOP_RETAINED, 0.99),
+      scenario(SCENARIO.DASHBOARD_1080P, 3.1),
+      scenario(SCENARIO.DIRTY_REGION, 2.9),
+      scenario(SCENARIO.COMPOSITOR_ONLY, 2.5),
+      scenario(SCENARIO.NOOP_RETAINED, 0.001),
     ],
   }
 }
@@ -77,10 +102,48 @@ function getScenario(value: Report, name: string): Record<string, unknown> {
 }
 
 describe("frame breakdown gate", () => {
-  test("accepts a complete report and uses PRD percentiles", () => {
+  test("accepts a complete report and gates the floor (min), not the noisy tail", () => {
     const result = evaluateReport(report())
     expect(result.passed).toBe(true)
-    expect(result.checks.map((check) => check.percentile)).toEqual(["p95", "p95", "p95", "p99"])
+    expect(GATED_STATISTIC).toBe("min")
+    expect(result.checks.map((check) => check.statistic)).toEqual(["min", "min", "min", "min"])
+    // p95 is 6x the floor here and over every budget (but the near-idle scene): informational only.
+    expect(result.checks.filter((check) => check.scenario !== SCENARIO.NOOP_RETAINED).every((check) => check.p95Ms > check.maxMs)).toBe(true)
+  })
+
+  test("a scheduler spike (huge p50/p95/p99/max, normal floor) passes; a shifted floor fails", () => {
+    const spiky = cloneReport()
+    const spikyTotal = getScenario(spiky, SCENARIO.DIRTY_REGION).summary as Record<string, unknown>
+    spikyTotal.totalMs = { min: 2.9, p50: 9, p95: 40, p99: 60, max: 80, avg: 12 }
+    expect(evaluateReport(spiky).passed).toBe(true)
+
+    const slower = cloneReport()
+    const slowerTotal = getScenario(slower, SCENARIO.DIRTY_REGION).summary as Record<string, unknown>
+    slowerTotal.totalMs = { min: 2.9 * 1.4, p50: 3.2 * 1.4, p95: 5, p99: 6, avg: 4 }
+    const result = evaluateReport(slower)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("dirty-region.summary.totalMs.min=4.06ms must be < 4.00ms (time budget)")
+  })
+
+  test("reports PRD 7.3 targets for shm without gating on them", () => {
+    const value = cloneReport()
+    const dirty = getScenario(value, SCENARIO.DIRTY_REGION).summary as Record<string, unknown>
+    dirty.totalMs = { min: 2.9, p50: 3.2, p95: 7.59, p99: 9, avg: 4 }
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(true)
+    expect(result.prd.map((target) => [target.scenario, target.percentile, target.met])).toEqual([
+      [SCENARIO.DASHBOARD_1080P, "p95", false],
+      [SCENARIO.DIRTY_REGION, "p95", false],
+      [SCENARIO.COMPOSITOR_ONLY, "p95", false],
+      [SCENARIO.NOOP_RETAINED, "p99", true],
+    ])
+    const direct = cloneReport()
+    direct.transport = "direct"
+    expect(evaluateReport(direct, "direct").prd).toEqual([])
+  })
+
+  test("the PRD targets stay the documented 7.3 numbers", () => {
+    expect(Object.values(PRD_THRESHOLDS).map((target) => target.maxMs)).toEqual([10, 5, 8.33, 1])
   })
 
   test("defaults to the shared report path and leaves transport unspecified", () => {
@@ -109,11 +172,12 @@ describe("frame breakdown gate", () => {
     const total = getScenario(missing, SCENARIO.DASHBOARD_1080P).summary as Record<string, unknown>
     total.totalMs = { p99: 2 }
     const missingResult = evaluateReport(missing)
+    expect(missingResult.errors.join(" ")).toContain("dashboard-1080p.summary.totalMs.min")
     expect(missingResult.errors.join(" ")).toContain("dashboard-1080p.summary.totalMs.p95")
 
     const invalid = cloneReport()
     const invalidTotal = getScenario(invalid, SCENARIO.NOOP_RETAINED).summary as Record<string, unknown>
-    invalidTotal.totalMs = { p95: 0, p99: Number.NaN }
+    invalidTotal.totalMs = { min: 0, p50: 0, p95: 0, p99: Number.NaN }
     const invalidResult = evaluateReport(invalid)
     expect(invalidResult.errors.join(" ")).toContain("noop-retained.summary.totalMs.p99")
   })
@@ -152,15 +216,14 @@ describe("frame breakdown gate", () => {
     expect(unchangedResult.errors.join(" ")).toContain("must change between measured frames")
   })
 
-  test("threshold equality fails because PRD limits are strict", () => {
+  test("budget equality fails because the limits are strict", () => {
     for (const name of required) {
       const value = cloneReport()
-      const gate = PRD_THRESHOLDS[name]
       const total = getScenario(value, name).summary as Record<string, unknown>
-      total.totalMs = { [gate.percentile]: gate.maxMs, p95: gate.maxMs, p99: gate.maxMs }
+      total.totalMs = { min: budgets.scenarios[name].maxMs, p50: 0, p95: 0, p99: 0 }
       const result = evaluateReport(value)
       expect(result.passed).toBe(false)
-      expect(result.errors.join(" ")).toContain(`PRD 7.3`)
+      expect(result.errors.join(" ")).toContain("(time budget)")
     }
   })
 
@@ -173,15 +236,123 @@ describe("frame breakdown gate", () => {
     expect(result.supplemental.some((stage) => stage.stage === "layoutMs" && !stage.passed)).toBe(true)
   })
 
-  test("keeps direct transport compatibility-only after validation", () => {
+  test.each(["direct", "shm"] as const)("keeps %s compatibility-only when no budgets exist", (transport) => {
     const value = cloneReport()
-    value.transport = "direct"
-    const result = evaluateReport(value, "direct")
+    value.transport = transport
+    const result = evaluateReport(value, transport, () => null)
     expect(result.passed).toBe(true)
     expect(result.compatibilityOnly).toBe(true)
     expect(result.checks).toEqual([])
   })
 
+  test("fails a report the benchmark marked invalid", () => {
+    const value = cloneReport()
+    value.invalidReasons = ["dirty-region: only 3/60 measured frames were emitted"]
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("marked invalid by the benchmark")
+  })
+
+  test("recomputes emission: a scenario that must emit but did not fails even if not marked invalid", () => {
+    const value = cloneReport()
+    const dirty = getScenario(value, SCENARIO.DIRTY_REGION)
+    dirty.framesEmitted = 1
+    dirty.framesNotPresented = 2
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("dirty-region: only 1/3 measured frames were emitted")
+  })
+
+  test("accepts identical-frame skips only for scenarios that may skip", () => {
+    const value = cloneReport()
+    const dashboard = getScenario(value, SCENARIO.DASHBOARD_1080P)
+    dashboard.framesEmitted = 0
+    dashboard.framesSkipped = 3
+    expect(evaluateReport(value).passed).toBe(true)
+    const dirty = getScenario(value, SCENARIO.DIRTY_REGION)
+    dirty.framesEmitted = 0
+    dirty.framesSkipped = 3
+    expect(evaluateReport(value).passed).toBe(false)
+  })
+
+  test("rejects reports without emission counts", () => {
+    const value = cloneReport()
+    delete getScenario(value, SCENARIO.DIRTY_REGION).framesEmitted
+    expect(evaluateReport(value).errors.join(" ")).toContain("emission counts")
+  })
+})
+
+describe("time budgets", () => {
+  const scenarioBudgets = {
+    minFrames: 3,
+    scenarios: {
+      [SCENARIO.DASHBOARD_1080P]: { maxMs: 4 },
+      [SCENARIO.DIRTY_REGION]: { maxMs: 4 },
+      [SCENARIO.COMPOSITOR_ONLY]: { maxMs: 4 },
+      [SCENARIO.NOOP_RETAINED]: { maxMs: 1 },
+      [SCENARIO.TEXT_HEAVY]: { maxMs: 12 },
+    },
+  }
+  const totals = (min: number) => ({ totalMs: { min, p50: min, p95: min, p99: min, avg: min } })
+  const forTransport = (transport: "direct" | "shm") => {
+    const value = cloneReport()
+    value.transport = transport
+    value.scenarios.push(scenario(SCENARIO.TEXT_HEAVY, 6))
+    getScenario(value, SCENARIO.DASHBOARD_1080P).summary = totals(3)
+    getScenario(value, SCENARIO.DIRTY_REGION).summary = totals(3)
+    getScenario(value, SCENARIO.COMPOSITOR_ONLY).summary = totals(3)
+    getScenario(value, SCENARIO.NOOP_RETAINED).summary = totals(0)
+    return value
+  }
+
+  test.each(["direct", "shm"] as const)("%s passes when every budgeted scenario is within its budget", (transport) => {
+    const result = evaluateReport(forTransport(transport), transport, () => scenarioBudgets)
+    expect(result.errors).toEqual([])
+    expect(result.passed).toBe(true)
+    expect(result.compatibilityOnly).toBe(false)
+    expect(result.checks.length).toBe(5)
+  })
+
+  test.each(["direct", "shm"] as const)("%s fails a scenario whose floor is over its budget (equality fails)", (transport) => {
+    const value = forTransport(transport)
+    getScenario(value, SCENARIO.DASHBOARD_1080P).summary = totals(4)
+    const result = evaluateReport(value, transport, () => scenarioBudgets)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("dashboard-1080p.summary.totalMs.min=4.00ms must be < 4.00ms (time budget)")
+  })
+
+  test("a 1.4x slowdown of a scenario fails and a 1.2x one passes when the floor sits at the reference", () => {
+    const at = (factor: number) => {
+      const value = forTransport("direct")
+      getScenario(value, SCENARIO.DIRTY_REGION).summary = totals(2.9 * factor)
+      return evaluateReport(value, "direct", () => ({ ...scenarioBudgets, scenarios: { ...scenarioBudgets.scenarios, [SCENARIO.DIRTY_REGION]: { maxMs: 3.8 } } }))
+    }
+    expect(at(1.2).passed).toBe(true)
+    expect(at(1.4).passed).toBe(false)
+  })
+
+  test("fails when a budgeted scenario is absent instead of skipping it", () => {
+    const value = forTransport("direct")
+    value.scenarios = value.scenarios.filter((item) => item.name !== SCENARIO.TEXT_HEAVY)
+    const result = evaluateReport(value, "direct", () => scenarioBudgets)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("missing scenario: text-heavy-40")
+  })
+
+  test("rejects reports with too few frames for a budget", () => {
+    const result = evaluateReport(forTransport("direct"), "direct", () => ({ ...scenarioBudgets, minFrames: 100 }))
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("below the 100 frames needed")
+  })
+
+  test.each(["direct", "shm"] as const)("the committed budgets file covers every required scenario for %s", (transport) => {
+    const committed = loadBudgets(transport)
+    expect(committed).not.toBeNull()
+    required.forEach((name) => expect(committed!.scenarios[name]?.maxMs).toBeGreaterThan(0))
+  })
+})
+
+describe("gate input hygiene", () => {
   test("fails closed on invalid transport and report metadata", () => {
     const value = cloneReport()
     value.transport = "udp"

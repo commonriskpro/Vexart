@@ -126,6 +126,13 @@ pub fn record_payload(image_id: u32, digest: u64) {
     });
 }
 
+/// Drop only the payload digest: the terminal's copy no longer matches it.
+pub fn forget_payload(image_id: u32) {
+    IMAGE_HASHES.with(|hashes| {
+        hashes.borrow_mut().remove(&image_id);
+    });
+}
+
 pub fn needs_full_transmit(image_id: u32, width: u32, height: u32) -> bool {
     !animation_supported()
         || image_frame(image_id).is_none()

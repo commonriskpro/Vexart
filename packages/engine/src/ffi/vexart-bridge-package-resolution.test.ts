@@ -61,6 +61,8 @@ describe("vexart bridge native package resolution", () => {
       mkdirSync(packageRoot, { recursive: true })
       mkdirSync(nativeRoot, { recursive: true })
       cpSync(join(import.meta.dir, "vexart-bridge.ts"), bridgePath)
+      // The bridge guards its symbol tables with the target journal.
+      cpSync(join(import.meta.dir, "target-journal.ts"), join(packageRoot, "target-journal.ts"))
       symlinkSync(nativeFixture, packageLibPath)
       writeFileSync(join(nativeRoot, "package.json"), JSON.stringify({
         name: platformPackageName(),

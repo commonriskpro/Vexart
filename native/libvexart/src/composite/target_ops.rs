@@ -94,7 +94,15 @@ pub fn target_end_layer(pctx: &mut PaintContext, handle: u64) -> i32 {
     // SAFETY: pctx.wgpu.queue is stable; the raw pointer is valid for this call.
     let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue as *const wgpu::Queue;
     let res = match pctx.targets.end_layer(unsafe { &*queue_ptr }, handle) {
-        Ok(()) => OK,
+        Ok(retained) => {
+            let current_frame = crate::current_frame();
+            for rec in retained {
+                let (texture, view, width, height) = rec.into_texture_and_view();
+                pctx.texture_pool
+                    .release(texture, view, width, height, current_frame);
+            }
+            OK
+        }
         Err(code) => code,
     };
     pctx.on_frame_complete();
