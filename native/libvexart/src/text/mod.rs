@@ -124,26 +124,35 @@ pub(crate) fn dispatch_glyph_instances(
             wgpu::LoadOp::Load
         };
 
+        // Draw into the layer's persistent render pass (opening it lazily with the
+        // same load op a paint dispatch would use) instead of ending it and
+        // opening a throw-away pass per glyph batch. Same target, same blend
+        // state (pipeline-owned), same draw order: only the load/store round trip
+        // between two passes on one attachment disappears. Every dispatch sets
+        // its own pipeline and scissor, so no state needs restoring here.
         {
-            layer.finish_pass();
-            let mut pass = layer
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("vexart-glyph-render-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: view_ref,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: load_op,
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+            if layer.pass.is_none() {
+                let raw_pass = layer
+                    .encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("vexart-layer-render-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: view_ref,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: load_op,
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                layer.pass = Some(raw_pass.forget_lifetime());
+            }
+            let pass = layer.pass.as_mut().unwrap();
 
             pass.set_pipeline(&pctx.wgpu.pipelines.glyph);
 
@@ -389,7 +398,7 @@ mod tests {
         }
 
         // 2. Dispatch glyph instances without ending the layer or submitting encoder!
-        // This must drop the persistent pass via finish_pass() without panicking on encoder.begin_render_pass
+        // Glyphs draw inside the same persistent pass (no pass split, no panic).
         let glyph = crate::paint::instances::MsdfGlyphInstance {
             w: 12.0,
             h: 14.0,
@@ -398,19 +407,19 @@ mod tests {
         };
         assert_eq!(dispatch_glyph_instances(&mut pctx, target, &[glyph]), OK);
 
-        // Verify that layer.pass is None (glyph pass finished and dropped, encoder is unlocked)
+        // The persistent pass must survive the glyph dispatch.
         {
             let rec = pctx.targets.get(target).unwrap();
             let layer = rec.active_layer.as_ref().unwrap();
-            assert!(layer.pass.is_none(), "Render pass must be dropped after glyph dispatch");
+            assert!(layer.pass.is_some(), "Render pass must persist across glyph dispatch");
         }
 
-        // 3. Dispatch another paint command — should lazily recreate the persistent pass on the same layer
+        // 3. A later paint dispatch keeps drawing in the same pass.
         assert_eq!(pctx.dispatch(target, &graph_buf, &mut stats), OK);
         {
             let rec = pctx.targets.get(target).unwrap();
             let layer = rec.active_layer.as_ref().unwrap();
-            assert!(layer.pass.is_some(), "Render pass must be lazily recreated on next paint dispatch");
+            assert!(layer.pass.is_some(), "Render pass must persist after the next paint dispatch");
         }
 
         // 4. End layer cleanly

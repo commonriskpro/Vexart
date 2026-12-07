@@ -26,12 +26,12 @@ pub fn copy_region_to_image(
         return ERR_INVALID_ARG;
     }
 
-    let (src_texture_ptr, tw, th) = {
+    let (tw, th) = {
         let rec = match pctx.targets.get(target) {
             Some(r) => r,
             None => return ERR_INVALID_HANDLE,
         };
-        (&rec.texture as *const wgpu::Texture, rec.width, rec.height)
+        (rec.width, rec.height)
     };
 
     // Clamp region to target bounds.
@@ -49,47 +49,32 @@ pub fn copy_region_to_image(
         return ERR_INVALID_ARG;
     }
 
-    // Create destination texture.
-    let dst_texture = pctx.wgpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("vexart-region-copy-texture"),
-        size: wgpu::Extent3d {
-            width: cw,
-            height: ch,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
+    // Destination texture comes from the shared pool (exact-size key). The pass
+    // below clears it to transparent and covers it with a full-NDC quad, so no
+    // stale texel of a recycled texture is ever observable. When the image is
+    // removed, `vexart_paint_remove_image` returns it to the pool.
+    let current_frame = crate::current_frame();
+    let (dst_texture, dst_view) =
+        pctx.texture_pool
+            .acquire(&pctx.wgpu.device, cw, ch, current_frame);
 
     // Target render attachments use premultiplied storage after alpha
     // blending. Convert the cropped region back to straight RGBA before
     // registering it as an image: uploaded images use straight RGBA, and the
     // normal image compositor applies alpha exactly once.
-    let source_view =
-        unsafe { (&*src_texture_ptr).create_view(&wgpu::TextureViewDescriptor::default()) };
-    let source_bind_group = pctx
-        .wgpu
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vexart-region-source-bind-group"),
-            layout: &pctx.wgpu.image_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pctx.wgpu.cached_sampler),
-                },
-            ],
-        });
+    // The target's cached sample bind group (default view + cached sampler,
+    // same layout) is reused instead of building a view and bind group per call.
+    let source_bg_ptr: *const wgpu::BindGroup = {
+        let rec = match pctx.targets.get_mut(target) {
+            Some(r) => r,
+            None => return ERR_INVALID_HANDLE,
+        };
+        rec.ensure_sample_bind_group(
+            &pctx.wgpu.device,
+            &pctx.wgpu.image_bind_group_layout,
+            &pctx.wgpu.cached_sampler,
+        ) as *const wgpu::BindGroup
+    };
     let instance = ImageCopyInstance {
         x: -1.0,
         y: 1.0,
@@ -112,7 +97,6 @@ pub fn copy_region_to_image(
             label: Some("vexart-copy-region-encoder"),
         });
 
-    let dst_view = dst_texture.create_view(&wgpu::TextureViewDescriptor::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("vexart-region-copy-pass"),
@@ -136,7 +120,9 @@ pub fn copy_region_to_image(
             pctx.vertex_buffer
                 .slice(offset as u64..(offset + instance_bytes.len()) as u64),
         );
-        pass.set_bind_group(0, &source_bind_group, &[]);
+        // SAFETY: the target record (and its cached bind group) is not mutated or
+        // removed while this encoder is recorded.
+        pass.set_bind_group(0, unsafe { &*source_bg_ptr }, &[]);
         pass.draw(0..6, 0..1);
     }
 
