@@ -12,7 +12,7 @@
  * Scroll IDs are stable strings shared by scroll containers and handles.
  */
 
-import { DIRTY_KIND, markDirty, markLayoutDirty } from "../reconciler/dirty"
+import { DIRTY_KIND, markDirty } from "../reconciler/dirty"
 
 /** @public */
 export type ScrollHandle = {
@@ -93,8 +93,9 @@ export function createScrollHandle(scrollId: string): ScrollHandle {
       const clamped = Math.max(maxScroll, Math.min(0, y))
       if (state.scrollY !== clamped) {
         state.scrollY = clamped
+        // A new offset needs a traversal but no layout: the frame coordinator
+        // notices the moved offset itself (see compositeFrame).
         markDirty({ kind: DIRTY_KIND.INTERACTION })
-        markLayoutDirty()
       }
     },
     scrollBy(dy: number) {
@@ -104,8 +105,9 @@ export function createScrollHandle(scrollId: string): ScrollHandle {
       const clamped = Math.max(maxScroll, Math.min(0, newY))
       if (state.scrollY !== clamped) {
         state.scrollY = clamped
+        // A new offset needs a traversal but no layout: the frame coordinator
+        // notices the moved offset itself (see compositeFrame).
         markDirty({ kind: DIRTY_KIND.INTERACTION })
-        markLayoutDirty()
       }
     },
     scrollIntoView(y: number, height: number) {
