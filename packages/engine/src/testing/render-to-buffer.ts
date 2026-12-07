@@ -31,6 +31,7 @@ import {
   type EngineContext,
 } from "../context"
 import { createInputManager } from "../loop/input"
+import { settleImageLoads } from "../loop/image"
 import { setRendererBackend, getRendererBackend } from "../ffi/renderer-backend"
 import {
   createGpuRendererBackendForTerminal,
@@ -382,6 +383,16 @@ async function captureToBuffer(
         markDirty(undefined, dirtyTracker)
       }
 
+      // Image files are read and decoded asynchronously; a capture must not
+      // depend on whether that finished before the last frame.
+      const settleImages = async () => {
+        if (!(await settleImageLoads())) return
+        markDirty(undefined, dirtyTracker)
+        loop!.frame()
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+      await settleImages()
+
       if (interact) {
         await interact(loop, engineCtx)
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
@@ -389,6 +400,8 @@ async function captureToBuffer(
         loop.frame()
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
       }
+
+      await settleImages()
 
       // The native tmux presenter owns a POSIX SHM segment until the streamed
       // parity receiver consumes and unlinks it.  Do not read the sidecar or
