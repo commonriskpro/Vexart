@@ -9,7 +9,7 @@
 import { transformBounds } from "./matrix"
 import type { EffectRenderOp, RectangleRenderOp, RenderGraphOp } from "./render-graph"
 import type { TransformQuad } from "./damage"
-import type { VexartTargetHandle, VexartImageHandle } from "./gpu-composite-ops"
+import type { VexartTargetHandle, VexartImageHandle, GpuRasterImage } from "./gpu-composite-ops"
 
 // ── Record types (used by cache Maps inside createGpuRendererBackend) ─────
 
@@ -41,6 +41,8 @@ export type ImageRecord = {
 
 export type TransformSpriteRecord = {
   key: string
+  /** Owner of `handle`: the finalizer safety net fires when this object is collected, so the record keeps it reachable for as long as it keeps the handle. */
+  image: GpuRasterImage
   handle: VexartImageHandle
   width: number
   height: number
@@ -58,6 +60,8 @@ export type BackdropSourceRecord = {
   key: string
   frameId: number
   bounds: IntBounds
+  /** Owner of `handle`; see TransformSpriteRecord.image. */
+  image: GpuRasterImage
   handle: VexartImageHandle
 }
 

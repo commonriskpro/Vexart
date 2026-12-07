@@ -18,6 +18,7 @@ import {
 import {
   type VexartTargetHandle,
   type VexartImageHandle,
+  type GpuRasterImage,
   vexartCompositeTargetCreate,
   vexartCompositeTargetDestroy,
   vexartCompositeTargetBeginLayer,
@@ -85,7 +86,7 @@ export type RenderOpToImageFn = (
   offsetX: number,
   offsetY: number,
   ops?: RenderGraphOp[],
-) => VexartImageHandle | null
+) => GpuRasterImage | null
 
 export interface GpuTargetManagerOptions {
   getVexartCtx: () => bigint
@@ -394,13 +395,13 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
         opacity: undefined,
       },
     }
-    const handle = renderOpToImage
+    const image = renderOpToImage
       ? renderOpToImage(spriteOp, width, height, Math.round(op.x), Math.round(op.y))
       : null
-    if (!handle) return null
-    transformSpriteSlot.set(key, { key, handle, width, height })
+    if (!image) return null
+    transformSpriteSlot.set(key, { key, image, handle: image.handle, width, height })
     trimTransformSpriteCache()
-    return handle
+    return image.handle
   }
 
   const getBackdropSource = (
@@ -438,6 +439,7 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
       key: sourceKey,
       frameId: frameGeneration,
       bounds: workBounds,
+      image: copied,
       handle: copied.handle,
     }
     backdropSourceSlot.set(sourceKey, record)
