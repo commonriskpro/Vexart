@@ -918,6 +918,18 @@ pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
             Dir::Column => FlexDirection::Column,
         },
         size: taffy::Size { width: dim(s.width), height: dim(s.height) },
+        // A clipping box has an automatic minimum size of zero, so it could be squeezed away by
+        // its parent; an explicit pixel size is rigid.
+        min_size: taffy::Size {
+            width: match s.width {
+                Dim::Px(v) if clips => taffy::LengthPercentageAuto::length(v),
+                _ => taffy::LengthPercentageAuto::auto(),
+            },
+            height: match s.height {
+                Dim::Px(v) if clips => taffy::LengthPercentageAuto::length(v),
+                _ => taffy::LengthPercentageAuto::auto(),
+            },
+        },
         padding: taffy::Rect {
             top: Lp::length(s.padding[0]),
             right: Lp::length(s.padding[1]),
