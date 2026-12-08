@@ -27,3 +27,7 @@ count-alloc = [] # a counting global allocator for the benchmark example
 [[example]]
 name = "dashboard"
 path = "examples/dashboard.rs"
+
+[[example]]
+name = "interactive"
+path = "examples/interactive.rs"
