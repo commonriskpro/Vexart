@@ -143,68 +143,74 @@ impl MsdfGlyphEntry {
     }
 }
 
-/// Subregion of an atlas page modified by a glyph write.
+/// Subregion of an atlas page modified by a glyph write, and where its texels wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GlyphSubregion {
     pub(crate) x: u32,
     pub(crate) y: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Byte offset of the subregion's tightly packed RGBA rows in `AtlasPage::staged`.
+    pub(crate) offset: usize,
 }
 
-/// One atlas page — 1024×1024 RGBA8 pixel data.
+/// One atlas page — 1024×1024 RGBA8 on the GPU.
+///
+/// The CPU never holds the page itself. A page starts as all `(0, 0, 0, 255)` texels (what
+/// `AtlasRegistry::load_atlas_blank` creates on the GPU) and a glyph write only stages that
+/// glyph's texels until the next upload. Nothing reads a page back, so keeping a 4 MB copy
+/// of every page would be pure resident memory.
 pub(crate) struct AtlasPage {
-    /// Raw RGBA8 pixel data, PAGE_SIZE × PAGE_SIZE × 4 bytes.
-    pub(crate) rgba: Vec<u8>,
     /// Number of glyphs placed so far.
     pub(crate) count: u32,
-    /// Whether this page has been modified since last GPU upload.
+    /// Whether this page has been modified since last GPU upload (a new page is dirty:
+    /// its first upload creates the GPU texture).
     pub(crate) dirty: bool,
-    /// Dirty glyph subregions queued for upload via write_texture.
+    /// Glyph subregions waiting for upload via write_texture.
     pub(crate) dirty_subregions: Vec<GlyphSubregion>,
+    /// Texels of the pending subregions, each one tightly packed (`width * 4` bytes a row).
+    pub(crate) staged: Vec<u8>,
 }
+
+/// Capacity kept for staged texels once a page is uploaded: room for a typical frame's new
+/// glyphs, not the high-water mark of the first batch that filled the cache.
+const STAGED_RETAIN_BYTES: usize = 64 * 1024;
 
 impl AtlasPage {
     fn new() -> Self {
-        // Initialize with mid-gray (0.5 distance = boundary) in RGB, alpha=255.
-        // This makes empty cells render as "no glyph" (SDF distance = 0 → edge).
-        // Actually, initialize to 0 (outside shape) for clean compositing.
-        let size = (PAGE_SIZE * PAGE_SIZE * 4) as usize;
-        let mut rgba = vec![0u8; size];
-        // Set alpha to 255 for all pixels (MSDF only uses RGB).
-        for i in (3..size).step_by(4) {
-            rgba[i] = 255;
-        }
         Self {
-            rgba,
             count: 0,
             dirty: true,
             dirty_subregions: Vec::new(),
+            staged: Vec::new(),
         }
+    }
+
+    /// The pending glyphs reached the GPU: forget them and give back oversized scratch.
+    pub(crate) fn finish_upload(&mut self) {
+        self.dirty = false;
+        self.dirty_subregions.clear();
+        self.staged.clear();
+        self.staged.shrink_to(STAGED_RETAIN_BYTES);
     }
 
     fn is_full(&self) -> bool {
         self.count >= GLYPHS_PER_PAGE
     }
 
-    /// Write an MSDF glyph image into the page at the given slot.
+    /// Stage an MSDF glyph image for the page's given slot.
     fn write_glyph(&mut self, col: u32, row: u32, msdf: &image::RgbImage) {
         let base_x = col * CELL_SIZE + GLYPH_PAD;
         let base_y = row * CELL_SIZE + GLYPH_PAD;
         let w = GLYPH_SIZE.min(msdf.width());
         let h = GLYPH_SIZE.min(msdf.height());
+        let offset = self.staged.len();
+        self.staged.reserve((w * h * 4) as usize);
         for py in 0..h {
             for px in 0..w {
                 let pixel = msdf.get_pixel(px, py);
-                let dx = base_x + px;
-                let dy = base_y + py;
-                let di = ((dy * PAGE_SIZE + dx) * 4) as usize;
-                if di + 3 < self.rgba.len() {
-                    self.rgba[di] = pixel[0];
-                    self.rgba[di + 1] = pixel[1];
-                    self.rgba[di + 2] = pixel[2];
-                    self.rgba[di + 3] = 255;
-                }
+                // MSDF uses RGB only; alpha stays opaque like the rest of the page.
+                self.staged.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
             }
         }
         self.dirty_subregions.push(GlyphSubregion {
@@ -212,6 +218,7 @@ impl AtlasPage {
             y: base_y,
             width: w,
             height: h,
+            offset,
         });
         self.dirty = true;
     }
