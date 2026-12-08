@@ -30,6 +30,9 @@ const BATCH_ITEM_BYTES: usize = 32;
 pub(crate) struct TextState {
     fonts: Option<FontSystem>,
     atlas: MsdfAtlasManager,
+    /// Glyph instances of the last `render_text_batch`, kept so a steady frame reuses the
+    /// allocation instead of growing a new `Vec`.
+    glyph_scratch: Vec<MsdfGlyphInstance>,
 }
 
 impl TextState {
@@ -37,6 +40,7 @@ impl TextState {
         Self {
             fonts: None,
             atlas: MsdfAtlasManager::new(),
+            glyph_scratch: Vec::new(),
         }
     }
 
@@ -514,6 +518,8 @@ impl Context {
         let pctx = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         let (target_w, target_h) = target_dims(pctx, target, true);
 
+        let mut instances = std::mem::take(&mut self.text.glyph_scratch);
+        instances.clear();
         let (fonts, atlas) = self.text.split();
         // Entries built against a replaced atlas hold stale slots: drop them.
         fonts.text_runs.bind_atlas(atlas.id());
@@ -529,7 +535,6 @@ impl Context {
         }
 
         let mut cached_face: Option<CachedFace> = None;
-        let mut instances: Vec<MsdfGlyphInstance> = Vec::new();
 
         for run in runs {
             let TextRun { x, y, font_size, line_height, max_width, weight, italic, text, .. } = *run;
@@ -594,12 +599,14 @@ impl Context {
 
         upload_dirty_atlas_pages(pctx, atlas);
 
-        if instances.is_empty() {
-            return Ok(0);
-        }
-
         let total_glyphs = instances.len() as u32;
-        text::dispatch_glyph_instances(pctx, target.0, &instances)?;
+        let drawn = if instances.is_empty() {
+            Ok(())
+        } else {
+            text::dispatch_glyph_instances(pctx, target.0, &instances)
+        };
+        self.text.glyph_scratch = instances;
+        drawn?;
         Ok(total_glyphs)
     }
 }
