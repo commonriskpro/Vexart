@@ -14,8 +14,8 @@ pub enum Dim {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dir {
-    Row,
     #[default]
+    Row,
     Column,
 }
 
@@ -85,7 +85,8 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            dir: Dir::Column,
+            // Row like the TypeScript engine's default.
+            dir: Dir::Row,
             gap: 0.0,
             padding: [0.0; 4],
             width: Dim::Auto,
