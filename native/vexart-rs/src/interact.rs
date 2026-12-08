@@ -202,7 +202,7 @@ impl App {
 
     /// Where keys go: the focused node, or the scene root.
     fn key_target(&self) -> Option<NodeId> {
-        self.focused().or_else(|| self.tree.root())
+        self.focused().or_else(|| self.tree.root().and_then(|r| self.tree.children(r).next()))
     }
 
     fn key(&mut self, ke: KeyEvent) {

@@ -4,9 +4,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use vexart_core::{Gpu, TransportMode};
-use vexart_rs::events::{Button, EventKind, Key};
-use vexart_rs::reactive::{batch, create_signal, on_cleanup};
-use vexart_rs::{boxed, each, px, rgba, show, text, App, AppConfig, El, NodeId, Overflow, Presentation, TextAlign};
+use vexart_rs::events::{Button, EventKind};
+use vexart_rs::reactive::create_signal;
+use vexart_rs::{boxed, px, rgba, text, App, AppConfig, El, NodeId, Overflow, Presentation, TextAlign};
 
 pub fn app(w: u32, h: u32, build: impl FnOnce() -> El) -> App {
     App::new(
