@@ -10,6 +10,12 @@
  * scripts/frame-breakdown-budgets.json and are per machine class: regenerate
  * them after changing hardware, not to hide a regression.
  *
+ * Every reference run must have a consumer attached (the built-in stand-in or a
+ * real terminal) for both transports: a producer-only direct report (stdout to
+ * /dev/null) leaves out the pty transfer and the terminal-side decode, so its
+ * totalMs is not a transport measurement. The budgeted statistic stays the
+ * producer's totalMs floor; e2e is informational.
+ *
  * Statistic: the gate compares the totalMs `min` (fastest measured frame) of a
  * scenario. On a desktop with background apps, p50/p95/p99 of identical runs
  * differ by 2x-4x in a scenario or two per run (preemption lands on whole
@@ -24,6 +30,11 @@
  * so the lowest run is the closest to the real one; taking the highest would
  * bake one noisy reference run into the budget and blunt it by 5-10%). 1.3
  * covers the widest observed spread (1.25) and stays under a 1.4x slowdown.
+ * End-to-end (frame start -> consumer processed it): the e2e `min` is gated the
+ * same way (best x 1.3), because over 7 consecutive runs per transport its
+ * run-to-run spread (1.03x-1.14x) was as tight as totalMs' (1.04x-1.18x). It
+ * is only compared when the report's consumer is the built-in stand-in: against
+ * a real terminal the figures mean something else and stay informational.
  * p50/p95/p99 are not
  * gated; a regression that only adds occasional hitches (no shift of the
  * floor) shows in the printed p95 but does not fail the gate.
@@ -49,7 +60,8 @@ interface ReferenceReport {
   warmup: number
   transport: string
   invalidReasons?: unknown
-  scenarios: Array<{ name: string; summary: { totalMs: { min: number } } }>
+  consumerKind?: string
+  scenarios: Array<{ name: string; summary: { totalMs: { min: number } }; e2eMs?: { min: number; samples: number } }>
 }
 
 export function budgetFor(bestMinMs: number): number {
@@ -60,22 +72,33 @@ export function budgetFor(bestMinMs: number): number {
 
 /** Derives the budgets for one transport; every run must be valid and cover the same scenarios. */
 export function deriveBudgets(reports: ReferenceReport[], transport: Transport): TransportBudgets & {
-  scenarios: Record<string, { maxMs: number; referenceMinMs: number[] }>
+  scenarios: Record<string, { maxMs: number; referenceMinMs: number[]; e2eMaxMs?: number; referenceE2eMinMs?: number[] }>
 } {
   if (reports.length === 0) throw new Error("need at least one reference report")
   reports.forEach((report, index) => {
     if (report.transport !== transport) throw new Error(`report ${index + 1} is ${report.transport}, expected ${transport}`)
     if (Array.isArray(report.invalidReasons) && report.invalidReasons.length > 0) throw new Error(`report ${index + 1} is marked invalid`)
+    if (report.consumerKind !== "builtin-standin" && report.consumerKind !== "real-terminal") {
+      throw new Error(`report ${index + 1} is producer-only (consumerKind=${String(report.consumerKind)}); budgets are measured with a consumer attached for both transports`)
+    }
     if (report.frames < BUDGET_MIN_FRAMES) throw new Error(`report ${index + 1} has ${report.frames} frames; use at least ${BUDGET_MIN_FRAMES}`)
   })
   const names = reports[0].scenarios.map((scenario) => scenario.name)
   const scenarios = Object.fromEntries(names.map((name) => {
-    const mins = reports.map((report, index) => {
-      const found = report.scenarios.find((scenario) => scenario.name === name)
-      if (!found) throw new Error(`report ${index + 1} is missing scenario ${name}`)
-      return found.summary.totalMs.min
+    const found = reports.map((report, index) => {
+      const scenario = report.scenarios.find((item) => item.name === name)
+      if (!scenario) throw new Error(`report ${index + 1} is missing scenario ${name}`)
+      return scenario
     })
-    return [name, { maxMs: budgetFor(Math.min(...mins)), referenceMinMs: mins.map((value) => Number(value.toFixed(3))) }]
+    const mins = found.map((scenario) => scenario.summary.totalMs.min)
+    // End-to-end budget only for scenes that emit pixels in every reference run (static scenes have no e2e sample).
+    const e2eMins = found.every((scenario) => (scenario.e2eMs?.samples ?? 0) > 0) ? found.map((scenario) => scenario.e2eMs!.min) : []
+    const round = (value: number) => Number(value.toFixed(3))
+    return [name, {
+      maxMs: budgetFor(Math.min(...mins)),
+      referenceMinMs: mins.map(round),
+      ...(e2eMins.length > 0 ? { e2eMaxMs: budgetFor(Math.min(...e2eMins)), referenceE2eMinMs: e2eMins.map(round) } : {}),
+    }]
   }))
   return { minFrames: BUDGET_MIN_FRAMES, scenarios }
 }

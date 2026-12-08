@@ -58,6 +58,9 @@ function scenario(name: string, floor: number, p95 = floor * 6, p99 = p95): Reco
       totalMs: { min: floor, p50: floor * 1.1, p95, p99, avg: floor * 1.3 },
       layoutMs: { p95: 0.1 },
     },
+    e2eMs: name === SCENARIO.NOOP_RETAINED
+      ? { samples: 0, min: 0, p50: 0, p95: 0, p99: 0, max: 0, avg: 0 }
+      : { samples: 3, min: floor * 1.2, p50: floor * 1.4, p95: floor * 1.6, p99: floor * 1.6, max: floor * 1.6, avg: floor * 1.4 },
     ...(name === SCENARIO.COMPOSITOR_ONLY
       ? { compositorTransformValues: [-8, 8, -8], compositorTransformChanged: true }
       : {}),
@@ -80,7 +83,9 @@ function report(): Report {
     presentationPath: FULL_FRAME_PRESENTATION_PATH,
     transportObservation: TRANSPORT_OBSERVATION,
     deprecatedMetrics: [],
-    consumer: "builtin",
+    consumerKind: "builtin-standin",
+    producerOnly: false,
+    e2eMeasured: true,
     invalidReasons: [],
     scenarios: [
       scenario(SCENARIO.DASHBOARD_1080P, 3.1),
@@ -349,6 +354,87 @@ describe("time budgets", () => {
     const committed = loadBudgets(transport)
     expect(committed).not.toBeNull()
     required.forEach((name) => expect(committed!.scenarios[name]?.maxMs).toBeGreaterThan(0))
+  })
+})
+
+describe("producer-only reports", () => {
+  test.each(["direct", "shm"] as const)("a producer-only %s report is not a transport measurement", (transport) => {
+    const value = cloneReport()
+    value.transport = transport
+    value.consumerKind = "none"
+    value.producerOnly = true
+    value.e2eMeasured = false
+    const result = evaluateReport(value, transport)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("producer-only")
+    expect(result.errors.join(" ")).toContain("cannot be compared")
+  })
+
+  test("a report without consumerKind (older version, hand-edited) is rejected", () => {
+    const value = cloneReport()
+    delete value.consumerKind
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("report.consumerKind is missing or invalid")
+  })
+
+  test("a real-terminal report is accepted", () => {
+    const value = cloneReport()
+    value.consumerKind = "real-terminal"
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(true)
+    expect(result.consumerKind).toBe("real-terminal")
+  })
+})
+
+describe("end-to-end figures", () => {
+  test("are reported next to the gated floor but never decide pass/fail", () => {
+    const value = cloneReport()
+    const dirty = getScenario(value, SCENARIO.DIRTY_REGION)
+    dirty.e2eMs = { samples: 3, min: 90, p50: 100, p95: 120, p99: 120, max: 120, avg: 100 }
+    const result = evaluateReport(value)
+    expect(result.passed).toBe(true)
+    const check = result.checks.find((item) => item.scenario === SCENARIO.DIRTY_REGION)!
+    expect(check.e2e).toEqual({ minMs: 90, p50Ms: 100, p95Ms: 120, samples: 3 })
+    expect(result.checks.find((item) => item.scenario === SCENARIO.NOOP_RETAINED)!.e2e).toBeNull()
+  })
+
+  test("a required scenario must carry its e2eMs, with samples when frames were emitted", () => {
+    const missing = cloneReport()
+    delete getScenario(missing, SCENARIO.DIRTY_REGION).e2eMs
+    expect(evaluateReport(missing).errors.join(" ")).toContain("dirty-region.e2eMs is missing or invalid")
+
+    const empty = cloneReport()
+    getScenario(empty, SCENARIO.DIRTY_REGION).e2eMs = { samples: 0, min: 0, p50: 0, p95: 0 }
+    expect(evaluateReport(empty).errors.join(" ")).toContain("dirty-region.e2eMs has no samples although 3 frames were emitted")
+  })
+})
+
+describe("end-to-end budgets", () => {
+  const e2eBudgets: TransportBudgets = {
+    ...budgets,
+    scenarios: { ...budgets.scenarios, [SCENARIO.DIRTY_REGION]: { maxMs: 4, e2eMaxMs: 5 } },
+  }
+
+  test("the e2e floor is gated against the stand-in consumer: under budget passes, over fails", () => {
+    const ok = evaluateReport(report(), null, () => e2eBudgets)
+    expect(ok.passed).toBe(true)
+    expect(ok.e2eChecks).toEqual([{ scenario: SCENARIO.DIRTY_REGION, valueMs: 2.9 * 1.2, maxMs: 5, passed: true }])
+
+    const slow = cloneReport()
+    getScenario(slow, SCENARIO.DIRTY_REGION).e2eMs = { samples: 3, min: 5.5, p50: 6, p95: 7, p99: 7, max: 7, avg: 6 }
+    const result = evaluateReport(slow, null, () => e2eBudgets)
+    expect(result.passed).toBe(false)
+    expect(result.errors.join(" ")).toContain("dirty-region.e2eMs.min=5.50ms must be < 5.00ms (end-to-end time budget, stand-in consumer)")
+  })
+
+  test("against a real terminal the e2e figures are informational", () => {
+    const value = cloneReport()
+    value.consumerKind = "real-terminal"
+    getScenario(value, SCENARIO.DIRTY_REGION).e2eMs = { samples: 3, min: 50, p50: 60, p95: 70, p99: 70, max: 70, avg: 60 }
+    const result = evaluateReport(value, null, () => e2eBudgets)
+    expect(result.passed).toBe(true)
+    expect(result.e2eChecks).toEqual([])
   })
 })
 

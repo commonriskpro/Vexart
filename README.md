@@ -306,6 +306,18 @@ and successful runtime probes.
 The tmux SHM route conservatively requires exactly one attached client across
 the tmux server; Vexart does not edit the user's tmux configuration.
 
+**Which transport is faster.** When the terminal and the app run on the same
+machine and the terminal supports it (Kitty, Ghostty, Herdr), `shm` is the
+faster transport end to end (Vexart uses it whenever the terminal negotiates it): in a measured
+Ghostty 1.4.0 run at 1920x1080 it presented a frame in roughly 1.6-2x less time
+than `direct` for small changes and 2.5-3x less for full-frame changes, and
+`direct` degrades much more with incompressible content (noise, photos).
+`direct` carries the pixels inside the escape stream (zlib + base64 through the
+pty), so it is the only option over SSH, in tmux without local SHM, and in
+terminals without `t=s`. Producer-side frame times that skip the terminal
+(stdout to `/dev/null`) are not what the user sees; see
+[`docs/perf-audit-2026-12-pass3.md`](docs/perf-audit-2026-12-pass3.md).
+
 ---
 
 ## Development
@@ -331,8 +343,10 @@ bun run build:dist           # Build distributable Vexart npm package
 bun run perf:baseline        # Re-record scripts/perf-baseline.json (3 rounds, machine recorded; do it per machine)
 bun run perf:check           # Compare current vs saved baseline (exits 1 on regression)
 bun run perf:snapshot        # Full frame breakdown (11 scenarios, per-stage timing) -> /tmp/vexart-frame-breakdown-report.json
-bun run perf:transport:direct # direct transport run + time budgets on the per-scenario floor (scripts/frame-breakdown-budgets.json)
-bun run perf:transport:shm   # shm transport run + the same floor budgets (PRD 7.3 percentiles reported, not gated); spawns a built-in consumer when stdout is not a Kitty terminal
+bun run perf:transport:direct # direct transport run behind a built-in stand-in consumer (pty; pays pty transfer + base64 decode + inflate) + time budgets on the per-scenario floors (scripts/frame-breakdown-budgets.json)
+bun run perf:transport:shm   # shm transport run behind the same stand-in consumer + the same floor budgets (PRD 7.3 percentiles reported, not gated)
+                             # Both report totalMs (producer frame time) and e2eMs (frame start -> consumer processed it). The consumer is a stand-in, not a
+                             # terminal; --consumer=none gives producer-only numbers (stdout to nowhere), which the gate rejects as a transport measurement.
 bun run perf:compare         # Diff the last snapshot vs the pre-optimization baseline
 bun run test:golden          # Save visual golden snapshot
 bun run test:golden:check    # Compare render output vs golden (pixel-perfect)

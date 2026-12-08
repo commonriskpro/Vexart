@@ -5,10 +5,12 @@ import {
   emissionProblem,
   FRAME_BREAKDOWN_REPORT_VERSION,
   FULL_FRAME_PRESENTATION_PATH,
+  CONSUMER_KINDS,
   MEASUREMENT_SCOPE,
   SCENARIO,
   SCENARIO_EMISSION,
   TRANSPORT_OBSERVATION,
+  type ConsumerKind,
   type ScenarioName,
   type TransmissionMode,
 } from "./frame-breakdown-contract"
@@ -52,7 +54,7 @@ export const PRD_THRESHOLDS = {
 export interface TransportBudgets {
   /** Reports with fewer measured frames are rejected: the floor of a handful of frames is not a floor. */
   minFrames: number
-  scenarios: Record<string, { maxMs: number }>
+  scenarios: Record<string, { maxMs: number; e2eMaxMs?: number }>
 }
 
 export const BUDGETS_PATH = join(import.meta.dir, "frame-breakdown-budgets.json")
@@ -82,6 +84,7 @@ interface ScenarioReport {
   framesSkipped?: unknown
   framesNotPresented?: unknown
   summary: Record<string, unknown>
+  e2eMs?: unknown
   compositorTransformValues?: unknown
   compositorTransformChanged?: unknown
 }
@@ -96,6 +99,7 @@ interface BenchmarkReport {
   visibleTerminalLatencyMeasured: boolean
   presentationPath: string
   transportObservation: string
+  consumerKind: ConsumerKind
   invalidReasons: unknown
   scenarios: ScenarioReport[]
 }
@@ -114,7 +118,17 @@ export interface ScenarioGateResult {
   /** Informational: not part of pass/fail. */
   p50Ms: number
   p95Ms: number
+  /** Informational end-to-end figures (producer frame start -> consumer processed the frame); null when no frame was emitted. */
+  e2e: { minMs: number; p50Ms: number; p95Ms: number; samples: number } | null
   source: "time budget"
+}
+
+/** End-to-end floor against its budget; only compared for the built-in stand-in consumer (other consumers: informational). */
+export interface E2eGateResult {
+  scenario: string
+  valueMs: number
+  maxMs: number
+  passed: boolean
 }
 
 /** PRD 7.3 target vs the measured percentile; informational, never fails the gate. */
@@ -137,10 +151,13 @@ export interface SupplementalStageResult {
 export interface GateResult {
   passed: boolean
   transport: Transport | null
+  /** Who consumed the frames of the gated report (null when the report was rejected before that was known). */
+  consumerKind: ConsumerKind | null
   /** True when no time threshold applied (direct without a budgets file). */
   compatibilityOnly: boolean
   errors: string[]
   checks: ScenarioGateResult[]
+  e2eChecks: E2eGateResult[]
   prd: PrdTargetResult[]
   supplemental: SupplementalStageResult[]
 }
@@ -259,6 +276,14 @@ export function validateReport(
   if (value.visibleTerminalLatencyMeasured !== false) errors.push("report.visibleTerminalLatencyMeasured must be false")
   if (value.presentationPath !== FULL_FRAME_PRESENTATION_PATH) errors.push(`report.presentationPath must be ${FULL_FRAME_PRESENTATION_PATH}`)
   if (value.transportObservation !== TRANSPORT_OBSERVATION) errors.push(`report.transportObservation must be ${TRANSPORT_OBSERVATION}`)
+  if (!CONSUMER_KINDS.includes(value.consumerKind as ConsumerKind)) {
+    errors.push("report.consumerKind is missing or invalid")
+  } else if (value.consumerKind === "none" || value.producerOnly !== false || value.e2eMeasured !== true) {
+    errors.push(
+      "report is producer-only (no terminal consumed the stream): its totalMs is not a transport measurement and direct and shm cannot be compared; "
+      + "rerun with --consumer=auto or --consumer=builtin (the default)",
+    )
+  }
 
   if (!Array.isArray(value.invalidReasons)) {
     errors.push("report.invalidReasons must be an array")
@@ -316,6 +341,7 @@ export function validateReport(
       validatePercentile(total as PercentileSummary, name as Scenario, "p50", errors)
       validatePercentile(total as PercentileSummary, name as Scenario, "p95", errors)
     }
+    if (budgets?.scenarios[name]?.e2eMaxMs !== undefined && !e2eSummary(scenario)) errors.push(`${name}.e2eMs is missing or invalid`)
   })
 
   REQUIRED_SCENARIOS.forEach((name) => {
@@ -355,6 +381,12 @@ export function validateReport(
       validatePercentile(total, name, "p99", errors)
     }
 
+    const e2e = e2eSummary(scenario)
+    if (!e2e) errors.push(`${name}.e2eMs is missing or invalid`)
+    else if (e2e.samples === 0 && isNonnegativeInteger(scenario.framesEmitted) && scenario.framesEmitted > 0) {
+      errors.push(`${name}.e2eMs has no samples although ${scenario.framesEmitted} frames were emitted`)
+    }
+
     if (name === SCENARIO.COMPOSITOR_ONLY) {
       const values = scenario.compositorTransformValues
       if (!Array.isArray(values)) {
@@ -381,10 +413,26 @@ export function validateReport(
     visibleTerminalLatencyMeasured: value.visibleTerminalLatencyMeasured as boolean,
     presentationPath: value.presentationPath as string,
     transportObservation: value.transportObservation as string,
+    consumerKind: value.consumerKind as ConsumerKind,
     invalidReasons: value.invalidReasons,
     scenarios,
   }
   return { report, errors }
+}
+
+interface E2eFigures {
+  min: number
+  p50: number
+  p95: number
+  samples: number
+}
+
+function e2eSummary(scenario: ScenarioReport): E2eFigures | null {
+  const value = scenario.e2eMs
+  if (!isRecord(value)) return null
+  const { min, p50, p95, samples } = value
+  if (!isFiniteNonnegative(min) || !isFiniteNonnegative(p50) || !isFiniteNonnegative(p95) || !isNonnegativeInteger(samples)) return null
+  return { min, p50, p95, samples }
 }
 
 function scenarioByName(report: BenchmarkReport, name: Scenario): ScenarioReport | null {
@@ -430,9 +478,11 @@ export function evaluateReport(
     return {
       passed: false,
       transport: isTransport(validation.report?.transport) ? validation.report.transport : null,
+      consumerKind: CONSUMER_KINDS.includes(validation.report?.consumerKind as ConsumerKind) ? validation.report!.consumerKind : null,
       compatibilityOnly: false,
       errors: validation.errors,
       checks: [],
+      e2eChecks: [],
       prd: [],
       supplemental: [],
     }
@@ -442,11 +492,13 @@ export function evaluateReport(
   const supplemental = supplementalResults(report)
   const prd = prdResults(report)
   // Without a budgets file there is no time threshold: the run only has to be a valid report.
-  if (!budgets) return { passed: true, transport: report.transport, compatibilityOnly: true, errors: [], checks: [], prd, supplemental }
+  if (!budgets) return { passed: true, transport: report.transport, consumerKind: report.consumerKind, compatibilityOnly: true, errors: [], checks: [], e2eChecks: [], prd, supplemental }
 
   const checks = Object.entries(budgets.scenarios).map(([name, budget]) => {
-    const total = report.scenarios.find((scenario) => scenario.name === name)!.summary.totalMs as Record<string, unknown>
+    const found = report.scenarios.find((scenario) => scenario.name === name)!
+    const total = found.summary.totalMs as Record<string, unknown>
     const valueMs = total[GATED_STATISTIC] as number
+    const e2e = e2eSummary(found)
     return {
       scenario: name,
       statistic: GATED_STATISTIC,
@@ -455,13 +507,26 @@ export function evaluateReport(
       passed: valueMs < budget.maxMs,
       p50Ms: total.p50 as number,
       p95Ms: total.p95 as number,
+      e2e: e2e && e2e.samples > 0 ? { minMs: e2e.min, p50Ms: e2e.p50, p95Ms: e2e.p95, samples: e2e.samples } : null,
       source: "time budget" as const,
     }
   })
-  const errors = checks.filter((check) => !check.passed).map((check) => (
-    `${check.scenario}.summary.totalMs.${check.statistic}=${check.valueMs.toFixed(2)}ms must be < ${check.maxMs.toFixed(2)}ms (time budget)`
-  ))
-  return { passed: errors.length === 0, transport: report.transport, compatibilityOnly: false, errors, checks, prd, supplemental }
+  // The e2e budgets were measured with the stand-in consumer; a real terminal's figures are not comparable with them.
+  const e2eChecks = report.consumerKind !== "builtin-standin" ? [] : Object.entries(budgets.scenarios).flatMap(([name, budget]) => {
+    if (budget.e2eMaxMs === undefined) return []
+    const e2e = e2eSummary(report.scenarios.find((scenario) => scenario.name === name)!)
+    if (!e2e || e2e.samples === 0) return []
+    return [{ scenario: name, valueMs: e2e.min, maxMs: budget.e2eMaxMs, passed: e2e.min < budget.e2eMaxMs }]
+  })
+  const errors = [
+    ...checks.filter((check) => !check.passed).map((check) => (
+      `${check.scenario}.summary.totalMs.${check.statistic}=${check.valueMs.toFixed(2)}ms must be < ${check.maxMs.toFixed(2)}ms (time budget)`
+    )),
+    ...e2eChecks.filter((check) => !check.passed).map((check) => (
+      `${check.scenario}.e2eMs.min=${check.valueMs.toFixed(2)}ms must be < ${check.maxMs.toFixed(2)}ms (end-to-end time budget, stand-in consumer)`
+    )),
+  ]
+  return { passed: errors.length === 0, transport: report.transport, consumerKind: report.consumerKind, compatibilityOnly: false, errors, checks, e2eChecks, prd, supplemental }
 }
 
 export function loadReport(path: string): unknown {
@@ -481,11 +546,16 @@ export function runCli(args = process.argv.slice(2)): number {
 
   const result = evaluateReport(report, options.transport)
   const transportLabel = result.transport ?? options.transport ?? "invalid"
-  console.log(`\n🚦 Vexart frame breakdown gate — transport=${transportLabel}`)
+  console.log(`\n🚦 Vexart frame breakdown gate — transport=${transportLabel} consumer=${result.consumerKind ?? "unknown"}`)
+  console.log("   gated: totalMs floor = producer frame time; e2e floor = frame start -> built-in stand-in consumer processed it (a stand-in, not a terminal; e2e is informational against a real terminal)")
   result.errors.forEach((error) => console.error(`❌ ${error}`))
   result.checks.forEach((check) => {
     const status = check.passed ? "✅" : "❌"
-    console.log(`  ${status} ${check.scenario.padEnd(26)} ${check.statistic}=${check.valueMs.toFixed(2)}ms budget<${check.maxMs.toFixed(2)}ms (p50=${check.p50Ms.toFixed(2)} p95=${check.p95Ms.toFixed(2)} informational)`)
+    console.log(`  ${status} ${check.scenario.padEnd(26)} ${check.statistic}=${check.valueMs.toFixed(2)}ms budget<${check.maxMs.toFixed(2)}ms (p50=${check.p50Ms.toFixed(2)} p95=${check.p95Ms.toFixed(2)} informational)${check.e2e ? ` e2e min=${check.e2e.minMs.toFixed(2)} p50=${check.e2e.p50Ms.toFixed(2)} p95=${check.e2e.p95Ms.toFixed(2)} (informational)` : " e2e n/a (no emitted frame)"}`)
+  })
+  result.e2eChecks.forEach((check) => {
+    const status = check.passed ? "✅" : "❌"
+    console.log(`  ${status} ${check.scenario.padEnd(26)} e2e min=${check.valueMs.toFixed(2)}ms budget<${check.maxMs.toFixed(2)}ms (frame start -> stand-in consumer processed it)`)
   })
   result.prd.forEach((target) => {
     const status = target.met ? "✅" : "⚠️"

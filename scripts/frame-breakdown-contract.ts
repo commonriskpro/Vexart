@@ -1,6 +1,6 @@
 import type { TGENode, TransformConfig } from "../packages/engine/src/ffi/node"
 
-export const FRAME_BREAKDOWN_REPORT_VERSION = 5
+export const FRAME_BREAKDOWN_REPORT_VERSION = 6
 export const DEFAULT_FRAME_BREAKDOWN_REPORT_PATH = "/tmp/vexart-frame-breakdown-report.json"
 export const MEASUREMENT_SCOPE = "internal-frame-timing"
 export const TRANSPORT_OBSERVATION = "requested-mode"
@@ -85,6 +85,30 @@ export function emissionProblem(name: ScenarioName, counts: EmissionCounts): str
 
 export type ConsumerMode = "auto" | "builtin" | "none"
 
+/**
+ * Who consumed the frames the producer emitted.
+ *  - "builtin-standin": a stand-in this benchmark runs behind a pty (it parses the Kitty stream, reads shm
+ *    segments or base64-decodes + inflates direct images, then discards the pixels). NOT a terminal.
+ *  - "real-terminal": stdout is a Kitty-capable terminal that does the work itself.
+ *  - "none": nobody; the stream goes wherever stdout points (usually /dev/null). Producer-only numbers.
+ */
+export type ConsumerKind = "builtin-standin" | "real-terminal" | "none"
+
+export const CONSUMER_KINDS: readonly ConsumerKind[] = ["builtin-standin", "real-terminal", "none"]
+
+/** What each timing in a report means, per consumer kind. Printed by the benchmark and stored in the report. */
+export function metricMeanings(kind: ConsumerKind): { totalMs: string; e2eMs: string } {
+  const totalMs = "producer frame time: layout + paint + native emit, measured inside the producer; excludes the wait for the previous frame to be consumed"
+  if (kind === "none") {
+    return { totalMs: `${totalMs}. PRODUCER-ONLY (no terminal): nobody decodes the stream, so direct and shm are not comparable`, e2eMs: "not measured" }
+  }
+  const who = kind === "real-terminal" ? "the real terminal" : "the built-in stand-in consumer (a stand-in, not a terminal)"
+  return {
+    totalMs,
+    e2eMs: `time from the start of the frame until ${who} has fully processed it (shm: segment read; direct: pty transfer + base64 decode + inflate), measured by a DSR query (ESC[5n) answered after everything before it was processed; emitted frames only; GPU upload and display are not included`,
+  }
+}
+
 interface TerminalHints {
   isTTY: boolean
   env: Record<string, string | undefined>
@@ -101,12 +125,16 @@ export function stdoutIsKittyTerminal(hints: TerminalHints): boolean {
     || env.TERM_PROGRAM === "WezTerm"
 }
 
-/** Whether the benchmark must run its own shm consumer for this invocation. */
-export function needsBuiltinConsumer(mode: ConsumerMode, transport: TransmissionMode, hints: TerminalHints): boolean {
-  if (transport !== "shm") return false
-  if (mode === "builtin") return true
-  if (mode === "none") return false
-  return !stdoutIsKittyTerminal(hints)
+/** Which consumer a run of this benchmark ends up with. */
+export function resolveConsumerKind(mode: ConsumerMode, hints: TerminalHints): ConsumerKind {
+  if (mode === "none") return "none"
+  if (mode === "builtin") return "builtin-standin"
+  return stdoutIsKittyTerminal(hints) ? "real-terminal" : "builtin-standin"
+}
+
+/** Whether the benchmark must run its own consumer (behind a pty) for this invocation, for either transport. */
+export function needsBuiltinConsumer(mode: ConsumerMode, hints: TerminalHints): boolean {
+  return resolveConsumerKind(mode, hints) === "builtin-standin"
 }
 
 export interface FrameBreakdownOptions {

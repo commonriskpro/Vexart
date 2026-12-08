@@ -2,19 +2,21 @@
 
 Fecha: 2026-12-07. Rama `perf/pass-3`, base `main` en `cd662a9`; árbol de trabajo sin confirmar. Apple M1 de 8 GB, Bun 1.4.5, cargo 1.95, build release. Continúa `docs/perf-audit-2026-12.md`. Regla del usuario: lo que se muestra no cambia y nada se rompe; todas las comparaciones de píxeles son byte a byte.
 
+> **Corrección (2026-12-08): qué miden las cifras de `direct`.** Todas las cifras `direct` de este documento y de `docs/perf-audit-2026-12.md` son **tiempos del lado del productor con stdout a `/dev/null`**: no incluyen la transferencia por el pty ni la decodificación base64 + inflate del terminal. `shm` se medía contra un consumidor que lee y copia cada segmento, así que las comparaciones `direct` frente a `shm` (incluido lo que aquí sugiere que `direct` iguala o supera a `shm`) no eran entre iguales y **no representan lo que ve el usuario**. Medido de extremo a extremo en Ghostty 1.4.0 (sección 6), `shm` es más rápido en todas las escenas: ~1.6–2x con cambios pequeños y ~2–3x con cambios de frame completo; `direct` sigue siendo la única opción por SSH y tmux. Las mejoras relativas antes/después de `direct` abajo siguen siendo válidas como **costo de CPU del motor en el productor**. El arnés ya corre `direct` detrás de un consumidor y reporta `e2eMs` (ver sección 6 y 7.12 de `docs/perf-audit-2026-12.md`).
+
 ## Resumen
 
 | Métrica | `main` | Ahora |
 |---|---|---|
-| Frame `direct` 1080p, promedio de `totalMs` (7.11) | dirty-region 3.43, compositor-only 3.05, hover-transition 3.45, scroll-heavy ~4.9, animated ~6.7, long-list-color ~6.1, long-list-height 19–21 (8.33 tras 7.11), text-heavy ~6.7 ms | 2.2, 1.8, 2.1, 2.9, 3.2, 2.9, 3.9, 2.6 ms |
-| Frame `shm` 1080p (7.3, `HEAD`) | dashboard-1080p 4.00, dirty-region 3.52, compositor-only 2.71, hover-transition 3.65, scroll-heavy 4.51 ms | 2.7 (omitido por idéntico), 2.7, 2.2, 3.0, 3.7 ms |
+| Frame `direct` 1080p, promedio de `totalMs`, **solo productor** (7.11) | dirty-region 3.43, compositor-only 3.05, hover-transition 3.45, scroll-heavy ~4.9, animated ~6.7, long-list-color ~6.1, long-list-height 19–21 (8.33 tras 7.11), text-heavy ~6.7 ms | 2.2, 1.8, 2.1, 2.9, 3.2, 2.9, 3.9, 2.6 ms |
+| Frame `shm` 1080p, `totalMs` del productor con consumidor (7.3, `HEAD`) | dashboard-1080p 4.00, dirty-region 3.52, compositor-only 2.71, hover-transition 3.65, scroll-heavy 4.51 ms | 2.7 (omitido por idéntico), 2.7, 2.2, 3.0, 3.7 ms |
 | Arranque en caliente (primer frame desde el spawn, caché JSX caliente) | app pequeña 640–700 ms; showcase ~680 ms | **143 ms**; **214 ms** |
 | Arranque con caché JSX fría (primera vez) | no aplica (sin caché) | 600 ms y 705–722 ms (sin caché: 570 y 667 ms; sobrecoste de huella y escritura ≈ 30–55 ms) |
 | CPU en reposo con el mouse moviéndose sobre contenido estático (showcase, 60 Hz) | 7.2 % (534 frames internos en 30 s) | 2.3 % (app pequeña 1.9 %); 0 frames internos presentados |
 | Resize, arrastre de 200 pasos (showcase), `footprint` | 166 → 278–357 MB | 167 → 207 MB (4 s en reposo) |
 | Resize, evento → frame (p50 / p99 / máx) | 11.4 / 130 / 294 ms, ~2 frames por evento | 12.0 / 35 / 55 ms, 1 frame por evento; el último frame tiene el tamaño final |
 
-Cifras de `main` tomadas de las secciones 7.3 y 7.11 de `docs/perf-audit-2026-12.md` y de las mediciones "antes" de cada área (sección 2); cifras actuales medidas en la verificación final (sección 3), 3 corridas de 300 frames con 60 de calentamiento. Ninguna escena es más lenta que `main`.
+Cifras de `main` tomadas de las secciones 7.3 y 7.11 de `docs/perf-audit-2026-12.md` y de las mediciones "antes" de cada área (sección 2); cifras actuales medidas en la verificación final (sección 3), 3 corridas de 300 frames con 60 de calentamiento. Ninguna escena es más lenta que `main` (en CPU de productor; ver la corrección: no se midió el original de extremo a extremo).
 
 ## 1. Hallazgos de la auditoría
 
@@ -62,11 +64,11 @@ Microbenchmark (frame 1080p con filas de ruido cada 7, 20 iteraciones, release):
 - Píxeles: 42 escenas idénticas a las referencias (`verify3/px`), golden del dashboard idéntico (`verify3/gold`).
 - Tras el `git stash`/`pop` accidental de otro agente se comprobó que todas las ediciones seguían presentes, se recompiló `cargo build --release` y se repitió `cargo test --lib`, escenas, golden y benchmarks con ese binario.
 
-#### Benchmarks (`frame-breakdown`, 300 frames, 60 de calentamiento, 3 corridas, stdout a /dev/null)
+#### Benchmarks (`frame-breakdown`, 300 frames, 60 de calentamiento, 3 corridas, stdout a /dev/null; `direct` = solo productor, ver la corrección del inicio)
 
 "Antes" = tabla de 7.11 (`direct`, corridas 7-9, `totalMs` promedio); incluye solo cambios de esa tanda, mientras que "ahora" también contiene el trabajo de otros agentes de esta pasada, por lo que no toda la mejora es del transporte. `shm` no usa la ruta de bandas (solo lectura mapeable y el digest).
 
-| Escena | Antes `direct` | Ahora `direct` (3 corridas) | Ahora `shm` (3 corridas) |
+| Escena | Antes `direct` (productor) | Ahora `direct` (productor, 3 corridas) | Ahora `shm` (con consumidor, 3 corridas) |
 |---|---|---|---|
 | dashboard-800x600 | 1.25 | 1.37 / 1.25 / 1.47 | 1.17 / 1.21 / 1.20 (omitido) |
 | dashboard-1080p | 2.86 | 2.73 / 2.69 / 2.62 | 2.59 / 2.60 / 2.66 (omitido) |
@@ -303,9 +305,9 @@ El ahorro es mayor que el estimado (400 ms → 450-480 ms) porque además se eli
   - Arrastre de 200 pasos (SIGWINCH cada 16 ms): sin caída del proceso, el último frame mide 2178x1548 (el tamaño final), `footprint` 167.7 → 206.8 MB y 166.8 → 207.0 MB tras 4 s en reposo (antes 278–357); evento → frame p50 12.0 ms, p99 35.3, máx 55.1, 0 eventos sin frame. App pequeña: 131.6 → 174.5 MB (a 0.8 s).
   - Primer frame, mediana de 7 (caché JSX caliente): app pequeña 143 ms, showcase 214 ms; con `VEXART_JSX_CACHE=0`: 570 y 667 ms; caché fría (directorio nuevo, 2 corridas): 600 / 599 ms y 705 / 722 ms. El caso de caché de shaders de Metal fría no se re-midió aquí (cifras del autor en "Arranque y memoria").
   - Salida: 20 arranques de la app pequeña con `q` justo tras el primer frame (con el hilo de calentamiento de pipelines activo): código de salida 0 las 20 veces, sin cuelgues, tiempo hasta salir 9–12 ms.
-- **Benchmarks** (`frame-breakdown`, 3 corridas de 300 frames, 60 de calentamiento, stdout a `/dev/null`; ningún `invalidReasons`; `totalMs`, tres corridas separadas por `/`):
+- **Benchmarks** (`frame-breakdown`, 3 corridas de 300 frames, 60 de calentamiento, stdout a `/dev/null` en `direct` (solo productor, no es lo que ve el usuario); ningún `invalidReasons`; `totalMs`, tres corridas separadas por `/`):
 
-| Escena | `main` `direct` (promedio, 7.11) | Ahora `direct`: promedio | p50 | p95 | máx |
+| Escena | `main` `direct` (promedio, productor, 7.11) | Ahora `direct` (productor): promedio | p50 | p95 | máx |
 |---|---|---|---|---|---|
 | dashboard-800x600 (omitido) | 1.19 | 1.39 / 1.25 / 1.32 | 1.24 / 1.18 / 1.20 | 2.21 / 1.64 / 1.99 | 6.81 / 5.70 / 3.45 |
 | dashboard-1080p (omitido) | ~3.0 (p95 3.6) | 2.57 / 2.57 / 3.16 | 2.52 / 2.55 / 2.71 | 2.98 / 2.84 / 4.06 | 4.57 / 4.85 / 69.0 |
@@ -348,7 +350,8 @@ Ninguno cambia lo que se ve; sí cambian estos detalles observables por quien in
 
 ## 5. Pendiente / no hecho
 
-- **Emisión parcial con `a=f`** (solo las filas cambiadas): requiere pruebas visuales en terminales reales (Ghostty, Kitty, WezTerm).
+- **Emisión parcial con `a=f`** (solo las filas cambiadas): requiere pruebas visuales en terminales reales (Ghostty, Kitty, WezTerm). Importa más tras la sección 6: el costo de `direct` crece con los bytes que viajan por el pty y se decodifican, y enviar solo lo cambiado es lo que más lo reduce.
+- **Original (`main` anterior a la auditoría) de extremo a extremo: nunca se midió.** Las mejoras de `direct` de este documento son de CPU del productor; cuánto mejoró lo que ve el usuario con `direct` no está medido.
 - **Quitar el `a=d` por presentación y la salida sincronizada** (`beginSync`/`endSync`): idem, depende del comportamiento del terminal.
 - **Presupuestos de memoria** para el atlas de glifos, los sprites y la caché de imágenes.
 - **Copias de archivos de fuente** (`FontSystem::load_face`): no se tocó.
@@ -359,3 +362,27 @@ Ninguno cambia lo que se ve; sí cambian estos detalles observables por quien in
 - **Lectura completa del frame con el cursor parpadeando:** cada parpadeo fuerza una lectura de GPU de frame completo.
 - **Test intermitente `tmux-presentation` (`shm_open failed`)** en la corrida completa: no reproducido aislado; pendiente identificar qué segmento se pierde.
 - **Latencia al teclear:** si la cola larga reaparece, repetir con sonda de GC (ver "Puntero, resize y latencia").
+
+## 6. Extremo a extremo en Ghostty 1.4.0: `direct` frente a `shm` (2026-12-08)
+
+**Método.** El motor corre en la ventana real de Ghostty 1.4.0 (macOS, Apple M1). Cada frame se enmarca con una consulta DSR (`ESC[5n`) cuya respuesta solo llega cuando el terminal parseó todo lo anterior; el tiempo es desde el inicio de la emisión hasta esa respuesta ("terminal procesó"). Dos corridas por celda. Datos y guiones: `scratchpad/e2e/` (`res_big.jsonl`, `res_small.jsonl`, `res_synth.jsonl`, `cpu_*.log`, `analyze.py`, `synth.ts`).
+
+p50 en ms, 1920x1080, rango de dos corridas, `direct` frente a `shm`:
+
+| Escena | `direct` | `shm` | Razón |
+|---|---|---|---|
+| small-change | 8.9–12.1 | 5.5–6.3 | ~1.6–1.9x |
+| dashboard-animated | 9.8–15.1 | 5.3–5.7 | ~1.8–2.6x |
+| text-heavy-40 | 6.2–7.5 | 4.1–9.0 | ~0.8–1.8x (una corrida `shm` con ruido) |
+| gradient-shift | 12.3–13.0 | 4.2–5.5 | ~2.4–3.1x |
+| noise-grid | 16.6–30 | 9.7–13.2 | ~1.7–2.3x |
+
+- Tiempo de productor dentro del terminal real (small-change): `direct` 5.3–7.8 ms, `shm` 4.2–4.8 ms. FPS en serie: `direct` 63–82, `shm` 129–177. A 60 fps pautados `shm` aguanta; `direct` cayó a 38–47 fps en noise-grid. CPU de Ghostty ~35 % menor con `shm`.
+- Contenido incompresible (sintético, 1920x1088): `direct` envía 11.97 MB por frame, 94–169 ms de p50 (5–10 fps); `shm` ~2 ms.
+- 960x680 (small-change): `direct` 4.0–4.5 ms, `shm` 2.5–2.6 ms.
+
+**Veredicto.** Con un terminal local que soporta `t=s`, `shm` es más rápido de extremo a extremo: ~1.6–2x en cambios pequeños y ~2–3x en cambios de frame completo, con menos CPU en el terminal; `direct` se degrada mucho con contenido incompresible. `direct` sigue siendo la única opción por SSH, en tmux sin SHM local y en terminales sin `t=s`. Las cifras `direct` "iguales o mejores que `shm`" de las secciones anteriores eran del lado del productor con stdout a `/dev/null`.
+
+**Límites.** Dos corridas por celda y ruidosas (una corrida `shm` de text-heavy-40 llega a 9.0 ms); no incluye la subida a GPU de Ghostty (igual para ambos); no se midió tmux ni SSH; el original de `main` no se midió de extremo a extremo. Un pipe normal no sirve de consumidor de `direct` (la escritura nativa falla con EAGAIN al volverse no bloqueante), por eso el arnés usa un pty.
+
+**Arnés corregido** (7.12 de `docs/perf-audit-2026-12.md`): `direct` corre detrás de un consumidor integrado bajo un pty y el reporte trae `totalMs` y `e2eMs`. Con los consumidores integrados, `shm` sale más rápido de extremo a extremo en las ocho escenas dinámicas (p50 e2e `direct` / `shm`: animated 9.3–10.6 / 5.3–5.7, text-heavy-40 8.7–10.3 / 4.3, dirty-region 4.4–5.2 / 3.9–4.2), mismo sentido que Ghostty pero con ventaja menor en cambios pequeños, porque el consumidor integrado no es un terminal.
