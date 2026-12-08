@@ -74,6 +74,20 @@ pub(crate) fn stdout_sink() -> Sink {
     Box::new(StdoutSink)
 }
 
+/// A sink that swallows every byte: for a context that renders without a terminal.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DiscardSink;
+
+impl Write for DiscardSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Test sink: records every write and can be told to fail, so tests decode
 /// exactly what the terminal would have received without touching stdout.
 #[cfg(test)]

@@ -1,7 +1,26 @@
 // native/libvexart/src/ffi/font.rs
 // Font initialization, query, text rendering, and text measurement FFI exports.
 
-use vexart_core::{FrameStats, LayoutMetrics, LayoutOptions, LineRecord, TargetId, TextStyle};
+use vexart_core::{
+    Color, FrameStats, LayoutMetrics, LayoutOptions, LineRecord, TargetId, TextStyle, WhiteSpaceMode,
+    WordBreakMode,
+};
+
+/// Decode the layout flag word: bit 0 italic, bits 1-2 white-space, bit 3 word-break.
+fn layout_options(flags: u32) -> LayoutOptions {
+    LayoutOptions {
+        italic: (flags & 1) != 0,
+        white_space: match (flags >> 1) & 0x3 {
+            1 => WhiteSpaceMode::PreWrap,
+            2 => WhiteSpaceMode::NoWrap,
+            _ => WhiteSpaceMode::Normal,
+        },
+        word_break: match (flags >> 3) & 0x1 {
+            1 => WordBreakMode::KeepAll,
+            _ => WordBreakMode::Normal,
+        },
+    }
+}
 use crate::ffi::panic::{ERR_INVALID_ARG, OK};
 use crate::ffi::{fail, with_context};
 use crate::ffi_guard;
@@ -100,13 +119,13 @@ pub unsafe extern "C" fn vexart_font_render_text(
             font_size: f32_at(8),
             line_height: f32_at(12),
             max_width: f32_at(16),
-            color_rgba: u32::from_le_bytes([params[20], params[21], params[22], params[23]]),
+            color: Color::from_rgba_u32(u32::from_le_bytes([params[20], params[21], params[22], params[23]])),
             weight: u16::from_le_bytes([params[24], params[25]]),
             italic: (flags & 1) != 0,
             families: &families,
         };
 
-        match with_context(|ctx| ctx.render_text(TargetId(target), text, &style)) {
+        match with_context(|ctx| ctx.render_text(TargetId::from_raw(target), text, &style)) {
             Ok(stats) => {
                 if !stats_out.is_null() {
                     *stats_out = stats;
@@ -203,7 +222,7 @@ pub unsafe extern "C" fn vexart_font_layout_measure(
                 line_height,
                 max_width,
                 weight,
-                LayoutOptions::from_flags(flags),
+                layout_options(flags),
                 lines,
             )
         });

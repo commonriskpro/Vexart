@@ -4,7 +4,7 @@
 #![cfg(feature = "gpu-tests")]
 
 use vexart::ffi::panic::OK;
-use vexart_core::wire::BridgeImageTransformInstance;
+use vexart_core::ImageQuad;
 
 fn readback_target(target: u64, width: u32, height: u32) -> Vec<u8> {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -26,7 +26,7 @@ fn render_transformed_image(
     source_height: u32,
     target_width: u32,
     target_height: u32,
-    instance: BridgeImageTransformInstance,
+    instance: ImageQuad,
 ) -> Vec<u8> {
     let source = vec![255u8, 0, 0, 255].repeat((source_width * source_height) as usize);
     let mut image = 0u64;
@@ -73,15 +73,8 @@ fn transformed_image_identity_preserves_opaque_edges() {
         4,
         8,
         8,
-        BridgeImageTransformInstance {
-            p0x: -1.0,
-            p0y: 1.0,
-            p1x: 1.0,
-            p1y: 1.0,
-            p2x: -1.0,
-            p2y: -1.0,
-            p3x: 1.0,
-            p3y: -1.0,
+        ImageQuad {
+            corners: [[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]],
             opacity: 1.0,
             ..Default::default()
         },
@@ -102,16 +95,9 @@ fn transformed_image_ninety_degree_rotation_preserves_opaque_edges() {
         16,
         64,
         64,
-        BridgeImageTransformInstance {
+        ImageQuad {
             // A 32×16 image rotated 90° around the 64×64 target center.
-            p0x: 0.25,
-            p0y: 0.5,
-            p1x: 0.25,
-            p1y: -0.5,
-            p2x: -0.25,
-            p2y: 0.5,
-            p3x: -0.25,
-            p3y: -0.5,
+            corners: [[0.25, 0.5], [0.25, -0.5], [-0.25, 0.5], [-0.25, -0.5]],
             opacity: 1.0,
             ..Default::default()
         },
@@ -141,16 +127,9 @@ fn transformed_image_diagonal_rotation_produces_coverage_ramp() {
         32,
         64,
         64,
-        BridgeImageTransformInstance {
+        ImageQuad {
             // A 32×32 image rotated 45° around the 64×64 target center.
-            p0x: 0.0,
-            p0y: diagonal,
-            p1x: diagonal,
-            p1y: 0.0,
-            p2x: -diagonal,
-            p2y: 0.0,
-            p3x: 0.0,
-            p3y: -diagonal,
+            corners: [[0.0, diagonal], [diagonal, 0.0], [-diagonal, 0.0], [0.0, -diagonal]],
             opacity: 1.0,
             ..Default::default()
         },

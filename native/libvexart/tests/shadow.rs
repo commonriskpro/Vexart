@@ -3,30 +3,29 @@
 
 #![cfg(feature = "gpu-tests")]
 
-use vexart_core::wire::{GRAPH_MAGIC, GRAPH_VERSION};
 use vexart::ffi::panic::OK;
-use vexart_core::wire::BridgeShadowInstance;
+use vexart_core::{Color, CommandBuffer, CornerRadii, Rect, Shadow, Size};
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const BACKGROUND: [u8; 4] = [16, 16, 16, 255];
 
-fn shadow_graph(instances: &[BridgeShadowInstance]) -> Vec<u8> {
-    let body = bytemuck::cast_slice(instances);
-    let payload_size = 8 + body.len();
-    let mut graph = vec![0u8; 16 + payload_size];
-    graph[0..4].copy_from_slice(&GRAPH_MAGIC.to_le_bytes());
-    graph[4..8].copy_from_slice(&GRAPH_VERSION.to_le_bytes());
-    graph[8..12].copy_from_slice(&1u32.to_le_bytes());
-    graph[12..16].copy_from_slice(&(payload_size as u32).to_le_bytes());
-    graph[16..18].copy_from_slice(&20u16.to_le_bytes());
-    graph[18..20].copy_from_slice(&0u16.to_le_bytes());
-    graph[20..24].copy_from_slice(&(body.len() as u32).to_le_bytes());
-    graph[24..].copy_from_slice(body);
+/// The wire bytes of a graph holding `shadows`, built through the typed encoder.
+fn shadow_graph(shadows: &[Shadow]) -> Vec<u8> {
+    let mut commands = CommandBuffer::new();
+    shadows.iter().for_each(|shadow| commands.push_shadow(shadow));
+    let mut graph = Vec::new();
+    commands.encode_wire(&mut graph);
     graph
 }
 
-fn render_shadows(instances: &[BridgeShadowInstance]) -> Vec<u8> {
+/// A colour from channel fractions; the tests only use 0.0 and 1.0.
+fn color([r, g, b, a]: [f32; 4]) -> Color {
+    let byte = |value: f32| (value * 255.0).round() as u8;
+    Color::rgba(byte(r), byte(g), byte(b), byte(a))
+}
+
+fn render_shadows(instances: &[Shadow]) -> Vec<u8> {
     let mut target = 0u64;
     let create = unsafe { vexart::vexart_composite_target_create(0, WIDTH, HEIGHT, &mut target) };
     assert_eq!(create, OK);
@@ -87,7 +86,7 @@ fn create_shadow(
     blur: f32,
     radii: [f32; 4],
     color: [f32; 4],
-) -> BridgeShadowInstance {
+) -> Shadow {
     let pad = blur.max(0.0).ceil() * 2.0;
     let quad_left = source_x + offset_x.min(0.0) - pad;
     let quad_top = source_y + offset_y.min(0.0) - pad;
@@ -101,44 +100,29 @@ fn create_shadow(
     let ndc_w = (quad_w / WIDTH as f32) * 2.0;
     let ndc_h = -((quad_h / HEIGHT as f32) * 2.0);
 
-    BridgeShadowInstance {
-        x: ndc_x,
-        y: ndc_y,
-        w: ndc_w,
-        h: ndc_h,
-        color_r: color[0],
-        color_g: color[1],
-        color_b: color[2],
-        color_a: color[3],
-        radius_tl: radii[0],
-        radius_tr: radii[1],
-        radius_br: radii[2],
-        radius_bl: radii[3],
-        box_w,
-        box_h,
-        offset_x,
-        offset_y,
+    Shadow {
+        rect: Rect { x: ndc_x, y: ndc_y, w: ndc_w, h: ndc_h },
+        color: self::color(color),
+        radii: CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] },
+        size: Size { w: box_w, h: box_h },
+        offset: [offset_x, offset_y],
         blur,
-        ..Default::default()
     }
 }
 
-fn shadow(color: [f32; 4], rect_top: f32, rect_height: f32, offset_y: f32) -> BridgeShadowInstance {
-    BridgeShadowInstance {
-        x: -0.25,
-        y: 1.0 - rect_top / HEIGHT as f32 * 2.0,
-        w: 0.5,
-        h: -rect_height / HEIGHT as f32 * 2.0,
-        color_r: color[0],
-        color_g: color[1],
-        color_b: color[2],
-        color_a: color[3],
-        box_w: 16.0,
-        box_h: 12.0,
-        offset_x: 0.0,
-        offset_y,
+fn shadow(color: [f32; 4], rect_top: f32, rect_height: f32, offset_y: f32) -> Shadow {
+    Shadow {
+        rect: Rect {
+            x: -0.25,
+            y: 1.0 - rect_top / HEIGHT as f32 * 2.0,
+            w: 0.5,
+            h: -rect_height / HEIGHT as f32 * 2.0,
+        },
+        color: self::color(color),
+        radii: CornerRadii::default(),
+        size: Size { w: 16.0, h: 12.0 },
+        offset: [0.0, offset_y],
         blur: 0.0,
-        ..Default::default()
     }
 }
 

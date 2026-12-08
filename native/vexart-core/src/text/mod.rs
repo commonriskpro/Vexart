@@ -107,22 +107,7 @@ pub(crate) fn dispatch_glyph_instances(
                 None => return Err(Error::invalid("text dispatch: target has no active layer")),
             };
 
-        let load_op = if layer.first_pass {
-            layer.first_pass = false;
-            if layer.first_load_mode == 0 {
-                let c = layer.clear_rgba;
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: ((c >> 24) & 0xff) as f64 / 255.0,
-                    g: ((c >> 16) & 0xff) as f64 / 255.0,
-                    b: ((c >> 8) & 0xff) as f64 / 255.0,
-                    a: (c & 0xff) as f64 / 255.0,
-                })
-            } else {
-                wgpu::LoadOp::Load
-            }
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let load_op = layer.take_first_load_op();
 
         // Draw into the layer's persistent render pass (opening it lazily with the
         // same load op a paint dispatch would use) instead of ending it and
@@ -293,7 +278,7 @@ mod tests {
         let mut pctx = PaintContext::new();
         let target = crate::composite::target_create(&mut pctx, 128, 128).unwrap();
         crate::composite::target_set_scissor(&mut pctx, target, 10, 10, 40, 40).unwrap();
-        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, crate::LoadMode::Clear(crate::Color::TRANSPARENT)).unwrap();
 
         let glyph = crate::paint::instances::MsdfGlyphInstance {
             w: 12.0,
@@ -314,7 +299,7 @@ mod tests {
         let target = crate::composite::target_create(&mut pctx, 64, 64).unwrap();
         // Scissor entirely outside target bounds
         crate::composite::target_set_scissor(&mut pctx, target, 200, 200, 50, 50).unwrap();
-        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, crate::LoadMode::Clear(crate::Color::TRANSPARENT)).unwrap();
 
         let glyph = crate::paint::instances::MsdfGlyphInstance {
             w: 10.0,
@@ -333,7 +318,7 @@ mod tests {
     fn test_persistent_pass_interleaved_with_glyph_instances() {
         let mut pctx = PaintContext::new();
         let target = crate::composite::target_create(&mut pctx, 64, 64).unwrap();
-        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, crate::LoadMode::Clear(crate::Color::TRANSPARENT)).unwrap();
 
         // 1. Dispatch a paint rect to create and hold open a persistent render pass
         let rect = crate::paint::instances::BridgeShapeRectInstance {

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::paint::{Color, LoadMode};
 use super::*;
 
 #[test]
@@ -333,8 +335,8 @@ fn fill_pattern_target(pctx: &mut PaintContext, w: u32, h: u32) -> u64 {
     let img = pctx.alloc_image_handle();
     assert!(pctx.upload_image_record(img, &rgba, w, h));
     let target = target_create(pctx, w, h).unwrap();
-    target_begin_layer(pctx, target, 0, 0).unwrap();
-    composite_render_image_layer(pctx, target, img, 0.0, 0.0, w as f32, h as f32, 0, 0).unwrap();
+    target_begin_layer(pctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    composite_render_image_layer(pctx, target, img, 0.0, 0.0, w as f32, h as f32, 0, Color::TRANSPARENT).unwrap();
     target_end_layer(pctx, target).unwrap();
     target
 }
@@ -342,8 +344,8 @@ fn fill_pattern_target(pctx: &mut PaintContext, w: u32, h: u32) -> u64 {
 /// Composite `image` onto a fresh `w`x`h` target and read it back.
 fn image_pixels(pctx: &mut PaintContext, image: u64, w: u32, h: u32) -> Vec<u8> {
     let out_target = target_create(pctx, w, h).unwrap();
-    target_begin_layer(pctx, out_target, 0, 0).unwrap();
-    composite_render_image_layer(pctx, out_target, image, 0.0, 0.0, w as f32, h as f32, 0, 0).unwrap();
+    target_begin_layer(pctx, out_target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    composite_render_image_layer(pctx, out_target, image, 0.0, 0.0, w as f32, h as f32, 0, Color::TRANSPARENT).unwrap();
     target_end_layer(pctx, out_target).unwrap();
     let mut buf = vec![0u8; (w * h * 4) as usize];
     readback_rgba(pctx, out_target, &mut buf).unwrap();
@@ -355,8 +357,17 @@ fn image_pixels(pctx: &mut PaintContext, image: u64, w: u32, h: u32) -> Vec<u8> 
 fn backdrop_chain_pixels(pctx: &mut PaintContext, target: u64, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
     let copied = copy_region_to_image(pctx, target, x, y, w, h).unwrap();
     // blur, brightness, contrast, saturate, grayscale, invert, sepia, hue
-    let params: [f32; 8] = [6.0, 130.0, 120.0, 150.0, 20.0, 10.0, 15.0, 40.0];
-    let filtered = image_filter_backdrop(pctx, copied, &params).unwrap();
+    let filter = BackdropFilter {
+        blur: 6.0,
+        brightness: 130.0,
+        contrast: 120.0,
+        saturate: 150.0,
+        grayscale: 20.0,
+        invert: 10.0,
+        sepia: 15.0,
+        hue_rotate_deg: 40.0,
+    };
+    let filtered = image_filter_backdrop(pctx, copied, filter).unwrap();
     image_pixels(pctx, filtered, w.min(64 - x), h.min(64 - y))
 }
 
@@ -449,7 +460,7 @@ fn test_composite_layers_batch_lifecycle() {
     composite_layers_batch(&mut pctx, target, &items).unwrap();
 
     // Active layer mode
-    target_begin_layer(&mut pctx, target, 0, 0).unwrap();
+    target_begin_layer(&mut pctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
     composite_layers_batch(&mut pctx, target, &items).unwrap();
     target_end_layer(&mut pctx, target).unwrap();
 

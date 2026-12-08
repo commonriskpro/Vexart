@@ -1,13 +1,8 @@
 // native/vexart-core/src/wire.rs
 // The packed-buffer wire format the TypeScript encoder (vexart-buffer.ts) emits:
-// the paint-graph header decoder, plus the `#[repr(C)]` records callers hand over as
-// raw bytes (a composite layer batch item, an image transform, and the instances the
-// integration tests build graphs from). See design §8 and REQ-NB-003.
-
-pub use crate::composite::BridgeLayerBatchItem;
-pub use crate::paint::instances::{
-    BridgeImageTransformInstance, BridgeShadowInstance, BridgeShapeRectInstance,
-};
+// the paint-graph header decoder and the kind table. The `#[repr(C)]` instance records are
+// crate-private (`paint::instances`); callers build graphs with the typed `CommandBuffer`
+// pushes. See design §8 and REQ-NB-003.
 
 /// Every paint command kind the engine draws: its wire number, a name, and the byte
 /// stride of one instance. Kinds 7 and 8 (nebula, starfield) are reserved and skipped,

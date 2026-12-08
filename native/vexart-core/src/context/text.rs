@@ -16,7 +16,7 @@ use crate::font::msdf_atlas::{MsdfAtlasManager, MsdfGlyphEntry};
 use crate::font::system::FontSystem;
 use crate::font::{self, text_run_cache};
 use crate::paint::instances::MsdfGlyphInstance;
-use crate::paint::PaintContext;
+use crate::paint::{Color, PaintContext};
 use crate::text;
 use crate::types::FrameStats;
 
@@ -65,15 +65,31 @@ pub struct TextStyle<'a> {
     pub font_size: f32,
     pub line_height: f32,
     pub max_width: f32,
-    /// 0xRRGGBBAA.
-    pub color_rgba: u32,
+    pub color: Color,
     pub weight: u16,
     pub italic: bool,
     /// Family fallback chain; first match wins.
     pub families: &'a [&'a str],
 }
 
-/// Layout flags of `Context::layout_measure` (the C ABI packs them in one `u32`).
+/// One text run of `Context::render_text_batch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextRun<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub max_width: f32,
+    pub color: Color,
+    pub weight: u16,
+    pub italic: bool,
+    /// Family fallback chain separated by NUL bytes (as `Context::query_font` takes it);
+    /// first match wins. Empty means `sans-serif`.
+    pub families: &'a str,
+    pub text: &'a str,
+}
+
+/// Layout options of `Context::layout_measure`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutOptions {
     pub italic: bool,
@@ -81,22 +97,73 @@ pub struct LayoutOptions {
     pub word_break: WordBreakMode,
 }
 
-impl LayoutOptions {
-    /// Decode the C-ABI flag word: bit 0 italic, bits 1-2 white-space, bit 3 word-break.
-    pub fn from_flags(flags: u32) -> Self {
-        Self {
-            italic: (flags & 1) != 0,
-            white_space: match (flags >> 1) & 0x3 {
-                1 => WhiteSpaceMode::PreWrap,
-                2 => WhiteSpaceMode::NoWrap,
-                _ => WhiteSpaceMode::Normal,
-            },
-            word_break: match (flags >> 3) & 0x1 {
-                1 => WordBreakMode::KeepAll,
-                _ => WordBreakMode::Normal,
-            },
+/// A glyph colour as the MSDF instances carry it. The channel division is done in f32,
+/// unlike the shape colours (`Color::to_f32`), so glyph bytes stay what they have always been.
+fn glyph_color(color: Color) -> [f32; 4] {
+    let unit = |channel: u8| channel as f32 / 255.0;
+    [unit(color.r), unit(color.g), unit(color.b), unit(color.a)]
+}
+
+/// Decode a packed text batch (header `VXTX`, 32-byte items each followed by its family
+/// and text bytes) into runs that borrow from `batch`. Every item is validated, including
+/// the ones a renderer would skip.
+pub fn decode_text_batch(batch: &[u8]) -> Result<Vec<TextRun<'_>>> {
+    let (item_count, total_bytes) = text_batch_header(batch)?;
+    let mut runs = Vec::with_capacity(item_count as usize);
+    let mut offset = BATCH_HEADER_BYTES;
+    for _ in 0..item_count {
+        if offset + BATCH_ITEM_BYTES > total_bytes {
+            return Err(Error::invalid("text batch item is truncated"));
         }
+        let item = &batch[offset..];
+        let f32_at = |at: usize| f32::from_le_bytes([item[at], item[at + 1], item[at + 2], item[at + 3]]);
+        let color_rgba = u32::from_le_bytes([item[20], item[21], item[22], item[23]]);
+        let weight = u16::from_le_bytes([item[24], item[25]]);
+        let flags = u16::from_le_bytes([item[26], item[27]]);
+        let family_len = u16::from_le_bytes([item[28], item[29]]) as usize;
+        let text_len = u16::from_le_bytes([item[30], item[31]]) as usize;
+
+        let item_total = BATCH_ITEM_BYTES + family_len + text_len;
+        if offset + item_total > total_bytes {
+            return Err(Error::invalid("text batch item overruns the batch"));
+        }
+        let family_bytes = &item[BATCH_ITEM_BYTES..BATCH_ITEM_BYTES + family_len];
+        let text_bytes = &item[BATCH_ITEM_BYTES + family_len..item_total];
+        offset += item_total;
+
+        runs.push(TextRun {
+            x: f32_at(0),
+            y: f32_at(4),
+            font_size: f32_at(8),
+            line_height: f32_at(12),
+            max_width: f32_at(16),
+            color: Color::from_rgba_u32(color_rgba),
+            weight,
+            italic: (flags & 1) != 0,
+            families: std::str::from_utf8(family_bytes)
+                .map_err(|_| Error::invalid("text batch item family is not UTF-8"))?,
+            text: std::str::from_utf8(text_bytes)
+                .map_err(|_| Error::invalid("text batch item text is not UTF-8"))?,
+        });
     }
+    Ok(runs)
+}
+
+/// Validate a batch header; returns `(item_count, total_bytes)`.
+fn text_batch_header(batch: &[u8]) -> Result<(u32, usize)> {
+    if batch.len() < BATCH_HEADER_BYTES {
+        return Err(Error::invalid("text batch is smaller than its header"));
+    }
+    let word = |at: usize| u32::from_le_bytes([batch[at], batch[at + 1], batch[at + 2], batch[at + 3]]);
+    let (magic, version, item_count, total_bytes) = (word(0), word(4), word(8), word(12) as usize);
+    if magic != BATCH_MAGIC
+        || version != BATCH_VERSION
+        || batch.len() < total_bytes
+        || total_bytes < BATCH_HEADER_BYTES
+    {
+        return Err(Error::invalid("text batch header is invalid"));
+    }
+    Ok((item_count, total_bytes))
 }
 
 /// Upload every dirty MSDF atlas page (whole page, or just the dirty subregions).
@@ -322,12 +389,7 @@ impl Context {
     /// Render one text run with the MSDF pipeline. Returns the primitive count in
     /// `FrameStats` (all zero when nothing was drawn).
     pub fn render_text(&mut self, target: TargetId, text: &str, style: &TextStyle) -> Result<FrameStats> {
-        let color = [
-            ((style.color_rgba >> 24) & 0xFF) as f32 / 255.0,
-            ((style.color_rgba >> 16) & 0xFF) as f32 / 255.0,
-            ((style.color_rgba >> 8) & 0xFF) as f32 / 255.0,
-            (style.color_rgba & 0xFF) as f32 / 255.0,
-        ];
+        let color = glyph_color(style.color);
 
         let Some(resolved) = self
             .text
@@ -425,22 +487,22 @@ impl Context {
         })
     }
 
-    /// Render a packed batch of text runs (header `VXTX`, 32-byte items followed by their
-    /// family and text bytes). Returns the number of glyphs drawn.
-    pub fn render_text_batch(&mut self, target: TargetId, batch: &[u8]) -> Result<u32> {
-        let word = |at: usize| u32::from_le_bytes([batch[at], batch[at + 1], batch[at + 2], batch[at + 3]]);
-        if batch.len() < BATCH_HEADER_BYTES {
-            return Err(Error::invalid("text batch is smaller than its header"));
-        }
-        let (magic, version, item_count, total_bytes) = (word(0), word(4), word(8), word(12) as usize);
-        if magic != BATCH_MAGIC
-            || version != BATCH_VERSION
-            || batch.len() < total_bytes
-            || total_bytes < BATCH_HEADER_BYTES
-        {
-            return Err(Error::invalid("text batch header is invalid"));
-        }
+    /// Render a packed batch of text runs (see `decode_text_batch`). Returns the number of
+    /// glyphs drawn.
+    pub fn render_text_batch_bytes(&mut self, target: TargetId, batch: &[u8]) -> Result<u32> {
+        let (item_count, _) = text_batch_header(batch)?;
         if item_count == 0 {
+            return Ok(0);
+        }
+        self.ensure_gpu()?;
+        let runs = decode_text_batch(batch)?;
+        self.render_text_batch(target, &runs)
+    }
+
+    /// Render text runs onto `target` in one draw. Runs with empty text or a non-positive
+    /// font size are skipped. Returns the number of glyphs drawn.
+    pub fn render_text_batch(&mut self, target: TargetId, runs: &[TextRun<'_>]) -> Result<u32> {
+        if runs.is_empty() {
             return Ok(0);
         }
 
@@ -464,44 +526,13 @@ impl Context {
         let mut cached_face: Option<CachedFace> = None;
         let mut instances: Vec<MsdfGlyphInstance> = Vec::new();
 
-        let mut offset = BATCH_HEADER_BYTES;
-        for _ in 0..item_count {
-            if offset + BATCH_ITEM_BYTES > total_bytes {
-                return Err(Error::invalid("text batch item is truncated"));
-            }
-            let item = &batch[offset..];
-            let f32_at = |at: usize| f32::from_le_bytes([item[at], item[at + 1], item[at + 2], item[at + 3]]);
-            let x = f32_at(0);
-            let y = f32_at(4);
-            let font_size = f32_at(8);
-            let line_height = f32_at(12);
-            let max_width = f32_at(16);
-            let color_rgba = u32::from_le_bytes([item[20], item[21], item[22], item[23]]);
-            let weight = u16::from_le_bytes([item[24], item[25]]);
-            let flags = u16::from_le_bytes([item[26], item[27]]);
-            let italic = (flags & 1) != 0;
-            let family_len = u16::from_le_bytes([item[28], item[29]]) as usize;
-            let text_len = u16::from_le_bytes([item[30], item[31]]) as usize;
-
-            let item_total = BATCH_ITEM_BYTES + family_len + text_len;
-            if offset + item_total > total_bytes {
-                return Err(Error::invalid("text batch item overruns the batch"));
-            }
-
-            let family_bytes = &item[BATCH_ITEM_BYTES..BATCH_ITEM_BYTES + family_len];
-            let text_bytes = &item[BATCH_ITEM_BYTES + family_len..item_total];
-            offset += item_total;
-
-            let text = std::str::from_utf8(text_bytes)
-                .map_err(|_| Error::invalid("text batch item text is not UTF-8"))?;
-            let family_str = std::str::from_utf8(family_bytes)
-                .map_err(|_| Error::invalid("text batch item family is not UTF-8"))?;
-
+        for run in runs {
+            let TextRun { x, y, font_size, line_height, max_width, weight, italic, text, .. } = *run;
             if text.is_empty() || font_size <= 0.0 {
                 continue;
             }
 
-            let family_norm = if family_str.is_empty() { "sans-serif" } else { family_str };
+            let family_norm = if run.families.is_empty() { "sans-serif" } else { run.families };
 
             let is_match = match &cached_face {
                 Some(cf) => cf.family == family_norm && cf.weight == weight && cf.italic == italic,
@@ -528,12 +559,7 @@ impl Context {
                 continue;
             };
 
-            let color = [
-                ((color_rgba >> 24) & 0xFF) as f32 / 255.0,
-                ((color_rgba >> 16) & 0xFF) as f32 / 255.0,
-                ((color_rgba >> 8) & 0xFF) as f32 / 255.0,
-                (color_rgba & 0xFF) as f32 / 255.0,
-            ];
+            let color = glyph_color(run.color);
 
             // Layout + glyph resolution is memoised in layout space; position, colour and
             // target size are applied by `emit`. A hit needs no atlas work: the atlas is

@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 
-use vexart_core::{Context, Error, Result};
+use vexart_core::{Context, ContextConfig, Error, Gpu, Result};
 
 use crate::lock_or_recover;
 use error::set_last_error;
@@ -29,7 +29,15 @@ static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 /// Run `f` on the global context.
 pub(crate) fn with_context<R>(f: impl FnOnce(&mut Context) -> R) -> R {
     let mut guard = lock_or_recover(&CONTEXT);
-    f(guard.get_or_insert_with(Context::without_gpu))
+    f(guard.get_or_insert_with(new_context))
+}
+
+/// The global context: GPU created by the first call that needs it (so a missing adapter
+/// is reported by that call, not by whichever export happened to run first), stdout output,
+/// direct transport and the default budget.
+fn new_context() -> Context {
+    let config = ContextConfig { gpu: Gpu::Lazy, ..ContextConfig::default() };
+    Context::new(config).expect("a context with a lazy GPU cannot fail to build")
 }
 
 /// Record `error` as the thread's last error and return its C code.

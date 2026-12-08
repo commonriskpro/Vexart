@@ -4,7 +4,10 @@
 // Non-vacuity: removing the `q8` quantisation steps from `clip_fuse.wgsl`
 // (return `v`) or from `fs_emul` makes `fused_matches_chain_exhaustive` and the
 // self-test fail with +-1 LSB mismatches (verified when this was written).
+#[allow(unused_imports)]
+use crate::paint::{Color, LoadMode};
 use super::*;
+use crate::composite::ClippedRegion;
 use crate::paint::instances::BridgeImageTransformInstance;
 
 fn rng(state: &mut u64) -> u32 {
@@ -57,8 +60,8 @@ fn run_case(pctx: &mut PaintContext, src_data: &[u8], dst_data: &[u8], w: u32, h
     // reference chain: copy whole -> crop via image layer onto transparent -> copy -> transform composite
     let i1 = copy_region_to_image(pctx, s, 0, 0, w, h).unwrap();
     let t2 = target_create(pctx, cw, ch).unwrap();
-    target_begin_layer(pctx, t2, 0, 0).unwrap();
-    composite_render_image_layer(pctx, t2, i1, -(sx as f32), -(sy as f32), w as f32, h as f32, 0, 0).unwrap();
+    target_begin_layer(pctx, t2, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    composite_render_image_layer(pctx, t2, i1, -(sx as f32), -(sy as f32), w as f32, h as f32, 0, Color::TRANSPARENT).unwrap();
     target_end_layer(pctx, t2).unwrap();
     let i2 = copy_region_to_image(pctx, t2, 0, 0, cw, ch).unwrap();
     let d1 = target_create(pctx, w, h).unwrap();
@@ -68,11 +71,11 @@ fn run_case(pctx: &mut PaintContext, src_data: &[u8], dst_data: &[u8], w: u32, h
     let l = (dx as f32 / w as f32) * 2.0 - 1.0; let r = ((dx + cw) as f32 / w as f32) * 2.0 - 1.0;
     let t = 1.0 - (dy as f32 / h as f32) * 2.0; let b = 1.0 - ((dy + ch) as f32 / h as f32) * 2.0;
     let inst = BridgeImageTransformInstance { p0x: l, p0y: t, p1x: r, p1y: t, p2x: l, p2y: b, p3x: r, p3y: b, opacity: 1.0, fit_x: 0.0, fit_y: 0.0, radius: 0.0 };
-    target_begin_layer(pctx, d1, 1, 0).unwrap();
-    composite_render_image_transform_layer(pctx, d1, i2, &inst, 0).unwrap();
+    target_begin_layer(pctx, d1, LoadMode::Load).unwrap();
+    composite_render_image_transform_layer(pctx, d1, i2, &inst, Color::TRANSPARENT).unwrap();
     target_end_layer(pctx, d1).unwrap();
-    target_begin_layer(pctx, d2, 1, 0).unwrap();
-    composite_render_clipped_region(pctx, d2, s, &[dx, dy, cw, ch, sx, sy]).unwrap();
+    target_begin_layer(pctx, d2, LoadMode::Load).unwrap();
+    composite_render_clipped_region(pctx, d2, s, ClippedRegion { dest_x: dx, dest_y: dy, w: cw, h: ch, src_x: sx, src_y: sy }).unwrap();
     target_end_layer(pctx, d2).unwrap();
     pctx.images.remove(&i1);
     pctx.images.remove(&i2);
@@ -161,18 +164,18 @@ fn consumed_source_is_not_reused_before_submit() {
     let b: Vec<u8> = (0..w * h).flat_map(|_| [0u8, 0, 255, 255]).collect();
     write_tex(&pctx, s2, &b, w, h);
     let d = target_create(&mut pctx, 64, 32).unwrap();
-    target_begin_layer(&mut pctx, d, 0, 0).unwrap();
-    composite_render_clipped_region(&mut pctx, d, s1, &[0, 0, w, h, 0, 0]).unwrap();
+    target_begin_layer(&mut pctx, d, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    composite_render_clipped_region(&mut pctx, d, s1, ClippedRegion { dest_x: 0, dest_y: 0, w, h, src_x: 0, src_y: 0 }).unwrap();
     // The consumed handle is gone, and a fresh target of the same size must not alias it.
     let s3 = target_create(&mut pctx, w, h).unwrap();
     let c: Vec<u8> = (0..w * h).flat_map(|_| [0u8, 255, 0, 255]).collect();
     write_tex(&pctx, s3, &c, w, h);
-    composite_render_clipped_region(&mut pctx, d, s2, &[w, 0, w, h, 0, 0]).unwrap();
+    composite_render_clipped_region(&mut pctx, d, s2, ClippedRegion { dest_x: w, dest_y: 0, w, h, src_x: 0, src_y: 0 }).unwrap();
     target_end_layer(&mut pctx, d).unwrap();
     let out = read_tex(&pctx, d, 64, 32);
     assert_eq!(&out[0..4], &[255, 0, 0, 255]);
     assert_eq!(&out[(w as usize) * 4..(w as usize) * 4 + 4], &[0, 0, 255, 255]);
     // Errors leave ownership with the caller.
-    assert!(composite_render_clipped_region(&mut pctx, d, s3, &[0, 0, w, h, 0, 0]).is_err());
+    assert!(composite_render_clipped_region(&mut pctx, d, s3, ClippedRegion { dest_x: 0, dest_y: 0, w, h, src_x: 0, src_y: 0 }).is_err());
     assert!(pctx.targets.get(s3).is_some());
 }

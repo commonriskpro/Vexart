@@ -220,7 +220,7 @@ pub(crate) struct BridgeBezierInstance {
 /// Mirrors bridge layout for Slice 5a port; Slice 9 may reconcile with engine TS struct shape.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct BridgeShapeRectInstance {
+pub(crate) struct BridgeShapeRectInstance {
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -297,7 +297,7 @@ pub(crate) struct BridgeGlowInstance {
 /// Used by the dedicated analytic box-shadow pipeline.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct BridgeShadowInstance {
+pub(crate) struct BridgeShadowInstance {
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -341,7 +341,7 @@ pub(crate) struct BridgeImageInstance {
 /// Mirrors bridge layout for Slice 5a port; Slice 9 may reconcile with engine TS struct shape.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct BridgeImageTransformInstance {
+pub(crate) struct BridgeImageTransformInstance {
     pub p0x: f32,
     pub p0y: f32,
     pub p1x: f32,

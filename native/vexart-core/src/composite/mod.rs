@@ -6,6 +6,7 @@
 pub(crate) mod copy;
 pub(crate) mod effects;
 pub(crate) mod image_layer;
+pub(crate) mod ops;
 pub(crate) mod pool;
 pub(crate) mod readback;
 pub(crate) mod target;
@@ -22,7 +23,8 @@ pub(crate) use image_layer::{
     composite_layers_batch, composite_render_clipped_region, composite_render_image_layer,
     composite_render_image_transform_layer, composite_update_uniform,
 };
-pub use image_layer::BridgeLayerBatchItem;
+pub(crate) use image_layer::BridgeLayerBatchItem;
+pub use ops::{BackdropFilter, ClippedRegion, ImageQuad, LayerQuad, RoundedMask};
 
 // Re-export region copy and GPU readback
 pub(crate) mod clip_selftest;
@@ -34,7 +36,7 @@ pub(crate) use copy::readback_region_rgba;
 
 // Re-export visual filter and mask effects
 pub(crate) use effects::{
-    image_filter_backdrop, image_mask_rounded_rect, image_mask_rounded_rect_region,
+    image_filter_backdrop, image_mask_rounded_rect,
 };
 
 #[cfg(test)]

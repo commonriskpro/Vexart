@@ -58,9 +58,33 @@ impl Color {
         [unit(self.r), unit(self.g), unit(self.b), unit(self.a)]
     }
 
+    /// The colour as a wgpu clear value, with the same f64 division the TypeScript
+    /// engine's colour conversion uses.
+    pub(crate) fn to_wgpu(self) -> wgpu::Color {
+        let unit = |channel: u8| channel as f64 / 255.0;
+        wgpu::Color { r: unit(self.r), g: unit(self.g), b: unit(self.b), a: unit(self.a) }
+    }
+
     /// Whether the colour paints anything (alpha above zero).
     pub const fn is_visible(self) -> bool {
         self.a > 0
+    }
+}
+
+/// How a layer's first render pass starts: clear the target to a colour, or keep its
+/// current contents.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoadMode {
+    Load,
+    Clear(Color),
+}
+
+impl LoadMode {
+    pub(crate) fn op(self) -> wgpu::LoadOp<wgpu::Color> {
+        match self {
+            LoadMode::Load => wgpu::LoadOp::Load,
+            LoadMode::Clear(color) => wgpu::LoadOp::Clear(color.to_wgpu()),
+        }
     }
 }
 

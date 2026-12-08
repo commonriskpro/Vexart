@@ -3,7 +3,8 @@
 
 use crate::error::{Error, Result};
 use crate::paint::instances::{BackdropBlurInstance, BackdropFilterInstance, ImageMaskInstance};
-use crate::paint::PaintContext;
+use crate::composite::ops::{BackdropFilter, RoundedMask};
+use crate::paint::{PaintContext, Radii};
 use bytemuck::bytes_of;
 
 pub(crate) fn source_image_size(pctx: &PaintContext, image: u64) -> Result<(u32, u32)> {
@@ -340,58 +341,11 @@ pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius
 pub(crate) fn image_filter_backdrop(
     pctx: &mut PaintContext,
     image: u64,
-    params: &[f32; 8],
+    filter: BackdropFilter,
 ) -> Result<u64> {
-    let blur_raw = params[0];
-    let brightness_raw = params[1];
-    let contrast_raw = params[2];
-    let saturate_raw = params[3];
-    let grayscale_raw = params[4];
-    let invert_raw = params[5];
-    let sepia_raw = params[6];
-    let hue_rotate_deg_raw = params[7];
-
-    let blur = if blur_raw.is_nan() {
-        0.0
-    } else {
-        blur_raw.max(0.0)
-    };
-    let brightness = if brightness_raw.is_nan() {
-        100.0
-    } else {
-        brightness_raw
-    };
-    let contrast = if contrast_raw.is_nan() {
-        100.0
-    } else {
-        contrast_raw
-    };
-    let saturate = if saturate_raw.is_nan() {
-        100.0
-    } else {
-        saturate_raw
-    };
-    let grayscale = if grayscale_raw.is_nan() {
-        0.0
-    } else {
-        grayscale_raw
-    };
-    let invert = if invert_raw.is_nan() { 0.0 } else { invert_raw };
-    let sepia = if sepia_raw.is_nan() { 0.0 } else { sepia_raw };
-    let hue_rotate_deg = if hue_rotate_deg_raw.is_nan() {
-        0.0
-    } else {
-        hue_rotate_deg_raw
-    };
-
-    let has_blur = blur > 0.0;
-    let has_color = (brightness - 100.0).abs() > f32::EPSILON
-        || (contrast - 100.0).abs() > f32::EPSILON
-        || (saturate - 100.0).abs() > f32::EPSILON
-        || grayscale.abs() > f32::EPSILON
-        || invert.abs() > f32::EPSILON
-        || sepia.abs() > f32::EPSILON
-        || hue_rotate_deg.abs() > f32::EPSILON;
+    let filter = filter.resolved();
+    let has_blur = filter.has_blur();
+    let has_color = filter.has_color();
 
     source_image_size(pctx, image)?;
 
@@ -401,33 +355,30 @@ pub(crate) fn image_filter_backdrop(
 
     // Blur (if any) then color filter (if any), recorded into one encoder.
     let color = has_color.then_some(ColorFilterParams {
-        brightness,
-        contrast,
-        saturate,
-        grayscale,
-        invert,
-        sepia,
-        hue_rotate_deg,
+        brightness: filter.brightness,
+        contrast: filter.contrast,
+        saturate: filter.saturate,
+        grayscale: filter.grayscale,
+        invert: filter.invert,
+        sepia: filter.sepia,
+        hue_rotate_deg: filter.hue_rotate_deg,
     });
-    render_effect_chain(pctx, image, has_blur.then_some(blur), color)
+    render_effect_chain(pctx, image, has_blur.then_some(filter.blur), color)
 }
 
-/// Shared rounded-rect image-mask implementation. `mask_rect` is optional so
-/// the original full-image FFI remains ABI-compatible while clipped callers
-/// can provide the original box in cropped-image NDC coordinates.
-pub(crate) fn image_mask_rounded_rect_impl(
+/// Apply a rounded-rect SDF mask to an image, producing a new image handle. A `region`
+/// retains the original box geometry for a cropped source image.
+pub(crate) fn image_mask_rounded_rect(
     pctx: &mut PaintContext,
     image: u64,
-    params: &[f32; 6],
-    mask_rect: Option<[f32; 4]>,
+    mask: &RoundedMask,
 ) -> Result<u64> {
-    // params: radius_uniform, tl, tr, br, bl, mode.
-    let radius_uniform = params[0];
-    let radius_tl = params[1];
-    let radius_tr = params[2];
-    let radius_br = params[3];
-    let radius_bl = params[4];
-    let mode = params[5];
+    // The shader reads `radius_uniform` in mode 0 and the four corners in mode 1.
+    let (radius_uniform, radius_tl, radius_tr, radius_br, radius_bl, mode) = match mask.radii {
+        Radii::Uniform(radius) => (radius, 0.0, 0.0, 0.0, 0.0, 0.0),
+        Radii::PerCorner(c) => (0.0, c.tl, c.tr, c.br, c.bl, 1.0),
+    };
+    let mask_rect = mask.region.map(|r| [r.x, r.y, r.w, r.h]);
 
     // Determine source image size.
     let (src_w, src_h) = source_image_size(pctx, image)?;
@@ -538,23 +489,3 @@ pub(crate) fn image_mask_rounded_rect_impl(
 
     Ok(handle)
 }
-
-/// Apply a rounded-rect SDF mask to an image, producing a new image handle.
-///
-/// `rect` holds radius_uniform, radius_tl, radius_tr, radius_br, radius_bl, and mode.
-pub(crate) fn image_mask_rounded_rect(pctx: &mut PaintContext, image: u64, rect: &[f32; 6]) -> Result<u64> {
-    image_mask_rounded_rect_impl(pctx, image, rect, None)
-}
-
-/// Apply a rounded-rect mask while retaining the original box geometry for a
-/// cropped source image. `rect` holds the six radius/mode values followed by
-/// mask_x, mask_y, mask_w, and mask_h in output NDC.
-pub(crate) fn image_mask_rounded_rect_region(
-    pctx: &mut PaintContext,
-    image: u64,
-    rect: &[f32; 10],
-) -> Result<u64> {
-    let base = [rect[0], rect[1], rect[2], rect[3], rect[4], rect[5]];
-    image_mask_rounded_rect_impl(pctx, image, &base, Some([rect[6], rect[7], rect[8], rect[9]]))
-}
-

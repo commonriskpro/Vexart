@@ -521,14 +521,15 @@ native/
 ├── vexart-core/               — rlib `vexart_core`: the engine (no C ABI, no globals)
 │   ├── Cargo.toml             — wgpu, bytemuck, nix, base64, flate2, fontdb, ttf-parser, fdsm, nalgebra
 │   ├── benches/               — Kitty encoding bench (feature `bench-internals`)
+│   ├── wire/                  — generated `wire-layout.json` and `golden-vectors.json` (checked by Rust and bun tests)
 │   └── src/
 │       ├── lib.rs             — the public surface (see below); every other module is private
 │       ├── context/           — `Context`: owns GPU, fonts, atlas and Kitty transport state
-│       ├── error.rs           — `Error` / `Result`
-│       ├── status.rs          — the numeric status codes (`OK`, `ERR_*`) the C ABI reports
-│       ├── wire.rs            — packed paint-graph header decode + the `#[repr(C)]` wire records
+│       ├── error.rs           — `Error` / `Result` (typed, with messages; no numeric codes)
+│       ├── wire.rs            — paint-graph header decode, the kind table (`KINDS`) and constants
 │       ├── types.rs           — FrameStats, NativePresentationStats
-│       ├── paint/             — WGPU rendering (PaintContext, 21 pipelines, WGSL shaders)
+│       ├── paint/             — WGPU rendering (PaintContext, 21 pipelines, WGSL shaders), the typed
+│       │                        paint vocabulary (`shapes.rs`) and `CommandBuffer` (`command.rs`)
 │       ├── composite/         — layer compositing, targets, texture pool, readback
 │       ├── text/              — MSDF atlas registry and glyph dispatch
 │       ├── font/              — fontdb discovery, layout, MSDF atlas generation
@@ -538,15 +539,21 @@ native/
     ├── tests/                 — GPU-gated FFI integration tests (`--features gpu-tests`)
     └── src/
         ├── lib.rs             — re-exports the `vexart_*` symbols at the crate root
-        └── ffi/               — the 51 `#[no_mangle] extern "C"` exports, `ffi_guard!`,
-                                 the thread-local last error, the global `Context` + refcount
+        └── ffi/               — the 51 `#[no_mangle] extern "C"` exports, `ffi_guard!`, the numeric
+                                 status codes (`status.rs`), the word-to-type conversions, the
+                                 thread-local last error, the global `Context` + refcount
 ```
 
-`vexart-core`'s public surface: `Context` and its handle/option types (`TargetId`,
-`ImageId`, `FontHandle`, `ShmHandle`, `TextStyle`, `LayoutOptions`, `PlaceholderParams`,
-`ResourceStats`), `Error`/`Result`, `status`, `wire`, `FrameStats`,
-`NativePresentationStats`, and the few types that appear in `Context` signatures
-(`Dispatch`, `Sink`, `LayoutMetrics`, `LineRecord`, `WhiteSpaceMode`, `WordBreakMode`).
+`vexart-core`'s public surface: `Context`, `ContextConfig` (`Output`, `Gpu`,
+`TransportMode`) and its handle types (`TargetId`, `ImageId`, `FontHandle`, `ShmHandle`),
+the typed paint vocabulary (`CommandBuffer`, `Color`, `Rect`, `ShapeRect`, `Glow`,
+`Gradient`, `Shadow`, `Scissor`, `LoadMode`), the compositing types (`BackdropFilter`,
+`RoundedMask`, `ClippedRegion`, `ImageQuad`, `LayerQuad`), text (`TextStyle`, `TextRun`,
+`LayoutOptions`), `ShmMode`, `PlaceholderParams`, `ResourceStats`, `Error`/`Result` (no
+numeric codes: those are in `libvexart`), `wire` (constants and the kind table),
+`FrameStats` and `NativePresentationStats` (returned by value), and the few types that
+appear in `Context` signatures (`Dispatch`, `Sink`, `LayoutMetrics`, `LineRecord`,
+`WhiteSpaceMode`, `WordBreakMode`).
 Features: `gpu-tests` (tests needing a real adapter), `test-support` (hidden probes for the
 FFI tests) and `bench-internals` (bench access); none is enabled by a release build.
 

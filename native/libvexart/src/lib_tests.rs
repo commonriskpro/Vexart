@@ -4,8 +4,9 @@
 
 use super::*;
 use std::sync::atomic::Ordering;
-use vexart_core::wire::{BridgeShapeRectInstance, GRAPH_MAGIC, GRAPH_VERSION};
-use vexart_core::{NativePresentationStats, DEFAULT_BUDGET_BYTES};
+use vexart_core::{
+    Color, CommandBuffer, NativePresentationStats, Radii, Rect, ShapeRect, Size, DEFAULT_BUDGET_BYTES,
+};
 
 use crate::ffi::context::CONTEXT_REF_COUNT;
 use crate::ffi::panic::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
@@ -17,31 +18,24 @@ fn has_gpu() -> bool {
     with_context(|ctx| ctx.has_gpu())
 }
 
-/// A packed graph with one command: a rect covering the whole target.
+/// The wire bytes of a graph with one command: a rect covering the whole target.
 fn solid_graph(red: f32, green: f32, blue: f32) -> Vec<u8> {
-    let instance = BridgeShapeRectInstance {
-        x: -1.0,
-        y: 1.0,
-        w: 2.0,
-        h: -2.0,
-        fill_r: red,
-        fill_g: green,
-        fill_b: blue,
-        fill_a: 1.0,
-        has_fill: 1.0,
-        ..Default::default()
-    };
-    let payload = bytemuck::bytes_of(&instance);
-    let total = 8 + payload.len();
-    let mut buf = vec![0u8; 16 + total];
-    buf[0..4].copy_from_slice(&GRAPH_MAGIC.to_le_bytes());
-    buf[4..8].copy_from_slice(&GRAPH_VERSION.to_le_bytes());
-    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
-    buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-    buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // shape_rect
-    buf[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf[24..24 + payload.len()].copy_from_slice(payload);
-    buf
+    let byte = |value: f32| (value * 255.0).round() as u8;
+    let mut commands = CommandBuffer::new();
+    commands
+        .push_shape_rect(&ShapeRect {
+            rect: Rect { x: -1.0, y: 1.0, w: 2.0, h: -2.0 },
+            size: Size::default(),
+            radii: Radii::Uniform(0.0),
+            fill: Color::rgba(byte(red), byte(green), byte(blue), 255),
+            stroke: Color::TRANSPARENT,
+            stroke_width: 0.0,
+            emulated_clip: false,
+        })
+        .unwrap();
+    let mut graph = Vec::new();
+    commands.encode_wire(&mut graph);
+    graph
 }
 
 /// The whole C lifecycle: create → target → dispatch → readback → destroy.
@@ -84,6 +78,21 @@ fn test_ffi_smoke_create_dispatch_readback_destroy() {
     assert_eq!(vexart_composite_target_destroy(ctx, target), OK);
     assert_eq!(vexart_context_destroy(ctx), OK);
     assert!(!has_gpu(), "the last destroy must release the GPU");
+}
+
+#[test]
+fn test_transport_mode_words_map_to_modes_and_reject_the_rest() {
+    let _lock = lock_or_recover(&TEST_LOCK);
+    let _ = vexart_context_destroy(1);
+    assert_eq!(vexart_kitty_set_transport(1, 0), OK);
+    assert_eq!(vexart_kitty_set_transport(1, 2), OK);
+    assert_eq!(vexart_kitty_set_transport(1, 1), ERR_INVALID_ARG);
+    assert_eq!(vexart_kitty_set_transport(1, 3), ERR_INVALID_ARG);
+    // A rejected word leaves the previous mode in place.
+    let mode = with_context(|ctx| -> vexart_core::Result<_> { Ok(ctx.transport_mode()) }).unwrap();
+    assert_eq!(mode, vexart_core::TransportMode::Shm);
+    assert_eq!(vexart_kitty_set_transport(1, 0), OK);
+    let _ = vexart_context_destroy(1);
 }
 
 #[test]

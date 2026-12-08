@@ -50,11 +50,13 @@
 mod present;
 mod text;
 
-use crate::composite::{self, BridgeLayerBatchItem};
+use crate::composite::{
+    self, BackdropFilter, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
+};
 use crate::error::{Error, Result};
-use crate::kitty::transport::Transport;
+use crate::kitty::transport::{Transport, TransportMode};
 use crate::kitty::writer::Sink;
-use crate::paint::{CommandBuffer, Dispatch, PaintContext};
+use crate::paint::{Color, CommandBuffer, Dispatch, LoadMode, PaintContext};
 use crate::types::FrameStats;
 
 pub use present::*;
@@ -68,12 +70,22 @@ pub const MIN_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 macro_rules! handle {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-        pub struct $name(pub u64);
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        pub struct $name(u64);
 
         impl $name {
+            /// Rebuild a handle from its raw integer. Only the C boundary needs this, because
+            /// it carries handles as integers; Rust callers receive handles from the
+            /// `Context` that made them.
+            #[doc(hidden)]
+            pub const fn from_raw(raw: u64) -> Self {
+                Self(raw)
+            }
+
             /// The wrapped raw handle value (the C-ABI representation).
-            pub fn raw(self) -> u64 {
+            #[doc(hidden)]
+            pub const fn raw(self) -> u64 {
                 self.0
             }
         }
@@ -141,6 +153,47 @@ impl ResourceStats {
     }
 }
 
+/// Where a context's terminal bytes go.
+pub enum Output {
+    /// The process's stdout, one flushed write per call. What a terminal app wants.
+    Stdout,
+    /// Any writer: a pipe, a file, a capture buffer.
+    Writer(Sink),
+    /// Nowhere. Frames are still read back and encoded, so timings stay honest.
+    Discard,
+}
+
+/// Whether a context creates its GPU device when it is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gpu {
+    /// Create it now: `Context::new` fails with `Error::GpuInit` when no adapter exists.
+    Eager,
+    /// Create it on the first GPU method, and again after a `reset`.
+    Lazy,
+}
+
+/// Everything a `Context` is built from.
+pub struct ContextConfig {
+    /// GPU memory budget in bytes, raised to `MIN_BUDGET_BYTES` when smaller. Also what
+    /// `reset` returns the budget to.
+    pub budget_bytes: u64,
+    pub transport: TransportMode,
+    pub output: Output,
+    pub gpu: Gpu,
+}
+
+impl Default for ContextConfig {
+    /// The default budget, direct transport to stdout, GPU created up front.
+    fn default() -> Self {
+        Self {
+            budget_bytes: DEFAULT_BUDGET_BYTES,
+            transport: TransportMode::Direct,
+            output: Output::Stdout,
+            gpu: Gpu::Eager,
+        }
+    }
+}
+
 /// The owned native engine. See the module comment for ownership, teardown order and
 /// lock order.
 pub struct Context {
@@ -149,31 +202,44 @@ pub struct Context {
     transport: Transport,
     text: text::TextState,
     budget_bytes: u64,
+    /// The budget `reset` returns to: the one the context was configured with.
+    initial_budget_bytes: u64,
     high_water_mark: u64,
     /// First image handle the next GPU instance will hand out (carried across `reset`).
     image_handle_floor: u64,
 }
 
 impl Context {
-    /// A context with the GPU initialised and output going to stdout.
-    pub fn new() -> Result<Self> {
-        let mut context = Self::without_gpu();
-        context.ensure_gpu()?;
+    /// Build a context from `config`. Fonts, the transport and SHM work without a GPU;
+    /// with `Gpu::Lazy` the device is created by the first GPU method (the C ABI does this).
+    pub fn new(config: ContextConfig) -> Result<Self> {
+        let budget_bytes = config.budget_bytes.max(MIN_BUDGET_BYTES);
+        let mut transport = match config.output {
+            Output::Stdout => Transport::new(),
+            Output::Writer(sink) => Transport::with_writer(sink),
+            Output::Discard => Transport::with_writer(Box::new(crate::kitty::writer::DiscardSink)),
+        };
+        transport.set_mode(config.transport);
+        let mut context = Self {
+            paint: None,
+            transport,
+            text: text::TextState::new(),
+            budget_bytes,
+            initial_budget_bytes: budget_bytes,
+            high_water_mark: 0,
+            image_handle_floor: 1,
+        };
+        if config.gpu == Gpu::Eager {
+            context.ensure_gpu()?;
+        }
         Ok(context)
     }
 
-    /// A context that has not touched the GPU yet. Fonts, the transport and SHM work
-    /// immediately; every GPU method initialises the device on first use, and again
-    /// after a `reset`. This is what the C ABI instantiates.
-    pub fn without_gpu() -> Self {
-        Self {
-            paint: None,
-            transport: Transport::new(),
-            text: text::TextState::new(),
-            budget_bytes: DEFAULT_BUDGET_BYTES,
-            high_water_mark: 0,
-            image_handle_floor: 1,
-        }
+    /// A lazy-GPU context writing to stdout, for tests of what needs no adapter.
+    #[cfg(test)]
+    pub(crate) fn without_gpu() -> Self {
+        Self::new(ContextConfig { gpu: Gpu::Lazy, ..ContextConfig::default() })
+            .expect("a lazy context cannot fail to build")
     }
 
     /// Replace the destination of every terminal byte this context produces
@@ -188,7 +254,6 @@ impl Context {
         Self::gpu(&mut self.paint, self.image_handle_floor).map(|_| ())
     }
 
-    /// Whether the GPU is currently initialised.
     /// The paint context, if the GPU is initialised (tests inspect its tables directly).
     #[cfg(test)]
     pub(crate) fn paint_ref(&self) -> Option<&PaintContext> {
@@ -212,6 +277,7 @@ impl Context {
         }
     }
 
+    /// Whether the GPU is currently initialised.
     pub fn has_gpu(&self) -> bool {
         self.paint.is_some()
     }
@@ -228,7 +294,7 @@ impl Context {
         // 2. Atlas.
         self.text.reset_atlas();
         // 3. Counters.
-        self.budget_bytes = DEFAULT_BUDGET_BYTES;
+        self.budget_bytes = self.initial_budget_bytes;
         self.high_water_mark = 0;
         // 4. Transport: SHM segments, frame caches, zlib workers.
         self.transport.cleanup();
@@ -266,10 +332,10 @@ impl Context {
         Ok(())
     }
 
-    /// Begin a render layer on `target`; `load_mode` 0 clears to `clear_rgba`.
-    pub fn begin_layer(&mut self, target: TargetId, load_mode: u32, clear_rgba: u32) -> Result<()> {
+    /// Begin a render layer on `target`; its first pass clears or loads per `load`.
+    pub fn begin_layer(&mut self, target: TargetId, load: LoadMode) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::target_begin_layer(paint, target.0, load_mode, clear_rgba)
+        composite::target_begin_layer(paint, target.0, load)
     }
 
     /// End the active layer and submit its GPU work.
@@ -434,45 +500,45 @@ impl Context {
         w: f32,
         h: f32,
         z: u32,
-        clear_rgba: u32,
+        clear: Color,
     ) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::composite_render_image_layer(paint, target.0, image.0, x, y, w, h, z, clear_rgba)
+        composite::composite_render_image_layer(paint, target.0, image.0, x, y, w, h, z, clear)
     }
 
-    /// Composite an image using an explicit transformed quad + opacity
-    /// (`params`: one packed `BridgeImageTransformInstance`, 48 bytes).
+    /// Composite an image using an explicit transformed quad + opacity.
     pub fn render_image_transform_layer(
         &mut self,
         target: TargetId,
         image: ImageId,
-        params: &[u8],
-        clear_rgba: u32,
+        quad: &ImageQuad,
+        clear: Color,
     ) -> Result<()> {
-        let params = transform_params(params)?;
+        let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::composite_render_image_transform_layer(paint, target.0, image.0, &params, clear_rgba)
+        composite::composite_render_image_transform_layer(paint, target.0, image.0, &instance, clear)
     }
 
-    /// Composite one retained source target onto another using only transform/opacity
-    /// params (`params`: one packed `BridgeImageTransformInstance`, 48 bytes).
+    /// Composite one retained source target onto another using only transform/opacity.
     pub fn update_uniform(
         &mut self,
         target: TargetId,
         source: TargetId,
-        params: &[u8],
-        clear_rgba: u32,
+        quad: &ImageQuad,
+        clear: Color,
     ) -> Result<()> {
-        let params = transform_params(params)?;
+        let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::composite_update_uniform(paint, target.0, source.0, &params, clear_rgba)
+        composite::composite_update_uniform(paint, target.0, source.0, &instance, clear)
     }
 
     /// Composite a batch of layer items onto a target in a single render pass.
-    pub fn composite_layers(&mut self, target: TargetId, items: &[BridgeLayerBatchItem]) -> Result<()> {
+    pub fn composite_layers(&mut self, target: TargetId, items: &[LayerQuad]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
+        // `LayerQuad` and the batch item share one layout, so this is a view, not a copy.
+        let items: &[BridgeLayerBatchItem] = bytemuck::cast_slice(items);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::composite_layers_batch(paint, target.0, items)
     }
@@ -490,55 +556,26 @@ impl Context {
         composite::copy_region_to_image(paint, target.0, x, y, w, h).map(ImageId)
     }
 
-    /// Apply backdrop blur and the 7-op colour filter chain to an image, returning a new image.
-    /// `params`: blur, brightness, contrast, saturate, grayscale, invert, sepia, hue_rotate_deg.
-    pub fn filter_backdrop(&mut self, image: ImageId, params: &[f32; 8]) -> Result<ImageId> {
-        let [blur_raw, brightness_raw, contrast_raw, saturate_raw, grayscale_raw, invert_raw, sepia_raw, hue_raw] =
-            *params;
-        let or = |value: f32, default: f32| if value.is_nan() { default } else { value };
-        let blur = if blur_raw.is_nan() { 0.0 } else { blur_raw.max(0.0) };
-        let brightness = or(brightness_raw, 100.0);
-        let contrast = or(contrast_raw, 100.0);
-        let saturate = or(saturate_raw, 100.0);
-        let grayscale = or(grayscale_raw, 0.0);
-        let invert = or(invert_raw, 0.0);
-        let sepia = or(sepia_raw, 0.0);
-        let hue_rotate_deg = or(hue_raw, 0.0);
-
-        let has_blur = blur > 0.0;
-        let has_color = (brightness - 100.0).abs() > f32::EPSILON
-            || (contrast - 100.0).abs() > f32::EPSILON
-            || (saturate - 100.0).abs() > f32::EPSILON
-            || grayscale.abs() > f32::EPSILON
-            || invert.abs() > f32::EPSILON
-            || sepia.abs() > f32::EPSILON
-            || hue_rotate_deg.abs() > f32::EPSILON;
-        if !has_blur && !has_color {
+    /// Apply backdrop blur and the colour filter chain to an image, returning a new image.
+    pub fn filter_backdrop(&mut self, image: ImageId, filter: BackdropFilter) -> Result<ImageId> {
+        let resolved = filter.resolved();
+        if !resolved.has_blur() && !resolved.has_color() {
             return Err(Error::invalid("backdrop filter has no effect to apply"));
         }
-
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::image_filter_backdrop(paint, image.0, params).map(ImageId)
+        composite::image_filter_backdrop(paint, image.0, resolved).map(ImageId)
     }
 
-    /// Mask an image with a rounded-rect SDF. `rect`: radius_uniform, tl, tr, br, bl, mode.
-    pub fn mask_rounded_rect(&mut self, image: ImageId, rect: &[f32; 6]) -> Result<ImageId> {
+    /// Mask an image with a rounded-rect SDF, returning a new image.
+    pub fn mask_rounded_rect(&mut self, image: ImageId, mask: &RoundedMask) -> Result<ImageId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::image_mask_rounded_rect(paint, image.0, rect).map(ImageId)
-    }
-
-    /// Mask with an explicit source-box region. `rect`: the six values of `mask_rounded_rect`
-    /// followed by mask_x, mask_y, mask_w, mask_h in output NDC.
-    pub fn mask_rounded_rect_region(&mut self, image: ImageId, rect: &[f32; 10]) -> Result<ImageId> {
-        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::image_mask_rounded_rect_region(paint, image.0, rect).map(ImageId)
+        composite::image_mask_rounded_rect(paint, image.0, mask).map(ImageId)
     }
 
     /// Fused clipped-region composite. Consumes `src` on success.
-    /// `params`: dest_x, dest_y, w, h, src_x, src_y.
-    pub fn render_clipped_region(&mut self, dest: TargetId, src: TargetId, params: &[u32; 6]) -> Result<()> {
+    pub fn render_clipped_region(&mut self, dest: TargetId, src: TargetId, region: ClippedRegion) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::composite_render_clipped_region(paint, dest.0, src.0, params)
+        composite::composite_render_clipped_region(paint, dest.0, src.0, region)
     }
 
     /// Whether the clip-chain emulation is byte-identical to the legacy chain on this GPU.
@@ -553,6 +590,43 @@ impl Context {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::readback_rgba(paint, target.0, dst)?;
         Ok(FrameStats::default())
+    }
+
+    /// Render `commands` onto a fresh `width` x `height` target whose first pass is `load`,
+    /// and return its RGBA8 pixels (`width * height * 4` bytes, top row first). The target
+    /// exists only for the call. Convenience for tests and offline rendering.
+    pub fn render_to_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        load: LoadMode,
+        commands: &CommandBuffer,
+    ) -> Result<Vec<u8>> {
+        let target = self.create_target(width, height)?;
+        let rendered = self.render_target_rgba(target, width, height, load, commands);
+        // The target goes whatever happened, so a failed render leaks nothing.
+        let released = self.destroy_target(target);
+        let pixels = rendered?;
+        released?;
+        Ok(pixels)
+    }
+
+    fn render_target_rgba(
+        &mut self,
+        target: TargetId,
+        width: u32,
+        height: u32,
+        load: LoadMode,
+        commands: &CommandBuffer,
+    ) -> Result<Vec<u8>> {
+        self.begin_layer(target, load)?;
+        let submitted = self.submit(target, commands);
+        let ended = self.end_layer(target);
+        submitted?;
+        ended?;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        self.readback_rgba(target, &mut pixels)?;
+        Ok(pixels)
     }
 
     // ─── Resources ─────────────────────────────────────────────────────────
@@ -582,27 +656,10 @@ impl Context {
     }
 }
 
-impl Default for Context {
-    fn default() -> Self {
-        Self::without_gpu()
-    }
-}
-
 impl Drop for Context {
     fn drop(&mut self) {
         self.reset();
     }
-}
-
-/// Decode one `BridgeImageTransformInstance` (48 bytes, any alignment).
-fn transform_params(params: &[u8]) -> Result<crate::paint::instances::BridgeImageTransformInstance> {
-    let expected = std::mem::size_of::<crate::paint::instances::BridgeImageTransformInstance>();
-    if params.len() < expected {
-        return Err(Error::invalid(format!(
-            "transform params must be {expected} bytes (BridgeImageTransformInstance)"
-        )));
-    }
-    Ok(bytemuck::pod_read_unaligned(&params[..expected]))
 }
 
 #[cfg(test)]

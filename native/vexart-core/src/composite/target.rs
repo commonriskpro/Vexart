@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use super::readback::ReadbackPath;
+use crate::paint::LoadMode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Holds one offscreen GPU target: texture + view + MAP_READ readback buffer.
@@ -44,11 +45,8 @@ pub(crate) struct ActiveLayerRecord {
     pub(crate) encoder: wgpu::CommandEncoder,
     /// True until the first render pass has been issued (clears on first, loads on rest).
     pub(crate) first_pass: bool,
-    /// LoadOp variant for the first render pass in this layer:
-    /// 0 = Clear(transparent), non-zero = Load.
-    pub(crate) first_load_mode: u32,
-    /// RGBA8 packed clear color (used when first_load_mode == 0).
-    pub(crate) clear_rgba: u32,
+    /// How the first render pass of this layer starts: clear to a colour or load.
+    pub(crate) first_load: LoadMode,
     pub(crate) scissor: Option<[u32; 4]>,
     /// Source targets consumed by `composite_render_clipped_region`. A pass
     /// recorded in `encoder` samples them, so their textures must not return to
@@ -315,19 +313,27 @@ impl Drop for TargetRecord {
 impl ActiveLayerRecord {
     pub(crate) fn new(
         encoder: wgpu::CommandEncoder,
-        first_load_mode: u32,
-        clear_rgba: u32,
+        first_load: LoadMode,
         scissor: Option<[u32; 4]>,
     ) -> Self {
         Self {
             pass: None,
             encoder,
             first_pass: true,
-            first_load_mode,
-            clear_rgba,
+            first_load,
             scissor,
             retained_sources: Vec::new(),
         }
+    }
+
+    /// The load operation for the next render pass: the layer's first pass honours
+    /// `first_load`, every later pass keeps what is already there.
+    pub(crate) fn take_first_load_op(&mut self) -> wgpu::LoadOp<wgpu::Color> {
+        if !self.first_pass {
+            return wgpu::LoadOp::Load;
+        }
+        self.first_pass = false;
+        self.first_load.op()
     }
 
     /// Drop the persistent render pass (if any) so that other operations
@@ -496,8 +502,7 @@ impl TargetRegistry {
         &mut self,
         device: &wgpu::Device,
         handle: u64,
-        load_mode: u32,
-        clear_rgba: u32,
+        load: LoadMode,
     ) -> crate::error::Result<()> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
@@ -509,8 +514,7 @@ impl TargetRegistry {
         });
         rec.active_layer = Some(ActiveLayerRecord::new(
             encoder,
-            load_mode,
-            clear_rgba,
+            load,
             rec.scissor,
         ));
         Ok(())
