@@ -163,6 +163,11 @@ fn text_batch_header(batch: &[u8]) -> Result<(u32, usize)> {
     {
         return Err(Error::invalid("text batch header is invalid"));
     }
+    // Every item takes at least `BATCH_ITEM_BYTES`, so a larger count cannot be honest.
+    // Rejecting it here also bounds the `Vec` capacity `decode_text_batch` reserves.
+    if item_count as usize > (total_bytes - BATCH_HEADER_BYTES) / BATCH_ITEM_BYTES {
+        return Err(Error::invalid("text batch item count exceeds its payload"));
+    }
     Ok((item_count, total_bytes))
 }
 

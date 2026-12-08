@@ -282,3 +282,15 @@ fn test_malformed_batches_are_rejected_before_any_drawing() {
     let batch = build_batch("Hi", 400, 0);
     assert!(decode_text_batch(&batch[..batch.len() - 1]).is_err());
 }
+
+#[test]
+fn test_item_count_beyond_the_payload_is_rejected_without_reserving() {
+    let mut batch = build_batch("Hi", 400, 0);
+    batch[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(decode_text_batch(&batch), Err(Error::InvalidArg(_))));
+    let mut context = Context::without_gpu();
+    assert!(matches!(
+        context.render_text_batch_bytes(TargetId::DEFAULT, &batch),
+        Err(Error::InvalidArg(_))
+    ));
+}

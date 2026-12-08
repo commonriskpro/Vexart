@@ -64,6 +64,8 @@ fn test_decode_rejects_image_kinds() {
         let mut buffer = CommandBuffer::new();
         let error = buffer.decode(&graph(&[(1, filled(80, 0)), (kind, filled(stride, 0))])).unwrap_err();
         assert!(matches!(error, Error::InvalidArg(message) if message.contains("image commands (kinds 9, 10)")));
+        assert!(buffer.is_empty(), "a rejected decode must leave nothing to submit");
+        assert_eq!(buffer.staged_bytes(), 0);
     }
 }
 

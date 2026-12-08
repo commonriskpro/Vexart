@@ -177,6 +177,8 @@ impl CommandBuffer {
             offset += 8;
 
             if kind == 9 || kind == 10 {
+                // Atomic: a caller that ignores the error must not submit a partial frame.
+                self.clear();
                 return Err(Error::invalid(
                     "paint_dispatch: image commands (kinds 9, 10) are prohibited in geometry paint graph; use composite image layers (vexart_composite_render_image_layer)",
                 ));
