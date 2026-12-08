@@ -366,7 +366,7 @@ fn test_stale_focus_and_hover_are_dropped_when_nodes_go_away() {
     a.in_root(|| on.set(false));
     a.build_only();
     assert_eq!(a.focused(), None);
-    assert!(a.hovered().map_or(true, |h| h == a.frame_root() || a.tree().node(h).is_some()));
+    assert!(a.hovered().is_none_or(|h| h == a.frame_root() || a.tree().node(h).is_some()));
 }
 
 #[test]
