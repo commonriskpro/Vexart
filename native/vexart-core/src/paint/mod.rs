@@ -2,6 +2,7 @@
 // PaintContext with real dispatch: parses graph buffer, batches instances by cmd_kind,
 // uploads vertex buffers, submits render passes. Per design §8, §17.6, task 5a.16.
 
+pub(crate) mod command;
 pub(crate) mod context;
 pub(crate) mod instances;
 pub(crate) mod pipeline_cache;
@@ -13,6 +14,8 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
+
+pub use command::{CommandBuffer, DecodeInfo};
 use crate::types::FrameStats;
 
 /// 2MB base vertex buffer capacity to accommodate a full 4K terminal grid without reallocating.
@@ -20,7 +23,7 @@ pub(crate) const BASE_VERTEX_BUFFER_CAPACITY: usize = 2 * 1024 * 1024;
 /// Number of consecutive idle frames before decayed buffer returns to base capacity.
 pub(crate) const VERTEX_BUFFER_COOLDOWN_FRAMES: u32 = 120;
 /// Byte alignment requirement for vertex buffer slices.
-pub(crate) const VERTEX_BUFFER_ALIGNMENT: usize = 16;
+pub(crate) const VERTEX_BUFFER_ALIGNMENT: usize = command::BATCH_ALIGNMENT;
 /// In-stream hardware scissor command (kind 21). Payload: x, y, w, h: u32 (16 bytes).
 pub(crate) const CMD_SCISSOR_SET: u16 = 21;
 
@@ -31,15 +34,6 @@ pub struct Dispatch {
     /// The graph buffer ended before `cmd_count` commands: the commands that were
     /// complete were drawn, the rest skipped. Not an error, but worth reporting.
     pub truncated: bool,
-}
-
-/// A batch of instances prepared for drawing in a single render pass.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PreparedBatch {
-    pub(crate) kind: u16,
-    pub(crate) instance_count: u32,
-    pub(crate) staging_offset: usize,
-    pub(crate) bytes_len: usize,
 }
 
 /// Holds a GPU texture + view + bind group for one uploaded image.
@@ -90,10 +84,9 @@ pub(crate) struct PaintContext {
     pub(crate) vertex_buffer_idle_frames: u32,
     /// Peak bytes requested during the current frame.
     pub(crate) vertex_buffer_peak_frame_bytes: usize,
-    /// CPU-side staging buffer for packing instance data prior to GPU upload.
-    pub(crate) staging_buffer: Vec<u8>,
-    /// Pooled batch list for dispatching render commands without per-dispatch heap allocation.
-    pub(crate) prepared_batches: Vec<PreparedBatch>,
+    /// Command buffer the byte-graph path (`dispatch`) decodes into, kept across calls so
+    /// it stops allocating once warm.
+    scratch: CommandBuffer,
     /// Pooled GPU buffers for regional readback, eliminating per-frame buffer allocations.
     #[cfg(test)]
     pub(crate) regional_pool: Option<crate::composite::readback::RegionalReadbackPool>,
@@ -346,8 +339,7 @@ impl PaintContext {
             vertex_buffer_offset: 0,
             vertex_buffer_idle_frames: 0,
             vertex_buffer_peak_frame_bytes: 0,
-            staging_buffer: Vec::new(),
-            prepared_batches: Vec::new(),
+            scratch: CommandBuffer::new(),
             #[cfg(test)]
             regional_pool,
             frame: 1,
@@ -429,116 +421,41 @@ impl PaintContext {
         self.vertex_buffer_peak_frame_bytes = 0;
     }
 
-    /// Parse the graph buffer per design §8 and dispatch render commands.
-    /// cmd_kind allocation (§17.6, as deployed across Slice 5a + 5b):
-    ///   Slice 5a (ported pipelines):
+    /// Decode a packed paint graph (`wire` format) into the scratch command buffer and
+    /// draw it onto `target`.
+    ///
+    /// cmd_kind allocation (§17.6, as deployed across Slice 5a + 5b), see `wire::KINDS`:
     ///     0=rect, 1=shape_rect, 2=shape_rect_corners, 3=circle, 4=polygon,
     ///     5=bezier, 6=glow, 7=nebula, 8=starfield, 9=image, 10=image_transform,
-    ///     11=reserved (glyph, DEC-011 — skipped), 12=gradient_linear, 13=gradient_radial
-    ///   Slice 5b (NEW GPU pipelines, DEC-012):
-    ///     14=gradient_conic, 15=backdrop_blur, 16=backdrop_filter, 17=image_mask
-    ///   Phase 2b Slice 4:
-    ///     18=glyph (MSDF text, REQ-2B-203/204)
-    ///   Phase 2b Slice 5:
-    ///     19=self_filter (REQ-2B-402/403/404)
-    ///   Phase 4+:
-    ///     20=shadow (analytic box-shadow)
-    ///     21 = in-stream scissor, 22 = shape_rect with clip-chain emulation
-///   23..=31 reserved for future pipelines (blend, gradient_stroke, etc.)
+    ///     11=reserved (glyph, DEC-011 — skipped), 12=gradient_linear, 13=gradient_radial,
+    ///     14=gradient_conic, 15=backdrop_blur, 16=backdrop_filter, 17=image_mask,
+    ///     18=glyph (MSDF text), 19=self_filter, 20=shadow (analytic box-shadow),
+    ///     21=in-stream scissor, 22=shape_rect with clip-chain emulation;
+    ///     23..=31 reserved for future pipelines.
     ///
-    /// Phase 2b: `target` is resolved from the TargetRegistry.
-    /// If target=0, falls back to the PaintContext default offscreen texture.
+    /// If target=0 (or unknown), falls back to the PaintContext default offscreen texture.
     pub(crate) fn dispatch(&mut self, target: u64, graph: &[u8]) -> Result<Dispatch> {
         let t_start = Instant::now();
-
-        if graph.is_empty() {
-            return Ok(Dispatch::default());
-        }
-
-        // Step 1: Parse §8 GraphHeader.
-        let header = match crate::wire::parse_header(graph) {
-            Ok(h) => h,
-            Err(reason) => return Err(Error::invalid(format!("paint_dispatch: {reason}"))),
-        };
-
-        if header.cmd_count == 0 {
-            return Ok(Dispatch::default());
-        }
-
-        // Step 2: Iterate commands and stage into staging_buffer.
-        // Per-command prefix (8 bytes): u16 cmd_kind | u16 flags | u32 payload_bytes
-        let mut offset = 16usize; // skip header
-        let body_end = 16 + header.payload_bytes as usize;
-
-        self.staging_buffer.clear();
-        self.prepared_batches.clear();
-
-        let mut truncated = false;
-        for _ in 0..header.cmd_count {
-            if offset + 8 > graph.len() {
-                truncated = true;
-                break;
+        // The scratch buffer is moved out so `submit` can borrow `self` mutably; its
+        // allocations come back with it.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = scratch.decode(graph).and_then(|info| {
+            let mut stats = self.submit(target, &scratch)?;
+            if !scratch.is_empty() {
+                stats.cpu_time_us = t_start.elapsed().as_micros() as u64;
             }
-            let cmd_kind = u16::from_le_bytes([graph[offset], graph[offset + 1]]);
-            let payload_bytes = u32::from_le_bytes([
-                graph[offset + 4],
-                graph[offset + 5],
-                graph[offset + 6],
-                graph[offset + 7],
-            ]) as usize;
-            offset += 8;
+            Ok(Dispatch { stats, truncated: info.truncated })
+        });
+        self.scratch = scratch;
+        result
+    }
 
-            if cmd_kind == 9 || cmd_kind == 10 {
-                return Err(Error::invalid(
-                    "paint_dispatch: image commands (kinds 9, 10) are prohibited in geometry paint graph; use composite image layers (vexart_composite_render_image_layer)",
-                ));
-            }
-
-            let payload_end = offset + payload_bytes;
-            if payload_end > graph.len() || payload_end > body_end {
-                truncated = true;
-                break;
-            }
-            let payload = &graph[offset..payload_end];
-            offset = payload_end;
-
-            // cmd_kind 11 is the legacy glyph slot (unused); 22+ are future — silently skip.
-            if cmd_kind == 11 || cmd_kind > 22 {
-                continue;
-            }
-            if payload.is_empty() {
-                continue;
-            }
-            let instance_stride = instance_stride_for_kind(cmd_kind);
-            if instance_stride == 0 {
-                continue;
-            }
-            let instance_count = (payload.len() / instance_stride) as u32;
-            if instance_count == 0 {
-                continue;
-            }
-
-            // Align staging buffer to 16 bytes for each batch
-            let unaligned = self.staging_buffer.len();
-            let aligned = (unaligned + (VERTEX_BUFFER_ALIGNMENT - 1)) & !(VERTEX_BUFFER_ALIGNMENT - 1);
-            if aligned > unaligned {
-                self.staging_buffer.resize(aligned, 0);
-            }
-            let staging_offset = self.staging_buffer.len();
-            self.staging_buffer.extend_from_slice(payload);
-            self.prepared_batches.push(PreparedBatch {
-                kind: cmd_kind,
-                instance_count,
-                staging_offset,
-                bytes_len: payload.len(),
-            });
-        }
-
-        if self.prepared_batches.is_empty() {
-            return Ok(Dispatch {
-                stats: FrameStats::default(),
-                truncated,
-            });
+    /// Draw a command buffer onto `target`: upload its staged instances to the vertex
+    /// buffer and record one render pass (or continue the target's active layer pass).
+    pub(crate) fn submit(&mut self, target: u64, commands: &CommandBuffer) -> Result<FrameStats> {
+        let t_start = Instant::now();
+        if commands.is_empty() {
+            return Ok(FrameStats::default());
         }
 
         // Step 3: Resolve the render target view.
@@ -585,14 +502,23 @@ impl PaintContext {
         let t_gpu_start = Instant::now();
 
         // Step 4: Allocate vertex space & upload staging buffer in a single copy
-        let base_offset = self.alloc_vertex_space(self.staging_buffer.len());
+        let base_offset = self.alloc_vertex_space(commands.staging().len());
         self.wgpu.queue.write_buffer(
             &self.vertex_buffer,
             base_offset as u64,
-            &self.staging_buffer,
+            commands.staging(),
         );
 
         // Step 5: Execute with a single render pass and pipeline switching
+        let draw = BatchDraw {
+            commands,
+            pipelines: &self.wgpu.pipelines,
+            fallback: &self.fallback_bind_group,
+            vertex_buffer: &self.vertex_buffer,
+            base_offset,
+            target_scissor,
+            target_dims,
+        };
         if use_active_encoder {
             let rec_ptr: *mut crate::composite::target::TargetRecord =
                 match self.targets.get_mut(target) {
@@ -646,62 +572,11 @@ impl PaintContext {
                 layer.pass = Some(raw_pass.forget_lifetime());
             }
 
-            let pass = layer.pass.as_mut().unwrap();
-
-            let mut current_can_draw = match resolve_scissor(None, target_scissor, target_dims.0, target_dims.1) {
-                Some([sx, sy, sw, sh]) => {
-                    pass.set_scissor_rect(sx, sy, sw, sh);
-                    true
-                }
-                None => false,
-            };
-
-            let mut active_kind: Option<u16> = None;
-            for b in &self.prepared_batches {
-                if b.kind == CMD_SCISSOR_SET {
-                    for i in 0..b.instance_count {
-                        let off = b.staging_offset + (i as usize * 16);
-                        let sx = u32::from_le_bytes(self.staging_buffer[off..off + 4].try_into().unwrap());
-                        let sy = u32::from_le_bytes(self.staging_buffer[off + 4..off + 8].try_into().unwrap());
-                        let sw = u32::from_le_bytes(self.staging_buffer[off + 8..off + 12].try_into().unwrap());
-                        let sh = u32::from_le_bytes(self.staging_buffer[off + 12..off + 16].try_into().unwrap());
-                        match resolve_scissor(Some([sx, sy, sw, sh]), target_scissor, target_dims.0, target_dims.1) {
-                            Some([rx, ry, rw, rh]) => {
-                                pass.set_scissor_rect(rx, ry, rw, rh);
-                                current_can_draw = true;
-                            }
-                            None => {
-                                current_can_draw = false;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if !current_can_draw {
-                    continue;
-                }
-
-                if active_kind != Some(b.kind) {
-                    let pipeline = pipeline_for_kind(b.kind, &self.wgpu.pipelines);
-                    pass.set_pipeline(pipeline);
-                    if needs_fallback_bind_group(b.kind) {
-                        pass.set_bind_group(0, &self.fallback_bind_group, &[]);
-                    }
-                    active_kind = Some(b.kind);
-                }
-                let start = (base_offset + b.staging_offset) as u64;
-                let end = start + b.bytes_len as u64;
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(start..end));
-                pass.draw(0..6, 0..b.instance_count);
+            // The pass stays open for subsequent dispatches: it is not dropped, and the
+            // frame is neither submitted nor completed here — that happens in `end_layer`.
+            if let Some(pass) = layer.pass.as_mut() {
+                draw.record(pass);
             }
-
-            // Restore scissor baseline at end of dispatch
-            if let Some([sx, sy, sw, sh]) = resolve_scissor(None, target_scissor, target_dims.0, target_dims.1) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-            }
-            // Do NOT drop the pass! It stays open for subsequent dispatches.
-            // Do NOT submit or complete frame here — happens in target_end_layer.
         } else {
             let render_view: &wgpu::TextureView = unsafe { &*render_view_ptr };
             let mut encoder =
@@ -727,54 +602,7 @@ impl PaintContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-
-            let mut current_can_draw = match resolve_scissor(None, target_scissor, target_dims.0, target_dims.1) {
-                Some([sx, sy, sw, sh]) => {
-                    pass.set_scissor_rect(sx, sy, sw, sh);
-                    true
-                }
-                None => false,
-            };
-
-            let mut active_kind: Option<u16> = None;
-            for b in &self.prepared_batches {
-                if b.kind == CMD_SCISSOR_SET {
-                    for i in 0..b.instance_count {
-                        let off = b.staging_offset + (i as usize * 16);
-                        let sx = u32::from_le_bytes(self.staging_buffer[off..off + 4].try_into().unwrap());
-                        let sy = u32::from_le_bytes(self.staging_buffer[off + 4..off + 8].try_into().unwrap());
-                        let sw = u32::from_le_bytes(self.staging_buffer[off + 8..off + 12].try_into().unwrap());
-                        let sh = u32::from_le_bytes(self.staging_buffer[off + 12..off + 16].try_into().unwrap());
-                        match resolve_scissor(Some([sx, sy, sw, sh]), target_scissor, target_dims.0, target_dims.1) {
-                            Some([rx, ry, rw, rh]) => {
-                                pass.set_scissor_rect(rx, ry, rw, rh);
-                                current_can_draw = true;
-                            }
-                            None => {
-                                current_can_draw = false;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if !current_can_draw {
-                    continue;
-                }
-
-                if active_kind != Some(b.kind) {
-                    let pipeline = pipeline_for_kind(b.kind, &self.wgpu.pipelines);
-                    pass.set_pipeline(pipeline);
-                    if needs_fallback_bind_group(b.kind) {
-                        pass.set_bind_group(0, &self.fallback_bind_group, &[]);
-                    }
-                    active_kind = Some(b.kind);
-                }
-                let start = (base_offset + b.staging_offset) as u64;
-                let end = start + b.bytes_len as u64;
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(start..end));
-                pass.draw(0..6, 0..b.instance_count);
-            }
+            draw.record(&mut pass);
             drop(pass);
 
             let cmd = encoder.finish();
@@ -786,26 +614,88 @@ impl PaintContext {
         let cpu_us = t_start.elapsed().as_micros() as u64;
 
         // Step 6: Report stats.
-        let total_prims: u32 = self
-            .prepared_batches
+        let (primitives, draw_calls) = commands
+            .batches()
             .iter()
             .filter(|b| b.kind != CMD_SCISSOR_SET)
-            .map(|b| b.instance_count)
-            .sum();
-        let draw_calls: u32 = self
-            .prepared_batches
-            .iter()
-            .filter(|b| b.kind != CMD_SCISSOR_SET)
-            .count() as u32;
-        Ok(Dispatch {
-            stats: FrameStats {
-                draw_calls,
-                primitives: total_prims,
-                gpu_time_us: gpu_us,
-                cpu_time_us: cpu_us,
-            },
-            truncated,
+            .fold((0u32, 0u32), |(prims, calls), b| (prims + b.count, calls + 1));
+        Ok(FrameStats {
+            draw_calls,
+            primitives,
+            gpu_time_us: gpu_us,
+            cpu_time_us: cpu_us,
         })
+    }
+}
+
+/// Everything the draw loop reads, borrowed from the paint context so the render pass
+/// (which borrows a target's encoder mutably) can run while these stay shared.
+struct BatchDraw<'a> {
+    commands: &'a CommandBuffer,
+    pipelines: &'a pipelines::PipelineRegistry,
+    fallback: &'a wgpu::BindGroup,
+    vertex_buffer: &'a wgpu::Buffer,
+    /// Where this command buffer's staging bytes start in `vertex_buffer`.
+    base_offset: usize,
+    target_scissor: Option<[u32; 4]>,
+    target_dims: (u32, u32),
+}
+
+impl BatchDraw<'_> {
+    /// Record every batch into `pass`: in-stream scissors update the scissor rect (a
+    /// scissor that clips everything away stops drawing until the next one), the rest
+    /// switch pipeline when the kind changes and draw their slice of the vertex buffer.
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let (width, height) = self.target_dims;
+        let mut can_draw = match resolve_scissor(None, self.target_scissor, width, height) {
+            Some([sx, sy, sw, sh]) => {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                true
+            }
+            None => false,
+        };
+
+        let staging = self.commands.staging();
+        let mut active_kind: Option<u16> = None;
+        for b in self.commands.batches() {
+            if b.kind == CMD_SCISSOR_SET {
+                for i in 0..b.count as usize {
+                    let off = b.offset + i * 16;
+                    let word = |at: usize| {
+                        u32::from_le_bytes([staging[at], staging[at + 1], staging[at + 2], staging[at + 3]])
+                    };
+                    let requested = [word(off), word(off + 4), word(off + 8), word(off + 12)];
+                    match resolve_scissor(Some(requested), self.target_scissor, width, height) {
+                        Some([rx, ry, rw, rh]) => {
+                            pass.set_scissor_rect(rx, ry, rw, rh);
+                            can_draw = true;
+                        }
+                        None => can_draw = false,
+                    }
+                }
+                continue;
+            }
+
+            if !can_draw {
+                continue;
+            }
+
+            if active_kind != Some(b.kind) {
+                pass.set_pipeline(pipeline_for_kind(b.kind, self.pipelines));
+                if needs_fallback_bind_group(b.kind) {
+                    pass.set_bind_group(0, self.fallback, &[]);
+                }
+                active_kind = Some(b.kind);
+            }
+            let start = (self.base_offset + b.offset) as u64;
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(start..start + b.len as u64));
+            pass.draw(0..6, 0..b.count);
+        }
+
+        // Restore the scissor baseline at the end of the dispatch.
+        if let Some([sx, sy, sw, sh]) = resolve_scissor(None, self.target_scissor, width, height) {
+            pass.set_scissor_rect(sx, sy, sw, sh);
+        }
     }
 }
 
@@ -850,43 +740,6 @@ fn resolve_scissor(
 #[inline]
 fn needs_fallback_bind_group(kind: u16) -> bool {
     matches!(kind, 15..=17)
-}
-
-/// Return the byte stride of one instance for the given cmd_kind.
-/// Returns 0 for unsupported / reserved kinds.
-fn instance_stride_for_kind(kind: u16) -> usize {
-    use instances::*;
-    use std::mem::size_of;
-    match kind {
-        // Slice 5a — ported pipelines
-        0 => size_of::<BridgeRectInstance>(),
-        1 => size_of::<BridgeShapeRectInstance>(),
-        2 => size_of::<BridgeShapeRectCornersInstance>(),
-        3 => size_of::<BridgeCircleInstance>(),
-        4 => size_of::<BridgePolygonInstance>(),
-        5 => size_of::<BridgeBezierInstance>(),
-        6 => size_of::<BridgeGlowInstance>(),
-        9 => size_of::<BridgeImageInstance>(),
-        10 => size_of::<BridgeImageTransformInstance>(),
-        12 => size_of::<BridgeLinearGradientInstance>(),
-        13 => size_of::<BridgeRadialGradientInstance>(),
-        // Slice 5b — NEW GPU pipelines (DEC-012)
-        14 => size_of::<ConicGradientInstance>(),
-        15 => size_of::<BackdropBlurInstance>(),
-        16 => size_of::<BackdropFilterInstance>(),
-        17 => size_of::<ImageMaskInstance>(),
-        // Phase 2b Slice 4 — MSDF glyph pipeline
-        18 => size_of::<MsdfGlyphInstance>(),
-        // Phase 2b Slice 5 — self-filter pipeline
-        19 => size_of::<SelfFilterInstance>(),
-        // Phase 4+ — analytic box-shadow pipeline
-        20 => size_of::<BridgeShadowInstance>(),
-        // In-stream scissor command (x, y, w, h: u32)
-        21 => 16,
-        // shape_rect with clip-chain emulation (same instance layout as kind 1)
-        22 => size_of::<BridgeShapeRectInstance>(),
-        _ => 0,
-    }
 }
 
 /// Return a reference to the pipeline for the given cmd_kind.

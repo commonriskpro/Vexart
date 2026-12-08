@@ -28,7 +28,7 @@ pub use context::{
 pub use error::{Error, Result};
 pub use font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};
 pub use kitty::writer::Sink;
-pub use paint::Dispatch;
+pub use paint::{CommandBuffer, DecodeInfo, Dispatch};
 pub use types::{FrameStats, NativePresentationStats};
 
 /// Feature-gated surface so the crate's own benches can reach encoder internals.

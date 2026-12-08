@@ -546,13 +546,13 @@ fn test_persistent_render_pass_across_layer_dispatches() {
 #[test]
 fn test_pruned_nebula_and_starfield_stride() {
     // Kinds 7 (nebula) and 8 (starfield) have been pruned and must return stride 0.
-    assert_eq!(instance_stride_for_kind(7), 0);
-    assert_eq!(instance_stride_for_kind(8), 0);
+    assert_eq!(crate::wire::stride_of(7), 0);
+    assert_eq!(crate::wire::stride_of(8), 0);
 }
 
 #[test]
 fn test_instream_scissor_stride() {
-    assert_eq!(instance_stride_for_kind(CMD_SCISSOR_SET), 16);
+    assert_eq!(crate::wire::stride_of(CMD_SCISSOR_SET), 16);
 }
 
 #[test]
