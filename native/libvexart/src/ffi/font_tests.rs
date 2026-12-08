@@ -1,14 +1,17 @@
-// Regression tests for font-system lock ownership (audit finding N1).
+// Regression tests for font-system lock ownership (audit finding N1), through the C ABI.
 //
 // Text containing a codepoint missing from the primary face (CJK, emoji) used
-// to self-deadlock: the FFI entry points held SHARED_FONT_SYSTEM while layout
+// to self-deadlock: the FFI entry points held the font system while layout
 // re-locked it for fallback-face lookups. Each test runs on a worker thread
 // with a watchdog so a regression fails instead of hanging the test binary.
 // Assertions hold whether or not the machine has a fallback face for the glyph.
+// The same paths are covered below the ABI in `vexart-core`'s `context::font_tests`.
 
 use super::*;
 use crate::ffi::paint::vexart_font_render_batch;
-use crate::ffi::panic::ERR_GPU_DEVICE_LOST;
+use crate::ffi::panic::{ERR_GPU_DEVICE_LOST, OK};
+use crate::lock_or_recover;
+use vexart_core::{FrameStats, LayoutMetrics};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -20,7 +23,7 @@ fn run_with_watchdog<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
         let _ = tx.send(f());
     });
     rx.recv_timeout(Duration::from_secs(60))
-        .expect("font call did not return: SHARED_FONT_SYSTEM self-deadlock")
+        .expect("font call did not return: font system self-deadlock")
 }
 
 fn build_batch(text: &str) -> Vec<u8> {
@@ -48,32 +51,9 @@ fn build_batch(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn test_layout_text_with_missing_glyphs_under_font_system_lock() {
-    // Same ownership shape as the FFI entry points: the caller holds the lock
-    // and lends the guard to layout.
-    let layout = run_with_watchdog(|| {
-        let mut system = lock_or_recover(&SHARED_FONT_SYSTEM);
-        let resolved = system.query_face(&["sans-serif"], 400, false)?;
-        Some(font::layout::layout_text(
-            &mut system,
-            MIXED_TEXT,
-            &resolved.data,
-            resolved.face_index,
-            16.0,
-            20.0,
-            0.0,
-        ))
-    });
-    let Some(layout) = layout else { return };
-    assert_eq!(layout.lines.len(), 1);
-    assert_eq!(layout.lines[0].text, MIXED_TEXT);
-    assert!(layout.lines[0].width.is_finite() && layout.lines[0].width > 0.0);
-}
-
-#[test]
 fn test_layout_measure_ffi_with_missing_glyphs() {
     let (rc, metrics) = run_with_watchdog(|| {
-        let mut metrics = font::layout::LayoutMetrics::default();
+        let mut metrics = LayoutMetrics::default();
         let fam = b"sans-serif";
         let rc = unsafe {
             vexart_font_layout_measure(
@@ -192,16 +172,17 @@ fn test_render_text_forwards_italic_to_fallback_lookup() {
             return;
         }
         assert_eq!(rc, OK);
-        let system = lock_or_recover(&SHARED_FONT_SYSTEM);
-        assert!(
-            system.fallback_entry(MISSING, weight, italic).is_some(),
-            "render_text must request fallback with italic={italic}"
-        );
-        assert!(
-            system.fallback_entry(MISSING, weight, !italic).is_none(),
-            "render_text must not request fallback with italic={}",
-            !italic
-        );
+        with_context(|ctx| {
+            assert!(
+                ctx.cached_fallback_face(MISSING, weight, italic).is_some(),
+                "render_text must request fallback with italic={italic}"
+            );
+            assert!(
+                ctx.cached_fallback_face(MISSING, weight, !italic).is_none(),
+                "render_text must not request fallback with italic={}",
+                !italic
+            );
+        });
     }
 }
 
@@ -219,8 +200,7 @@ fn test_render_text_and_batch_resolve_same_fallback_face() {
         }
         assert_eq!(rc, OK);
         // The face render_text itself resolved, as recorded by its own request.
-        let via_text = lock_or_recover(&SHARED_FONT_SYSTEM)
-            .fallback_entry(MISSING, weight, italic)
+        let via_text = with_context(|ctx| ctx.cached_fallback_face(MISSING, weight, italic))
             .expect("render_text must record a fallback lookup for its italic flag");
 
         // Fresh weight for the batch so its own request is what populates the cache.
@@ -230,23 +210,11 @@ fn test_render_text_and_batch_resolve_same_fallback_face() {
             move || render_batch_with(&text, bw, flags)
         });
         assert_eq!(rc, OK);
-        let system = lock_or_recover(&SHARED_FONT_SYSTEM);
-        assert!(system.fallback_entry(MISSING, bw, !italic).is_none());
-        let via_batch = system
-            .fallback_entry(MISSING, bw, italic)
-            .expect("batch must record a fallback lookup for its italic flag");
+        let (opposite, via_batch) = with_context(|ctx| {
+            (ctx.cached_fallback_face(MISSING, bw, !italic), ctx.cached_fallback_face(MISSING, bw, italic))
+        });
+        assert!(opposite.is_none());
+        let via_batch = via_batch.expect("batch must record a fallback lookup for its italic flag");
         assert_eq!(via_text, via_batch, "same (char, italic) must pick the same face");
     }
-}
-
-#[test]
-fn test_italic_fallback_requires_italic_face() {
-    let mut system = lock_or_recover(&SHARED_FONT_SYSTEM);
-    // 'A' exists in italic faces on every desktop OS; when one is installed the
-    // italic request must resolve to an italic face.
-    let Some(face) = system.find_face_for_codepoint('A', 400, true) else {
-        return;
-    };
-    let resolved = face.parse().expect("parse");
-    assert!(resolved.is_italic(), "italic fallback resolved an upright face");
 }

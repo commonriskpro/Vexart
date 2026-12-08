@@ -1,11 +1,25 @@
 // native/libvexart/src/ffi/composite.rs
 // Composite target management, layer operations, image filtering, and readback FFI exports.
 
-use crate::composite;
-use crate::ffi::panic::{ERR_GPU_DEVICE_LOST, ERR_INVALID_ARG, ERR_INVALID_HANDLE};
+use vexart_core::wire::{BridgeImageTransformInstance, BridgeLayerBatchItem};
+use vexart_core::{FrameStats, ImageId, TargetId};
+use crate::ffi::panic::{ERR_INVALID_ARG, OK};
+use crate::ffi::{fail, status, with_context};
 use crate::ffi_guard;
-use crate::paint;
-use crate::types::FrameStats;
+
+/// Write the new image handle to `out` on success and map the result to a status.
+///
+/// # Safety
+/// `out` must be valid for writes.
+unsafe fn emit_image(out: *mut u64, result: vexart_core::Result<ImageId>) -> i32 {
+    match result {
+        Ok(image) => {
+            *out = image.raw();
+            OK
+        }
+        Err(error) => fail(error),
+    }
+}
 
 /// Create an offscreen RGBA8 render target. Returns handle in `*out_target`.
 /// (REQ-2B-001)
@@ -23,12 +37,13 @@ pub unsafe extern "C" fn vexart_composite_target_create(
         if out_target.is_null() {
             return ERR_INVALID_ARG;
         }
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_create(pctx, width, height, out_target)
+        match with_context(|ctx| ctx.create_target(width, height)) {
+            Ok(target) => {
+                *out_target = target.raw();
+                OK
+            }
+            Err(error) => fail(error),
+        }
     })
 }
 
@@ -36,14 +51,7 @@ pub unsafe extern "C" fn vexart_composite_target_create(
 /// (REQ-2B-001)
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_destroy(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_destroy(pctx, target)
-    })
+    ffi_guard!({ status(with_context(|ctx| ctx.destroy_target(TargetId(target)))) })
 }
 
 /// Drop every texture held by the texture pool.
@@ -55,15 +63,7 @@ pub extern "C" fn vexart_composite_target_destroy(_ctx: u64, target: u64) -> i32
 /// it is going to release.
 #[no_mangle]
 pub extern "C" fn vexart_composite_pool_clear(_ctx: u64) -> i32 {
-    ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        pctx.texture_pool.clear();
-        crate::ffi::panic::OK
-    })
+    ffi_guard!({ status(with_context(|ctx| ctx.clear_texture_pool())) })
 }
 
 /// Begin a render layer on the target. `load_mode=0` clears to `clear_rgba`.
@@ -76,12 +76,7 @@ pub extern "C" fn vexart_composite_target_begin_layer(
     clear_rgba: u32,
 ) -> i32 {
     ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_begin_layer(pctx, target, load_mode, clear_rgba)
+        status(with_context(|ctx| ctx.begin_layer(TargetId(target), load_mode, clear_rgba)))
     })
 }
 
@@ -89,14 +84,7 @@ pub extern "C" fn vexart_composite_target_begin_layer(
 /// (REQ-2B-002)
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_end_layer(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_end_layer(pctx, target)
-    })
+    ffi_guard!({ status(with_context(|ctx| ctx.end_layer(TargetId(target)))) })
 }
 
 /// Set hardware scissor rectangle on an offscreen render target.
@@ -110,26 +98,14 @@ pub extern "C" fn vexart_composite_target_set_scissor(
     height: u32,
 ) -> i32 {
     ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_set_scissor(pctx, target, x, y, width, height)
+        status(with_context(|ctx| ctx.set_scissor(TargetId(target), x, y, width, height)))
     })
 }
 
 /// Reset/clear hardware scissor rectangle on an offscreen render target.
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_reset_scissor(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::target_reset_scissor(pctx, target)
-    })
+    ffi_guard!({ status(with_context(|ctx| ctx.reset_scissor(TargetId(target)))) })
 }
 
 /// Composite an image onto a target at (x,y,w,h) with the given z-order.
@@ -147,12 +123,9 @@ pub extern "C" fn vexart_composite_render_image_layer(
     clear_rgba: u32,
 ) -> i32 {
     ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::composite_render_image_layer(pctx, target, image, x, y, w, h, z, clear_rgba)
+        status(with_context(|ctx| {
+            ctx.render_image_layer(TargetId(target), ImageId(image), x, y, w, h, z, clear_rgba)
+        }))
     })
 }
 
@@ -174,14 +147,11 @@ pub unsafe extern "C" fn vexart_composite_render_image_transform_layer(
         }
         let params = std::slice::from_raw_parts(
             params_ptr,
-            std::mem::size_of::<paint::instances::BridgeImageTransformInstance>(),
+            std::mem::size_of::<BridgeImageTransformInstance>(),
         );
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::composite_render_image_transform_layer(pctx, target, image, params, clear_rgba)
+        status(with_context(|ctx| {
+            ctx.render_image_transform_layer(TargetId(target), ImageId(image), params, clear_rgba)
+        }))
     })
 }
 
@@ -203,14 +173,11 @@ pub unsafe extern "C" fn vexart_composite_update_uniform(
         }
         let params = std::slice::from_raw_parts(
             params_ptr,
-            std::mem::size_of::<paint::instances::BridgeImageTransformInstance>(),
+            std::mem::size_of::<BridgeImageTransformInstance>(),
         );
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::composite_update_uniform(pctx, target, source_target, params, clear_rgba)
+        status(with_context(|ctx| {
+            ctx.update_uniform(TargetId(target), TargetId(source_target), params, clear_rgba)
+        }))
     })
 }
 
@@ -228,22 +195,14 @@ pub unsafe extern "C" fn vexart_composite_layers_batch(
 ) -> i32 {
     ffi_guard!({
         if count == 0 {
-            return crate::ffi::panic::OK;
+            return OK;
         }
         if items_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let items: &[crate::composite::image_layer::BridgeLayerBatchItem] =
-            std::slice::from_raw_parts(
-                items_ptr as *const crate::composite::image_layer::BridgeLayerBatchItem,
-                count as usize,
-            );
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::composite_layers_batch(pctx, target, items)
+        let items: &[BridgeLayerBatchItem] =
+            std::slice::from_raw_parts(items_ptr as *const BridgeLayerBatchItem, count as usize);
+        status(with_context(|ctx| ctx.composite_layers(TargetId(target), items)))
     })
 }
 
@@ -266,26 +225,10 @@ pub unsafe extern "C" fn vexart_composite_copy_region_to_image(
         if out_image.is_null() {
             return ERR_INVALID_ARG;
         }
-        if target == 0 || w == 0 || h == 0 {
-            return ERR_INVALID_ARG;
-        }
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        let (tw, th) = match pctx.targets.get(target) {
-            Some(r) => (r.width, r.height),
-            None => return ERR_INVALID_HANDLE,
-        };
-        let cx = x.min(tw);
-        let cy = y.min(th);
-        let cw = w.min(tw.saturating_sub(cx));
-        let ch = h.min(th.saturating_sub(cy));
-        if cw == 0 || ch == 0 {
-            return ERR_INVALID_ARG;
-        }
-        composite::copy_region_to_image(pctx, target, x, y, w, h, out_image)
+        emit_image(
+            out_image,
+            with_context(|ctx| ctx.copy_region_to_image(TargetId(target), x, y, w, h)),
+        )
     })
 }
 
@@ -310,51 +253,12 @@ pub unsafe extern "C" fn vexart_composite_image_filter_backdrop(
         if params_ptr.is_null() || params_len < 32 {
             return ERR_INVALID_ARG;
         }
-        let params: &[f32] = std::slice::from_raw_parts(params_ptr as *const f32, 8);
-        let blur_raw = params[0];
-        let brightness_raw = params[1];
-        let contrast_raw = params[2];
-        let saturate_raw = params[3];
-        let grayscale_raw = params[4];
-        let invert_raw = params[5];
-        let sepia_raw = params[6];
-        let hue_rotate_deg_raw = params[7];
-
-        let blur = if blur_raw.is_nan() { 0.0 } else { blur_raw.max(0.0) };
-        let brightness = if brightness_raw.is_nan() { 100.0 } else { brightness_raw };
-        let contrast = if contrast_raw.is_nan() { 100.0 } else { contrast_raw };
-        let saturate = if saturate_raw.is_nan() { 100.0 } else { saturate_raw };
-        let grayscale = if grayscale_raw.is_nan() { 0.0 } else { grayscale_raw };
-        let invert = if invert_raw.is_nan() { 0.0 } else { invert_raw };
-        let sepia = if sepia_raw.is_nan() { 0.0 } else { sepia_raw };
-        let hue_rotate_deg = if hue_rotate_deg_raw.is_nan() { 0.0 } else { hue_rotate_deg_raw };
-
-        let has_blur = blur > 0.0;
-        let has_color = (brightness - 100.0).abs() > f32::EPSILON
-            || (contrast - 100.0).abs() > f32::EPSILON
-            || (saturate - 100.0).abs() > f32::EPSILON
-            || grayscale.abs() > f32::EPSILON
-            || invert.abs() > f32::EPSILON
-            || sepia.abs() > f32::EPSILON
-            || hue_rotate_deg.abs() > f32::EPSILON;
-
-        let passes: u64 = match (has_blur, has_color) {
-            (true, true) => 3,
-            (true, false) => 2,
-            (false, true) => 1,
-            (false, false) => {
-                *out_image = 0;
-                return ERR_INVALID_ARG;
-            }
-        };
-        let _ = passes;
-
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::image_filter_backdrop(pctx, image, params_ptr, params_len, out_image)
+        let params: [f32; 8] = std::ptr::read_unaligned(params_ptr as *const [f32; 8]);
+        let result = with_context(|ctx| ctx.filter_backdrop(ImageId(image), &params));
+        if result.is_err() {
+            *out_image = 0;
+        }
+        emit_image(out_image, result)
     })
 }
 
@@ -375,12 +279,11 @@ pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect(
         if out_image.is_null() || rect_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::image_mask_rounded_rect(pctx, image, rect_ptr, out_image)
+        let rect: [f32; 6] = std::ptr::read_unaligned(rect_ptr as *const [f32; 6]);
+        emit_image(
+            out_image,
+            with_context(|ctx| ctx.mask_rounded_rect(ImageId(image), &rect)),
+        )
     })
 }
 
@@ -402,12 +305,11 @@ pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect_region(
         if out_image.is_null() || rect_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::image_mask_rounded_rect_region(pctx, image, rect_ptr, out_image)
+        let rect: [f32; 10] = std::ptr::read_unaligned(rect_ptr as *const [f32; 10]);
+        emit_image(
+            out_image,
+            with_context(|ctx| ctx.mask_rounded_rect_region(ImageId(image), &rect)),
+        )
     })
 }
 
@@ -424,12 +326,19 @@ pub unsafe extern "C" fn vexart_composite_readback_rgba(
     stats_out: *mut FrameStats,
 ) -> i32 {
     ffi_guard!({
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::readback_rgba(pctx, target, dst, dst_cap, stats_out)
+        if target == 0 || dst.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let dst = std::slice::from_raw_parts_mut(dst, dst_cap as usize);
+        match with_context(|ctx| ctx.readback_rgba(TargetId(target), dst)) {
+            Ok(stats) => {
+                if !stats_out.is_null() {
+                    *stats_out = stats;
+                }
+                OK
+            }
+            Err(error) => fail(error),
+        }
     })
 }
 
@@ -450,12 +359,9 @@ pub unsafe extern "C" fn vexart_composite_render_clipped_region(
             return ERR_INVALID_ARG;
         }
         let params = std::ptr::read_unaligned(params_ptr as *const [u32; 6]);
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        composite::composite_render_clipped_region(pctx, dest, src, &params)
+        status(with_context(|ctx| {
+            ctx.render_clipped_region(TargetId(dest), TargetId(src), &params)
+        }))
     })
 }
 
@@ -471,12 +377,12 @@ pub unsafe extern "C" fn vexart_composite_clip_emulation_selftest(_ctx: u64, out
         if out_exact.is_null() {
             return ERR_INVALID_ARG;
         }
-        let mut guard = crate::get_or_init_paint();
-        let pctx = match guard.as_mut() {
-            Some(c) => c,
-            None => return ERR_GPU_DEVICE_LOST,
-        };
-        *out_exact = u32::from(composite::clip_chain_emulation_exact(pctx));
-        crate::ffi::panic::OK
+        match with_context(|ctx| ctx.clip_emulation_exact()) {
+            Ok(exact) => {
+                *out_exact = u32::from(exact);
+                OK
+            }
+            Err(error) => fail(error),
+        }
     })
 }

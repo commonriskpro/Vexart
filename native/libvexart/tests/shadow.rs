@@ -3,9 +3,9 @@
 
 #![cfg(feature = "gpu-tests")]
 
-use vexart::ffi::buffer::{GRAPH_MAGIC, GRAPH_VERSION};
+use vexart_core::wire::{GRAPH_MAGIC, GRAPH_VERSION};
 use vexart::ffi::panic::OK;
-use vexart::paint::instances::BridgeShadowInstance;
+use vexart_core::wire::BridgeShadowInstance;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;

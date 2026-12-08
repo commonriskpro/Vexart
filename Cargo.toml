@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-  "native/libvexart",
+  "native/vexart-core", # the engine (rlib)
+  "native/libvexart",   # the C ABI over it (cdylib -> libvexart.{dylib,so})
 ]
 # wgpu-canvas-bridge deleted in Phase 2b Slice 2 (bridge-deletion task 2.3).
 # All compositing now routes through libvexart vexart_composite_* FFI.

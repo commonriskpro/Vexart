@@ -4,7 +4,7 @@
 #![cfg(feature = "gpu-tests")]
 
 use vexart::ffi::panic::OK;
-use vexart::paint::instances::BridgeImageTransformInstance;
+use vexart_core::wire::BridgeImageTransformInstance;
 
 const WIDTH: u32 = 4;
 const HEIGHT: u32 = 4;

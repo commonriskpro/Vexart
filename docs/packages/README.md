@@ -45,7 +45,7 @@ Vexart strictly separates presentation, interaction behavior, visual theming, la
 └────────────────────────────────────┬────────────────────────────────────┘
                                      │ bun:ffi (binary command buffers, max 8 args)
 ┌────────────────────────────────────▼────────────────────────────────────┐
-│  Native Runtime Boundary (native/libvexart — Rust / WGPU 29.0.1)        │
+│  Native Runtime Boundary (native/libvexart over vexart-core — Rust / WGPU 29.0.1)        │
 │  - Headless WGPU device in SHARED_PAINT with 21 render pipelines        │
 │  - 2MB base vertex buffer with peak tracking & 120-frame decay cooldown │
 │  - 50 C FFI exports (#[no_mangle] extern "C" fn vexart_*)               │
@@ -94,7 +94,8 @@ The image-retain and owned-SHM bridge symbols require rebuilding `libvexart` tog
 | `packages/internal-flexily` | `flexily` | Vendored zero-dependency Yoga-compatible Flexbox and CSS Grid layout engine written in pure TypeScript/JavaScript. | Internal |
 | `packages/internal-devtools`| `@vexart/internal-devtools`| Model Context Protocol (MCP) server providing 11 automated tools for AI agent and test harness interaction via Kitty. | Internal |
 | `packages/internal-atlas-gen` | `@vexart/internal-atlas-gen` | Offline utility generator converting TTF fonts into 1024×1024 MSDF pre-baked atlas PNGs and glyph metrics JSON. | Internal |
-| `native/libvexart` | `libvexart` | Rust native `cdylib` compiling WGPU 29.0.1 rendering pipelines, composite targets, MSDF font engine, and Kitty transports. | Active |
+| `native/vexart-core` | `vexart-core` | Rust engine `rlib`: WGPU 29.0.1 rendering pipelines, composite targets, MSDF font engine, Kitty transports, behind a safe owned `Context`. | Active |
+| `native/libvexart` | `libvexart` | Rust `cdylib`: only the `vexart_*` C ABI over `vexart-core`. | Active |
 
 ---
 

@@ -4,7 +4,7 @@
 #![cfg(feature = "gpu-tests")]
 
 use vexart::ffi::panic::OK;
-use vexart::paint::instances::BridgeImageTransformInstance;
+use vexart_core::wire::BridgeImageTransformInstance;
 
 fn readback_target(target: u64, width: u32, height: u32) -> Vec<u8> {
     let mut pixels = vec![0u8; (width * height * 4) as usize];

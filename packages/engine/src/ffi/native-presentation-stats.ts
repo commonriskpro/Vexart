@@ -18,7 +18,7 @@
  *   offset 80 u64 raw_bytes
  *   offset 88 u64 payload_bytes
  *
- * Phase 2b — native presentation. See native/libvexart/src/types.rs.
+ * Phase 2b — native presentation. See native/vexart-core/src/types.rs.
  */
 
 // ── Constants matching Rust ───────────────────────────────────────────────

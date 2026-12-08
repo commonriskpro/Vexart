@@ -62,7 +62,7 @@ for details.
   - Standard types: `feat(scope):`, `fix(scope):`, `perf(scope):`, `refactor(scope):`, `chore(scope):`, `docs(scope):`, `style(scope):`, `test(scope):`, `build(scope):`, `ci(scope):`, `revert(scope):`.
   - Breaking changes are designated with `!` before the colon (e.g. `feat(engine)!: break API`) or `BREAKING CHANGE:` in the commit footer.
   - Interactive/manual changeset creation (`bun run changeset`) is no longer required; release notes and semver version increments are generated automatically from Conventional Commits.
-- **Native Rust Mapping**: The native crate `native/libvexart/` is consumed by `@vexart/engine` via FFI and is not published independently to npm. Changes to `native/libvexart/` must use scope `(engine)` or `(native)` (e.g. `fix(native): resolve shm buffer leak on macos` or `feat(engine): support wgpu multi-texture`).
+- **Native Rust Mapping**: The native crates `native/vexart-core/` (engine) and `native/libvexart/` (C ABI shim, the only loadable artifact) are consumed by `@vexart/engine` via FFI and are not published independently to npm. Changes to either must use scope `(engine)` or `(native)` (e.g. `fix(native): resolve shm buffer leak on macos` or `feat(engine): support wgpu multi-texture`).
 - **Release Orchestration & Tagging**:
   - Merging PRs into `main` causes Google Release Please to update or create an automated release PR (`chore: release main`).
   - Merging the Release Please PR automatically tags `vX.Y.Z` on GitHub and publishes releases.
@@ -73,8 +73,8 @@ for details.
 - `bun install` — install dependencies.
 - `bun run typecheck` — TypeScript type check (`tsc --noEmit`).
 - `bun run test` — TypeScript tests with the required browser condition and Solid preload.
-- `cd native/libvexart && cargo test` — run Rust tests.
-- `cd native/libvexart && cargo build --release` — build the Rust native library.
+- `cargo test --workspace` — run all Rust tests (engine in `native/vexart-core` and C ABI in `native/libvexart`). Inside one crate directory `cargo test` runs only that crate.
+- `cd native/libvexart && cargo build --release` (or `cargo build --release` at the root) — build the Rust native library; the artifact is `target/release/libvexart.{dylib,so}` at the workspace root.
 - `bun run showcase` — run Void component showcase (6 tabs: Inputs, Display, Collections, Code & Docs, Overlays, Typography).
 - `bun run build:dist` — build npm distribution.
 
@@ -94,7 +94,7 @@ for details.
 - **Flexily** — Pure JavaScript layout engine with a Yoga-compatible API and zero
   dependencies. Used from `packages/engine/src/loop/layout-adapter.ts`.
 - **SolidJS** (`solid-js/universal`) — `createRenderer` for JSX reconciliation; no VDOM.
-- **Rust/WGPU** (`native/libvexart`) — Single native `cdylib` (`libvexart`) for GPU paint
+- **Rust/WGPU** (`native/vexart-core` engine, `native/libvexart` C ABI) — Single native `cdylib` (`libvexart`) for GPU paint
   pipelines, compositing, Kitty encoding, transport, image assets, and GPU resource management.
 - **Bun** — Runtime, package manager, tests, TypeScript execution, and `bun:ffi` native bridge.
 - **marked** — Markdown parsing for the `Markdown` headless component.
@@ -131,7 +131,7 @@ for details.
 
 ### Rust
 
-- Native boundary lives under `native/libvexart`.
+- The engine lives in `native/vexart-core` (public API only through `Context`, `Error`, handle types and `wire`; everything else `pub(crate)`). The C ABI lives in `native/libvexart`, uses only `vexart-core`'s public API.
 - FFI exports are `#[no_mangle] extern "C"` functions prefixed with `vexart_`.
 - Wrap FFI bodies in panic guards and return error codes, not panics, across the boundary.
 - Keep packed-buffer FFI patterns where needed to satisfy ARM64 parameter limits.

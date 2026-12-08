@@ -1,6 +1,6 @@
 # Native WGPU Boundary, Pipelines & Transport Architecture
 
-The native runtime lives in `native/libvexart` and compiles to a single C dynamic library (`libvexart.dylib` on macOS, `libvexart.so` on Linux, and `vexart.dll` on Windows). It is driven by WGPU 29.0.1, exposing low-level GPU rendering, compositing, MSDF vector typography, GPU resource budgeting, and high-performance Kitty protocol presentation over `bun:ffi`.
+The native runtime is two crates: `native/vexart-core` (the engine, a Rust library with a deliberately small public API) and `native/libvexart` (only the C ABI over it). They compile to a single C dynamic library (`libvexart.dylib` on macOS, `libvexart.so` on Linux, and `vexart.dll` on Windows). It is driven by WGPU 29.0.1, exposing low-level GPU rendering, compositing, MSDF vector typography, GPU resource budgeting, and high-performance Kitty protocol presentation over `bun:ffi`.
 
 ---
 
@@ -8,12 +8,14 @@ The native runtime lives in `native/libvexart` and compiles to a single C dynami
 
 Vexart operates entirely headlessly—it does not create a native OS window or display surface. All GPU operations render into offscreen `wgpu::Texture` targets formatted as `Rgba8Unorm`.
 
-### 1.1 `SHARED_PAINT` Singleton
-Native context state is held in static memory wrapped in thread-safe, poison-resistant synchronization:
-```rust
-pub static SHARED_PAINT: LazyLock<Mutex<Option<PaintContext>>> =
-    LazyLock::new(|| Mutex::new(None));
-```
+### 1.1 Owned `Context`
+All native state belongs to one `vexart_core::Context` (`native/vexart-core/src/context/`): the `PaintContext` (WGPU device, pipelines, targets, images, texture pool), the font system and MSDF atlas, and the Kitty/SHM transport (mode, frame caches, zlib workers, SHM segments, output writer). Its safe methods return `Result<T, vexart_core::Error>`, handles are `Copy` newtypes (`TargetId`, `ImageId`, `ShmHandle`, `FontHandle`), and there are no raw pointers in the public API. The GPU is created on first use, so `Context::without_gpu()` is cheap.
+
+The C ABI is a thin layer over it: each `vexart_*` export parses its arguments, locks the single global `Mutex<Option<Context>>` in `ffi/mod.rs`, calls one `Context` method, and maps `Error` to the existing `i32` code and last-error message. Create/destroy keep the `CONTEXT_REF_COUNT` semantics; destroying the last reference calls `Context::reset`, which keeps the context object but releases the GPU, SHM segments and zlib workers.
+
+Still process-wide, by nature: the FFI last-error thread-local, `CONTEXT_REF_COUNT` and the global `Context`, the SHM name counters and orphan reaper, the text-run atlas id counter, and the weak registry that lets the `atexit`/panic hook unlink SHM segments without taking the context lock.
+
+Teardown order (`Context` drop, also run by `reset`): paint context (warm-up thread joined first, then targets/images/pipelines, device last), atlas, then transport (SHM segments unlinked, frame caches cleared, zlib workers joined). Lock order: global context lock, then the per-context SHM mutex, then the pipeline `OnceLock`; the warm-up thread takes none of the first two.
 
 ### 1.2 Poison-Resistant Mutex Recovery (`lock_or_recover`)
 If an operation encounters an internal panic while holding a lock, standard Rust mutexes poison their state, normally causing subsequent calls to crash. Vexart recovers automatically:
@@ -50,7 +52,7 @@ macro_rules! ffi_guard {
 
 ## 2. All 21 Render Pipeline IDs (`cmd_kind`)
 
-Vexart implements exactly 21 GPU pipeline command kinds indexed in `native/libvexart/src/paint/pipelines/mod.rs`:
+Vexart implements exactly 21 GPU pipeline command kinds indexed in `native/vexart-core/src/paint/pipelines/mod.rs`:
 
 | `cmd_kind` | Pipeline Name | WGSL Shader File | Vertex / Instance Stride | Visual Responsibility |
 | :---: | :--- | :--- | :---: | :--- |
@@ -77,7 +79,7 @@ Vexart implements exactly 21 GPU pipeline command kinds indexed in `native/libve
 | **20** | `shadow` | `shadow.wgsl` | **80B** (`BridgeShadowInstance`) | Analytic Gaussian drop and inset shadows |
 
 > **Prohibition Invariant (`cmd_kind` 9 & 10)**:
-> In `paint::dispatch` (`native/libvexart/src/paint/mod.rs`), `cmd_kind` 9 (`image`) and 10 (`image_transform`) are **strictly prohibited** in the direct render graph buffer. If encountered, dispatch immediately aborts with an error. Image layers are managed exclusively through native compositing operations (`vexart_composite_render_image_layer` and `vexart_composite_render_image_transform_layer`) to preserve correct z-ordering and target lifecycle.
+> In `paint::dispatch` (`native/vexart-core/src/paint/mod.rs`), `cmd_kind` 9 (`image`) and 10 (`image_transform`) are **strictly prohibited** in the direct render graph buffer. If encountered, dispatch immediately aborts with an error. Image layers are managed exclusively through native compositing operations (`vexart_composite_render_image_layer` and `vexart_composite_render_image_transform_layer`) to preserve correct z-ordering and target lifecycle.
 
 ---
 
@@ -289,7 +291,7 @@ Native GPU assets are monitored under a global memory cap in `native/libvexart/s
 - **Tracked Asset Kinds**: `LayerTarget`, `TerminalImage`, `FontAtlas`, `GlyphAtlas`, `ImageSprite`, `TransformSprite`, `BackdropSprite`.
 
 ### 7.2 Native MSDF Vector Typography (`fdsm` + `ttf-parser`)
-Vexart renders crisp, vector-quality typography at any scale using Multi-channel Signed Distance Fields (`native/libvexart/src/font/`):
+Vexart renders crisp, vector-quality typography at any scale using Multi-channel Signed Distance Fields (`native/vexart-core/src/font/`):
 - **Atlas Page Architecture**: Pre-allocates 1024×1024 RGBA8 texture pages (4 MB per page).
 - **Glyph Cell Dimensions**: Generates glyphs at fixed 36×36 texel cell bounds using pure-Rust `fdsm` vector contour distance evaluation.
 - **Page Capacity**: Fits ~900 glyphs per atlas page, delivering razor-sharp text rendering from 8px to 72px without runtime texture re-rasterization.

@@ -617,20 +617,8 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 name = "libvexart"
 version = "0.1.0"
 dependencies = [
- "adler2",
- "base64",
  "bytemuck",
- "fdsm",
- "fdsm-ttf-parser",
- "flate2",
- "fontdb",
- "image",
- "nalgebra",
- "nix",
- "pollster",
- "ttf-parser",
- "wgpu",
- "xxhash-rust",
+ "vexart-core",
 ]
 
 [[package]]
@@ -1259,6 +1247,26 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vexart-core"
+version = "0.1.0"
+dependencies = [
+ "adler2",
+ "base64",
+ "bytemuck",
+ "fdsm",
+ "fdsm-ttf-parser",
+ "flate2",
+ "fontdb",
+ "image",
+ "nalgebra",
+ "nix",
+ "pollster",
+ "ttf-parser",
+ "wgpu",
+ "xxhash-rust",
+]
 
 [[package]]
 name = "wasm-bindgen"

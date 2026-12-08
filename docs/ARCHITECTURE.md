@@ -512,64 +512,43 @@ packages/internal-flexily/      — vendored Flexily 0.6.0 flex/grid solver
 
 ### 4.1 Crate layout
 
+The native code is two crates in one Cargo workspace. `vexart-core` is the engine (an
+rlib with a deliberately small public surface); `libvexart` is only the C ABI over it and
+produces the `libvexart.{dylib,so}` artifact (`target/release/` at the workspace root).
+
 ```
-native/libvexart/
-├── Cargo.toml                 — cdylib + rlib; wgpu, bytemuck, nix, base64, flate2,
-│                                 fontdb, ttf-parser, fdsm, nalgebra, serde_json
-├── src/
-│   ├── lib.rs                 — exactly 50 #[no_mangle] FFI exports (core + modules)
-│   ├── types.rs               — FrameStats, NativePresentationStats, shared types
-│   ├── frame.rs               — frame types
-│   ├── layer.rs               — native layer registry (Phase 2c)
-│   ├── image_asset.rs         — image asset registry
-│   │
-│   ├── paint/                 — WGPU rendering
-│   │   ├── mod.rs             — paint dispatch entry point
-│   │   ├── context.rs         — PaintContext (WGPU device, queues, pipelines)
-│   │   ├── instances.rs       — #[repr(C)] instance structs (BridgeImageTransformInstance, MsdfGlyphInstance)
-│   │   ├── pipeline_cache.rs  — pipeline caching
-│   │   ├── pipelines/         — WGPU render pipeline definitions (21 pipelines)
-│   │   └── shaders/           — WGSL shader source files
-│   │
-│   ├── composite/             — layer compositing
-│   │   ├── mod.rs             — compositing ops dispatch
-│   │   ├── target.rs          — render target lifecycle
-│   │   └── readback.rs        — GPU → CPU readback
-│   │
-│   ├── resource/              — unified GPU memory budget
-│   │   ├── mod.rs             — ResourceManager
-│   │   ├── priority.rs        — resource priority tiers
-│   │   ├── eviction.rs        — LRU eviction
-│   │   └── stats.rs           — stats collection / JSON output
-│   │
-│   ├── text/                  — MSDF text pipeline (atlas-based)
-│   │   ├── mod.rs
-│   │   ├── atlas.rs           — MSDF atlas loading / management
-│   │   ├── glyph_info.rs      — glyph metric info
-│   │   └── render.rs          — MSDF text rendering dispatch
-│   │
-│   ├── font/                  — native font system (fontdb + fdsm MSDF)
-│   │   ├── mod.rs
-│   │   ├── cache.rs           — font cache
-│   │   ├── layout.rs          — text layout (line breaking)
-│   │   ├── msdf_atlas.rs      — MSDF atlas page generation
-│   │   └── system.rs          — FontSystem (fontdb-backed discovery)
-│   │
-│   ├── kitty/                 — Kitty protocol encoder (native Rust)
-│   │   ├── mod.rs
-│   │   ├── encoder.rs         — base64 + zlib compression + escape sequences
-│   │   ├── shm.rs             — POSIX SHM prepare / release
-│   │   ├── transport.rs       — frame / layer / region emission
-│   │   └── writer.rs          — buffered stdout writer
-│   │
-│   └── ffi/                   — FFI safety helpers
-│       ├── mod.rs
-│       ├── buffer.rs          — packed ArrayBuffer helpers
-│       ├── error.rs           — thread-local last_error + 2 FFI exports
-│       └── panic.rs           — ffi_guard! macro + error codes
-│
-└── tests/                     — integration and unit tests
+native/
+├── vexart-core/               — rlib `vexart_core`: the engine (no C ABI, no globals)
+│   ├── Cargo.toml             — wgpu, bytemuck, nix, base64, flate2, fontdb, ttf-parser, fdsm, nalgebra
+│   ├── benches/               — Kitty encoding bench (feature `bench-internals`)
+│   └── src/
+│       ├── lib.rs             — the public surface (see below); every other module is private
+│       ├── context/           — `Context`: owns GPU, fonts, atlas and Kitty transport state
+│       ├── error.rs           — `Error` / `Result`
+│       ├── status.rs          — the numeric status codes (`OK`, `ERR_*`) the C ABI reports
+│       ├── wire.rs            — packed paint-graph header decode + the `#[repr(C)]` wire records
+│       ├── types.rs           — FrameStats, NativePresentationStats
+│       ├── paint/             — WGPU rendering (PaintContext, 21 pipelines, WGSL shaders)
+│       ├── composite/         — layer compositing, targets, texture pool, readback
+│       ├── text/              — MSDF atlas registry and glyph dispatch
+│       ├── font/              — fontdb discovery, layout, MSDF atlas generation
+│       └── kitty/             — Kitty encoder, direct/SHM transport, placeholders, zlib workers
+└── libvexart/                 — cdylib (lib name `vexart`) + rlib for Rust integration tests
+    ├── Cargo.toml             — depends only on `vexart-core`
+    ├── tests/                 — GPU-gated FFI integration tests (`--features gpu-tests`)
+    └── src/
+        ├── lib.rs             — re-exports the `vexart_*` symbols at the crate root
+        └── ffi/               — the 51 `#[no_mangle] extern "C"` exports, `ffi_guard!`,
+                                 the thread-local last error, the global `Context` + refcount
 ```
+
+`vexart-core`'s public surface: `Context` and its handle/option types (`TargetId`,
+`ImageId`, `FontHandle`, `ShmHandle`, `TextStyle`, `LayoutOptions`, `PlaceholderParams`,
+`ResourceStats`), `Error`/`Result`, `status`, `wire`, `FrameStats`,
+`NativePresentationStats`, and the few types that appear in `Context` signatures
+(`Dispatch`, `Sink`, `LayoutMetrics`, `LineRecord`, `WhiteSpaceMode`, `WordBreakMode`).
+Features: `gpu-tests` (tests needing a real adapter), `test-support` (hidden probes for the
+FFI tests) and `bench-internals` (bench access); none is enabled by a release build.
 
 ### 4.2 FFI contract
 
@@ -579,14 +558,14 @@ Every export from `libvexart` obeys:
 2. **Parameter count**: ≤ 8 parameters (ARM64 calling convention limit). If more are needed, the last parameter is `*const u8` pointing to a packed ArrayBuffer with further fields.
 3. **Panic safety**: every export wraps its body in `std::panic::catch_unwind` (via `ffi_guard!`). A panic converts to error code `ERR_PANIC = -1` and stores the message in `thread_local` for retrieval.
 4. **Error retrieval**: `vexart_get_last_error_length()` and `vexart_copy_last_error(*mut u8, u32)` expose the most recent error string to TypeScript.
-5. **State management & context**: Rust manages its native rendering and presentation state via the global singleton `SHARED_PAINT: LazyLock<Mutex<Option<PaintContext>>>`. The `_ctx: u64` handle passed from TypeScript is reserved for ABI compatibility and forward multi-context extensibility, while internal thread safety and resource access are governed by the `Mutex` around `SHARED_PAINT`.
+5. **State management & context**: Rust owns its rendering, text and presentation state in a safe `vexart_core::Context` (`native/vexart-core/src/context/`). The FFI layer keeps a single global `Mutex<Option<Context>>`; each export locks it, calls one `Context` method and maps `vexart_core::Error` to the i32 code. The `_ctx: u64` handle passed from TypeScript is reserved for ABI compatibility. See `docs/packages/native-wgpu-boundary.md` §1.1 for what stays process-wide and for the drop and lock order.
 6. **No allocations visible to caller**: caller-provided buffers are used for writes. Rust-internal allocations are bounded by `ResourceManager` or stack.
 
 Example FFI export:
 
 ```rust
 #[no_mangle]
-pub extern "C" fn vexart_paint_dispatch(
+pub unsafe extern "C" fn vexart_paint_dispatch(
     _ctx: u64,
     target: u64,
     graph_ptr: *const u8,
@@ -594,10 +573,16 @@ pub extern "C" fn vexart_paint_dispatch(
     stats_out: *mut FrameStats,
 ) -> i32 {
     ffi_guard!({
-        let mut guard = lock_or_recover(&SHARED_PAINT);
-        let ctx = guard.as_mut().ok_or(ERR_INVALID_HANDLE)?;
-        let graph = unsafe { std::slice::from_raw_parts(graph_ptr, graph_len as usize) };
-        paint::dispatch(ctx, target, graph, unsafe { &mut *stats_out })
+        let graph = std::slice::from_raw_parts(graph_ptr, graph_len as usize);
+        match with_context(|ctx| ctx.dispatch(TargetId(target), graph)) {
+            Ok(done) => {
+                if !stats_out.is_null() {
+                    *stats_out = done.stats;
+                }
+                OK
+            }
+            Err(error) => fail(error),
+        }
     })
 }
 ```
@@ -734,7 +719,7 @@ valid rectangles, preserving damage and interaction consistency.
   - `assignLayersSpatial` assigns positioned render commands to layer slots, determines layer z-indices, calculates layer bounding boxes, diffs against prior layer states, and computes layer-local damage rectangles (`layer.damageRect`). Clean layers are marked for GPU reuse.
 
 #### Step 5: Frame presentation & compositing
-- **Location**: `packages/engine/src/loop/paint.ts`, `packages/engine/src/ffi/gpu-renderer-backend.ts`, `native/libvexart/src/composite/`, `native/libvexart/src/kitty/`.
+- **Location**: `packages/engine/src/loop/paint.ts`, `packages/engine/src/ffi/gpu-renderer-backend.ts`, `native/vexart-core/src/composite/`, `native/vexart-core/src/kitty/`.
 - **Responsibilities**:
   - Wraps presentation in synchronized terminal mode (`beginSync` / `endSync`).
   - For dirty layers, builds the render graph buffer and dispatches paint commands via `vexart_paint_dispatch(_ctx, target, graph_ptr, graph_len, stats_out)` to WGPU. Clean layers are reused without repainting.
@@ -1014,7 +999,7 @@ export function getRendererResourceStats(): {
 ### 9.2 Thread safety contract
 
 - FFI calls from JS to Rust are synchronous. TS awaits completion.
-- Rust internal paint/composite/presentation state is managed via the `SHARED_PAINT: LazyLock<Mutex<Option<PaintContext>>>` global singleton. The `_ctx: u64` parameter is reserved for ABI compatibility and forward multi-context extensibility; internal concurrency safety is guaranteed by the `Mutex`.
+- Rust internal paint/composite/text/presentation state is owned by a `vexart_core::Context`; the FFI layer serialises access through one global `Mutex<Option<Context>>`. The `_ctx: u64` parameter is reserved for ABI compatibility.
 - WGPU handles concurrency internally — user code does not interact with GPU threads directly.
 - The Kitty writer is a buffered `std::io::BufWriter` over stdout; writes are serialized at the OS level.
 
@@ -1156,7 +1141,8 @@ vexart/
 ├── tsconfig.json
 ├── Cargo.toml                — Cargo workspace for native/
 ├── native/
-│   └── libvexart/            — the one and only Rust cdylib
+│   ├── vexart-core/          — the Rust engine (rlib)
+│   └── libvexart/            — the one Rust cdylib: the C ABI over vexart-core
 ├── packages/
 │   ├── app/
 │   ├── engine/
@@ -1255,19 +1241,19 @@ Not expected in v0.9. New primitives require PRD amendment because they are arch
 - Prop definition: `packages/engine/src/types.ts` (in `TGEProps`).
 - Prop parsing: `packages/engine/src/reconciler/props.ts`.
 - Effect config generation: `packages/engine/src/loop/paint.ts` (feed into render graph).
-- Rust handling: `native/libvexart/src/paint/pipelines/{name}.rs` + `shaders/{name}.wgsl`.
+- Rust handling: `native/vexart-core/src/paint/pipelines/{name}.rs` + `shaders/{name}.wgsl`.
 - Documented in: `docs/api-reference.md`.
 
 ### 13.6 Adding a new shader
 
-- Location: `native/libvexart/src/paint/shaders/name.wgsl`.
+- Location: `native/vexart-core/src/paint/shaders/name.wgsl`.
 - Embedded via `include_str!` in the corresponding pipeline module (`pipelines/name.rs`).
 - Added to `PipelineCache` build list.
 
 ### 13.7 Adding a new FFI function
 
-- Rust implementation: `native/libvexart/src/{module}/`.
-- Rust export: `native/libvexart/src/lib.rs` (all `#[no_mangle]` exports live here).
+- Rust implementation: `native/vexart-core/src/{module}/`.
+- Rust export: `native/libvexart/src/ffi/` (all `#[no_mangle]` exports live here).
 - TS stub: `packages/engine/src/ffi/functions.ts`.
 - TS wrapper (if it provides safer types): in the module that uses it (`loop/paint.ts`, etc.).
 
@@ -1276,7 +1262,7 @@ Not expected in v0.9. New primitives require PRD amendment because they are arch
 - Unit tests: colocated — `foo.ts` + `foo.test.ts`.
 - Integration tests: `packages/{pkg}/tests/integration/`.
 - Visual tests: `tests/visual/` (repo root). One PNG per scene.
-- Benchmarks: `native/libvexart/benches/` (Rust) or `scripts/bench*.ts` / `scripts/frame-breakdown.tsx` (TS).
+- Benchmarks: `native/vexart-core/benches/` (Rust) or `scripts/bench*.ts` / `scripts/frame-breakdown.tsx` (TS).
 
 ### 13.9 Adding documentation
 
@@ -1479,7 +1465,7 @@ This section documents deviations between the current v0.1 codebase and the targ
 | No viewport culling | Automatic in `walk-tree` | Phase 3 |
 | No frame budget scheduler | Three-priority scheduler in `engine/src/scheduler/` | Phase 3 |
 | `loop.ts` at 2451 lines (God Module) | < 400 lines, decomposed into 6 files (`walk-tree`, `layout`, `assign-layers`, `paint`, `composite`, `output`) | Phase 3 |
-| `gpu-renderer-backend.ts` at 2007 lines | Decomposed into `native/libvexart/src/paint/` modules | Phase 2 + Phase 3 |
+| `gpu-renderer-backend.ts` at 2007 lines | Decomposed into `native/vexart-core/src/paint/` modules | Phase 2 + Phase 3 |
 | `export *` from package entries (leaks all internals) | Explicit `public.ts` per package, `api-extractor`-snapshotted | Phase 4 |
 | `any` casts in reconciler `setProperty` | Discriminated-union prop handlers | Phase 4 |
 | Hand-written `jsx-runtime.d.ts` | Auto-generated from `TGEProps` | Phase 4 |
@@ -1592,7 +1578,7 @@ vexart_get_last_error_length
 vexart_copy_last_error
 ```
 
-The exact list is maintained across `native/libvexart/src/lib.rs` (and submodules) and mirrored in `packages/engine/src/ffi/vexart-bridge.ts`.
+The exact list is maintained in `native/libvexart/src/ffi/` (re-exported from `native/libvexart/src/lib.rs`) and mirrored in `packages/engine/src/ffi/vexart-bridge.ts`.
 
 ### B.3 Extension point interfaces
 
