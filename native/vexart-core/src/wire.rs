@@ -9,6 +9,71 @@ pub use crate::paint::instances::{
     BridgeImageTransformInstance, BridgeShadowInstance, BridgeShapeRectInstance,
 };
 
+/// Every paint command kind the engine draws: its wire number, a name, and the byte
+/// stride of one instance. Kinds 7 and 8 (nebula, starfield) are reserved and skipped,
+/// 11 is the retired glyph slot (skipped), and anything above 22 is future-reserved.
+/// Kinds 9 and 10 exist as instance layouts but are rejected in a paint graph (images
+/// go through the composite path).
+pub struct KindInfo {
+    pub kind: u16,
+    pub name: &'static str,
+    pub stride: usize,
+}
+
+const fn kind(kind: u16, name: &'static str, stride: usize) -> KindInfo {
+    KindInfo { kind, name, stride }
+}
+
+/// The wire kind table: the single Rust definition of kind numbers and strides.
+pub const KINDS: [KindInfo; 20] = {
+    use crate::paint::instances::*;
+    use std::mem::size_of;
+    [
+        kind(0, "rect", size_of::<BridgeRectInstance>()),
+        kind(1, "shape_rect", size_of::<BridgeShapeRectInstance>()),
+        kind(2, "shape_rect_corners", size_of::<BridgeShapeRectCornersInstance>()),
+        kind(3, "circle", size_of::<BridgeCircleInstance>()),
+        kind(4, "polygon", size_of::<BridgePolygonInstance>()),
+        kind(5, "bezier", size_of::<BridgeBezierInstance>()),
+        kind(6, "glow", size_of::<BridgeGlowInstance>()),
+        kind(9, "image", size_of::<BridgeImageInstance>()),
+        kind(10, "image_transform", size_of::<BridgeImageTransformInstance>()),
+        kind(12, "gradient_linear", size_of::<BridgeLinearGradientInstance>()),
+        kind(13, "gradient_radial", size_of::<BridgeRadialGradientInstance>()),
+        kind(14, "gradient_conic", size_of::<ConicGradientInstance>()),
+        kind(15, "backdrop_blur", size_of::<BackdropBlurInstance>()),
+        kind(16, "backdrop_filter", size_of::<BackdropFilterInstance>()),
+        kind(17, "image_mask", size_of::<ImageMaskInstance>()),
+        kind(18, "glyph", size_of::<MsdfGlyphInstance>()),
+        kind(19, "self_filter", size_of::<SelfFilterInstance>()),
+        kind(20, "shadow", size_of::<BridgeShadowInstance>()),
+        kind(21, "scissor", 16),
+        kind(22, "shape_rect_emulated", size_of::<BridgeShapeRectInstance>()),
+    ]
+};
+
+/// Highest kind number with a stride (22).
+const MAX_KIND: usize = 22;
+
+const STRIDES: [usize; MAX_KIND + 1] = {
+    let mut table = [0usize; MAX_KIND + 1];
+    let mut i = 0;
+    while i < KINDS.len() {
+        table[KINDS[i].kind as usize] = KINDS[i].stride;
+        i += 1;
+    }
+    table
+};
+
+/// Byte stride of one instance of `kind`; 0 for reserved or unknown kinds.
+pub(crate) const fn stride_of(kind: u16) -> usize {
+    if (kind as usize) <= MAX_KIND {
+        STRIDES[kind as usize]
+    } else {
+        0
+    }
+}
+
 pub const GRAPH_MAGIC: u32 = 0x56584152; // "VXAR" — cheap corruption check
 pub const GRAPH_VERSION: u32 = 0x00020000; // Phase 2.0
 

@@ -54,7 +54,7 @@ use crate::composite::{self, BridgeLayerBatchItem};
 use crate::error::{Error, Result};
 use crate::kitty::transport::Transport;
 use crate::kitty::writer::Sink;
-use crate::paint::{Dispatch, PaintContext};
+use crate::paint::{CommandBuffer, Dispatch, PaintContext};
 use crate::types::FrameStats;
 
 pub use present::*;
@@ -292,10 +292,19 @@ impl Context {
 
     // ─── Painting ──────────────────────────────────────────────────────────
 
-    /// Execute a packed paint graph (`wire` format) onto `target`.
+    /// Decode a packed paint graph (`wire` format) into the context's scratch command
+    /// buffer and draw it onto `target`. Equivalent to `CommandBuffer::decode` followed
+    /// by `submit`, without a buffer of your own.
     pub fn dispatch(&mut self, target: TargetId, graph: &[u8]) -> Result<Dispatch> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         paint.dispatch(target.0, graph)
+    }
+
+    /// Draw a command buffer onto `target`: upload its instances and record them into
+    /// one render pass (or the target's active layer pass).
+    pub fn submit(&mut self, target: TargetId, commands: &CommandBuffer) -> Result<FrameStats> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        paint.submit(target.0, commands)
     }
 
     /// Upload RGBA8 pixels as a new image. `rgba` may be longer than `width*height*4`.

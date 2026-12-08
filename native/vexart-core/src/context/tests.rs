@@ -334,3 +334,30 @@ fn test_presentation_frame_counter_advances() {
 
     assert_eq!(context.paint_ref().unwrap().frame, initial + 1);
 }
+
+#[test]
+fn test_submit_of_a_decoded_buffer_matches_dispatch() {
+    let Some(mut context) = gpu_context() else { return };
+    let graph = solid_graph(0.25, 0.5, 0.75);
+    let mut commands = CommandBuffer::new();
+
+    let by_bytes = context.create_target(8, 8).unwrap();
+    let dispatched = context.dispatch(by_bytes, &graph).unwrap();
+
+    // The same buffer is decoded and submitted twice, as a frame loop would reuse it.
+    let by_buffer = context.create_target(8, 8).unwrap();
+    for _ in 0..2 {
+        assert!(!commands.decode(&graph).unwrap().truncated);
+        let stats = context.submit(by_buffer, &commands).unwrap();
+        assert_eq!((stats.draw_calls, stats.primitives), (dispatched.stats.draw_calls, dispatched.stats.primitives));
+    }
+
+    let (mut expected, mut actual) = (vec![0u8; 8 * 8 * 4], vec![0u8; 8 * 8 * 4]);
+    context.readback_rgba(by_bytes, &mut expected).unwrap();
+    context.readback_rgba(by_buffer, &mut actual).unwrap();
+    assert_eq!(expected, actual);
+
+    // An empty buffer draws nothing and is not an error.
+    commands.clear();
+    assert_eq!(context.submit(by_buffer, &commands).unwrap().draw_calls, 0);
+}
