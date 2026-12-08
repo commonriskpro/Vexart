@@ -5,13 +5,24 @@
 //! running (no re-entrancy, no `RefCell` around the tree); `App::frame` drains the queue and
 //! `Tree::apply` marks exactly the affected node paint- or layout-dirty.
 
+use crate::dynamic::Op;
 use crate::tree::{Change, NodeId};
 use std::cell::RefCell;
 
-pub use sycamore_reactive::{batch, create_effect, create_memo, create_selector, create_signal, create_root, RootHandle, Signal, ReadSignal};
+pub use sycamore_reactive::{
+    batch, create_child_scope, create_effect, create_memo, create_root, create_selector, create_signal, on_cleanup, untrack,
+    use_current_scope, NodeHandle, ReadSignal, RootHandle, Signal,
+};
+
+/// Something an effect asks the app to do on the tree at the next frame.
+pub enum Pending {
+    Change(NodeId, Change),
+    /// Structural change of a dynamic region (see `dynamic`).
+    Op(Op),
+}
 
 thread_local! {
-    static QUEUE: RefCell<Vec<(NodeId, Change)>> = const { RefCell::new(Vec::new()) };
+    static QUEUE: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Bind `node`'s property to `f`: runs now (queueing the initial value) and again whenever a
@@ -19,12 +30,22 @@ thread_local! {
 pub fn bind<T: 'static>(node: NodeId, f: impl Fn() -> T + 'static, wrap: fn(T) -> Change) {
     create_effect(move || {
         let change = wrap(f());
-        QUEUE.with(|q| q.borrow_mut().push((node, change)));
+        QUEUE.with(|q| q.borrow_mut().push(Pending::Change(node, change)));
     });
 }
 
-/// Swap the pending changes into `scratch` (which must be empty); both keep their capacity.
-pub fn take_pending(scratch: &mut Vec<(NodeId, Change)>) {
+/// Queue one property change.
+pub fn push_change(node: NodeId, change: Change) {
+    QUEUE.with(|q| q.borrow_mut().push(Pending::Change(node, change)));
+}
+
+/// Queue a structural operation (from an effect of a dynamic region).
+pub fn push_op(op: Op) {
+    QUEUE.with(|q| q.borrow_mut().push(Pending::Op(op)));
+}
+
+/// Swap the pending items into `scratch` (which must be empty); both keep their capacity.
+pub fn take_pending(scratch: &mut Vec<Pending>) {
     debug_assert!(scratch.is_empty());
     QUEUE.with(|q| std::mem::swap(&mut *q.borrow_mut(), scratch));
 }
@@ -62,12 +83,18 @@ static_into_reactive!(
     f32,
     u16,
     [f32; 4],
+    [f32; 2],
+    Option<[f32; 2]>,
     vexart_core::Color,
     crate::style::Dim,
     crate::style::Dir,
     crate::style::Align,
     crate::style::Justify,
     crate::style::Border,
+    crate::style::Overflow,
+    [crate::style::Overflow; 2],
+    crate::style::TextAlign,
+    bool,
     Option<crate::style::LinearGradient>,
     Option<crate::style::BoxShadow>,
     String,

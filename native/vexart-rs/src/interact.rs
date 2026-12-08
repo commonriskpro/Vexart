@@ -1,0 +1,363 @@
+//! Input dispatch for `App`: hit-testing, hover tracking, press/click, wheel scrolling, keyboard
+//! focus and key delivery.
+//!
+//! Model:
+//! * A mouse position is hit-tested against the laid-out tree (`Tree::hit_test`: deepest node
+//!   whose rectangle holds the point, later siblings first, scroll offsets applied; clipped
+//!   content cannot be hit outside its clip because the clip is the container's own rectangle).
+//! * Mouse events go to the hit node and bubble to the root. The *hover path* (hit node and
+//!   all its ancestors) carries `FLAG_HOVER`; `Enter`/`Leave` fire on the nodes that join or
+//!   leave the path and do not bubble.
+//! * `Press` is a click: the mouse went down and up on nodes with a common ancestor; the event
+//!   starts at that ancestor and bubbles. While the button is held the press path carries
+//!   `FLAG_ACTIVE`.
+//! * Wheel ticks first fire `Scroll` (bubbling, can `prevent_default`), then scroll the nearest
+//!   ancestor that can still move that way.
+//! * Keyboard focus is one node. A press on a focusable node (or inside one) focuses it, Tab /
+//!   Shift+Tab walk the focusable nodes in tree order. Keys go to the focused node and bubble;
+//!   unhandled Tab, Enter/Space (on a node with a press handler), arrows/page/home/end (scroll),
+//!   Esc (blur) and Ctrl+C (quit) have default actions.
+
+use crate::app::App;
+use crate::events::*;
+use crate::tree::{NodeId, FLAG_ACTIVE, FLAG_FOCUS, FLAG_HOVER};
+
+pub struct State {
+    /// Hovered node and its ancestors, leaf first.
+    pub(crate) hover: Vec<NodeId>,
+    next: Vec<NodeId>,
+    /// Nodes under the pressed mouse button, leaf first (empty when no button is down).
+    press: Vec<NodeId>,
+    pub(crate) focus: Option<NodeId>,
+    mouse: (f32, f32),
+    order: Vec<NodeId>,
+    quit: bool,
+    pub(crate) resize: bool,
+    /// The terminal window has keyboard focus (focus-in/out events).
+    pub window_focused: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            hover: Vec::new(),
+            next: Vec::new(),
+            press: Vec::new(),
+            focus: None,
+            mouse: (-1.0, -1.0),
+            order: Vec::new(),
+            quit: false,
+            resize: false,
+            window_focused: true,
+        }
+    }
+}
+
+struct Outcome {
+    prevented: bool,
+    focus: Option<NodeId>,
+}
+
+impl App {
+    /// Parse terminal input bytes and dispatch the events they contain.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut events = std::mem::take(&mut self.inbuf);
+        self.parser.feed(bytes, &mut events);
+        for input in events.drain(..) {
+            self.dispatch_input(input);
+        }
+        self.inbuf = events;
+    }
+
+    pub fn dispatch_input(&mut self, input: Input) {
+        match input {
+            Input::Key(k) => self.key(k),
+            Input::Mouse(m) => self.mouse(m),
+            Input::Paste(text) => {
+                let target = self.key_target();
+                if let Some(t) = target {
+                    let out = self.fire(t, Class::Paste, EventKind::Paste(&text), true);
+                    self.apply_focus_request(out);
+                }
+            }
+            Input::Focus(on) => {
+                self.ix.window_focused = on;
+            }
+            Input::Resize => self.ix.resize = true,
+        }
+    }
+
+    pub fn focused(&self) -> Option<NodeId> {
+        self.ix.focus.filter(|&f| self.tree.node(f).is_some())
+    }
+
+    /// The deepest hovered node.
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.ix.hover.first().copied().filter(|&h| self.tree.node(h).is_some())
+    }
+
+    /// A quit was requested (unhandled Ctrl+C, or `request_quit`).
+    pub fn quit_requested(&self) -> bool {
+        self.ix.quit
+    }
+
+    pub fn request_quit(&mut self) {
+        self.ix.quit = true;
+    }
+
+    /// Whether a resize was signalled through the input stream (`Input::Resize`).
+    pub fn take_resize_request(&mut self) -> bool {
+        std::mem::take(&mut self.ix.resize)
+    }
+
+    pub fn mouse_position(&self) -> (f32, f32) {
+        self.ix.mouse
+    }
+
+    /// Drop references to nodes that no longer exist (focus is lost silently: its node and
+    /// handlers are gone).
+    pub(crate) fn fix_stale_interaction(&mut self) {
+        if self.ix.focus.is_some_and(|f| self.tree.node(f).is_none()) {
+            self.ix.focus = None;
+        }
+        let tree = &self.tree;
+        self.ix.hover.retain(|&n| tree.node(n).is_some());
+        self.ix.press.retain(|&n| tree.node(n).is_some());
+    }
+
+    /// Run the handlers of `class` from `start` (and, when `bubble`, up its ancestors) inside
+    /// the reactive root, so handlers may write signals.
+    fn fire(&mut self, start: NodeId, class: Class, kind: EventKind<'_>, bubble: bool) -> Outcome {
+        let mut ev = Event::new(kind, start);
+        let tree = &self.tree;
+        let mut run = || {
+            let mut cur = Some(start);
+            while let Some(id) = cur {
+                let handler = tree.node(id).and_then(|n| n.ext()).and_then(|e| e.handlers.get(class)).cloned();
+                if let Some(h) = handler {
+                    ev.current = id;
+                    h(&mut ev);
+                    if ev.stopped {
+                        break;
+                    }
+                }
+                if !bubble {
+                    break;
+                }
+                cur = tree.parent(id);
+            }
+        };
+        match &self.root {
+            Some(root) => root.run_in(&mut run),
+            None => run(),
+        }
+        Outcome { prevented: ev.prevented, focus: ev.focus_request }
+    }
+
+    fn apply_focus_request(&mut self, out: Outcome) {
+        if let Some(f) = out.focus {
+            self.set_focus(Some(f));
+        }
+    }
+
+    /// Move keyboard focus (`None` clears it). Fires `Blur` then `Focus`, sets the focus
+    /// paint state and scrolls the node into view.
+    pub fn set_focus(&mut self, node: Option<NodeId>) {
+        let node = node.filter(|&n| self.tree.node(n).is_some());
+        let old = self.ix.focus;
+        if old == node {
+            return;
+        }
+        self.ix.focus = node;
+        if let Some(o) = old {
+            self.tree.set_flag(o, FLAG_FOCUS, false);
+            self.fire(o, Class::Blur, EventKind::Blur, false);
+        }
+        if let Some(n) = node {
+            self.tree.set_flag(n, FLAG_FOCUS, true);
+            // Layout must be current for the scroll position to be right.
+            self.update();
+            self.tree.scroll_into_view(n);
+            self.fire(n, Class::Focus, EventKind::Focus, false);
+        }
+    }
+
+    fn move_focus(&mut self, back: bool) {
+        let mut order = std::mem::take(&mut self.ix.order);
+        self.tree.focus_order(&mut order);
+        if !order.is_empty() {
+            let len = order.len();
+            let cur = self.ix.focus.and_then(|f| order.iter().position(|&n| n == f));
+            let next = match (cur, back) {
+                (None, false) => 0,
+                (None, true) => len - 1,
+                (Some(i), false) => (i + 1) % len,
+                (Some(i), true) => (i + len - 1) % len,
+            };
+            let target = order[next];
+            self.set_focus(Some(target));
+        }
+        self.ix.order = order;
+    }
+
+    /// Where keys go: the focused node, or the scene root.
+    fn key_target(&self) -> Option<NodeId> {
+        self.focused().or_else(|| self.tree.root())
+    }
+
+    fn key(&mut self, ke: KeyEvent) {
+        let Some(target) = self.key_target() else { return };
+        let out = self.fire(target, Class::Key, EventKind::Key(ke), true);
+        self.apply_focus_request(Outcome { prevented: out.prevented, focus: out.focus });
+        if out.prevented {
+            return;
+        }
+        let plain = !ke.mods.ctrl && !ke.mods.alt && !ke.mods.meta;
+        match ke.key {
+            Key::Tab if plain => self.move_focus(ke.mods.shift),
+            Key::Enter | Key::Char(' ') if plain => {
+                if let Some(f) = self.focused() {
+                    let has_press = self.tree.node(f).and_then(|n| n.ext()).is_some_and(|e| e.handlers.get(Class::Press).is_some());
+                    if has_press {
+                        let r = self.tree.abs_rect(f).unwrap_or([0.0; 4]);
+                        let kind = EventKind::Press { x: r[0] + r[2] / 2.0, y: r[1] + r[3] / 2.0, button: Button::Left };
+                        let o = self.fire(f, Class::Press, kind, true);
+                        self.apply_focus_request(o);
+                    }
+                }
+            }
+            Key::Escape => self.set_focus(None),
+            Key::Char('c') if ke.mods.ctrl => self.ix.quit = true,
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End if plain => self.key_scroll(ke.key),
+            _ => {}
+        }
+    }
+
+    /// Default arrow/page/home/end scrolling of the nearest scrollable ancestor of the focused
+    /// (or else hovered) node.
+    fn key_scroll(&mut self, key: Key) {
+        let Some(start) = self.focused().or_else(|| self.hovered()) else { return };
+        let line = self.wheel_step / 3.0;
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            let view = self.tree.rect(id).map_or(0.0, |r| r[3]);
+            let dy = match key {
+                Key::Up => -line,
+                Key::Down => line,
+                Key::PageUp => -(view - line).max(line),
+                Key::PageDown => (view - line).max(line),
+                Key::Home => -1.0e9,
+                _ => 1.0e9,
+            };
+            if self.tree.can_scroll(id, 0.0, dy) {
+                self.tree.scroll_by(id, 0.0, dy);
+                return;
+            }
+            cur = self.tree.parent(id);
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        self.ix.mouse = (m.x, m.y);
+        match m.kind {
+            MouseKind::Move => self.update_hover(m.x, m.y),
+            MouseKind::Down(button) => {
+                self.update_hover(m.x, m.y);
+                let Some(target) = self.hover_leaf() else {
+                    self.set_focus(None);
+                    return;
+                };
+                self.ix.press.clear();
+                let mut cur = Some(target);
+                while let Some(id) = cur {
+                    self.ix.press.push(id);
+                    self.tree.set_flag(id, FLAG_ACTIVE, true);
+                    cur = self.tree.parent(id);
+                }
+                // Focus the nearest focusable node under the pointer; clicking elsewhere blurs.
+                let focusable = self.ix.press.iter().copied().find(|&n| self.tree.node(n).is_some_and(|x| x.focusable()));
+                self.set_focus(focusable);
+                let o = self.fire(target, Class::MouseDown, EventKind::MouseDown { x: m.x, y: m.y, button }, true);
+                self.apply_focus_request(o);
+            }
+            MouseKind::Up(button) => {
+                self.update_hover(m.x, m.y);
+                let up = self.hover_leaf();
+                let press = std::mem::take(&mut self.ix.press);
+                for &id in &press {
+                    self.tree.set_flag(id, FLAG_ACTIVE, false);
+                }
+                if let Some(t) = up {
+                    let o = self.fire(t, Class::MouseUp, EventKind::MouseUp { x: m.x, y: m.y, button }, true);
+                    self.apply_focus_request(o);
+                }
+                if button == Button::Left && !press.is_empty() {
+                    // Nearest node on the up path that was also under the button when it went down.
+                    let common = self.ix.hover.iter().copied().find(|n| press.contains(n));
+                    if let Some(c) = common {
+                        let o = self.fire(c, Class::Press, EventKind::Press { x: m.x, y: m.y, button }, true);
+                        self.apply_focus_request(o);
+                    }
+                }
+                self.ix.press = press;
+                self.ix.press.clear();
+            }
+            MouseKind::Wheel { dx, dy } => self.wheel(m, dx, dy),
+        }
+    }
+
+    fn hover_leaf(&self) -> Option<NodeId> {
+        self.ix.hover.first().copied()
+    }
+
+    fn wheel(&mut self, m: MouseEvent, dx: f32, dy: f32) {
+        let Some(target) = self.tree.hit_test(m.x, m.y) else { return };
+        let step = self.wheel_step;
+        let (mut dx, mut dy) = (dx * step, dy * step);
+        if m.mods.shift && dx == 0.0 {
+            dx = dy;
+            dy = 0.0;
+        }
+        let out = self.fire(target, Class::Scroll, EventKind::Scroll { dx, dy }, true);
+        if !out.prevented {
+            let mut cur = Some(target);
+            while let Some(id) = cur {
+                if self.tree.can_scroll(id, dx, dy) {
+                    self.tree.scroll_by(id, dx, dy);
+                    break;
+                }
+                cur = self.tree.parent(id);
+            }
+        }
+        // Content moved under a still pointer.
+        self.update_hover(m.x, m.y);
+    }
+
+    /// Recompute the hover path for a pointer at `(x, y)`; fire `Leave` (innermost first) and
+    /// `Enter` (outermost first) on the nodes that left / joined it.
+    fn update_hover(&mut self, x: f32, y: f32) {
+        let target = self.tree.hit_test(x, y);
+        let mut next = std::mem::take(&mut self.ix.next);
+        next.clear();
+        let mut cur = target;
+        while let Some(id) = cur {
+            next.push(id);
+            cur = self.tree.parent(id);
+        }
+        let old = std::mem::take(&mut self.ix.hover);
+        let mut common = 0;
+        while common < old.len() && common < next.len() && old[old.len() - 1 - common] == next[next.len() - 1 - common] {
+            common += 1;
+        }
+        for &id in &old[..old.len() - common] {
+            self.tree.set_flag(id, FLAG_HOVER, false);
+            self.fire(id, Class::Leave, EventKind::Leave, false);
+        }
+        for &id in next[..next.len() - common].iter().rev() {
+            self.tree.set_flag(id, FLAG_HOVER, true);
+            self.fire(id, Class::Enter, EventKind::Enter, false);
+        }
+        self.ix.hover = next;
+        self.ix.next = old;
+    }
+}

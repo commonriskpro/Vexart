@@ -11,7 +11,7 @@ description = "PROTOTYPE pure-Rust frontend over vexart-core: arena node tree, t
 [dependencies]
 vexart-core = { path = "../vexart-core" }
 # Layout. Flexbox only: no grid/block/float, which drops `smallvec` and a lot of code.
-taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "content_size"] }
 # Fine-grained signals/memos/effects, single-threaded and synchronous (see PROTOTYPE.md notes in the report).
 sycamore-reactive = "0.9"
 # ioctl(TIOCGWINSZ), termios raw mode, getrusage, mach task_info. Already in the workspace graph (via nix/wgpu).

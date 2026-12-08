@@ -14,14 +14,16 @@ fn core() -> Context {
 }
 
 fn layout(tree: &mut Tree, core: &mut Context, w: f32, h: f32) {
-    tree.compute_layout(w, h, &mut |node, known, avail| measure_text(core, node, known, avail));
+    tree.compute_layout(w, h, &mut |node, fams, known, avail| measure_text(core, node, fams, known, avail));
 }
 
 fn drain(tree: &mut Tree) {
     let mut pending = Vec::new();
     reactive::take_pending(&mut pending);
-    for (id, change) in pending {
-        tree.apply(id, change);
+    for p in pending {
+        if let reactive::Pending::Change(id, change) = p {
+            tree.apply(id, change);
+        }
     }
 }
 
@@ -100,9 +102,9 @@ fn test_layout_change_marks_layout_and_paint_and_moves_siblings() {
 fn test_clean_frame_skips_layout() {
     let (mut tree, ..) = plain();
     let mut core = core();
-    assert!(tree.compute_layout(200.0, 100.0, &mut |n, k, a| measure_text(&mut core, n, k, a)));
+    assert!(tree.compute_layout(200.0, 100.0, &mut |n, f, k, a| measure_text(&mut core, n, f, k, a)));
     tree.finish_frame();
-    assert!(!tree.compute_layout(200.0, 100.0, &mut |n, k, a| measure_text(&mut core, n, k, a)), "nothing dirty: taffy is not run");
+    assert!(!tree.compute_layout(200.0, 100.0, &mut |n, f, k, a| measure_text(&mut core, n, f, k, a)), "nothing dirty: taffy is not run");
 }
 
 #[test]
@@ -208,10 +210,10 @@ fn test_layout_produces_the_expected_commands() {
     let mut scratch = PaintScratch::default();
     scratch.build(&tree, 200.0, 100.0);
     // Two shape rects (background, red box): uniform radii -> kind 1. Equal neighbours coalesce.
-    let kinds: Vec<(u16, u32)> = scratch.commands.commands().map(|c| (c.kind, c.count)).collect();
+    let kinds: Vec<(u16, u32)> = scratch.segments()[0].commands.commands().map(|c| (c.kind, c.count)).collect();
     assert_eq!(kinds, vec![(1, 2)]);
-    assert_eq!(scratch.texts.len(), 1);
-    let buffer: &CommandBuffer = &scratch.commands;
+    assert_eq!(scratch.segments()[0].texts.len(), 1);
+    let buffer: &CommandBuffer = &scratch.segments()[0].commands;
     assert!(!buffer.is_empty());
     root.dispose();
 }
@@ -233,7 +235,7 @@ fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     layout(&mut tree, &mut core, 100.0, 100.0);
     let mut scratch = PaintScratch::default();
     scratch.build(&tree, 100.0, 100.0);
-    let kinds: Vec<u16> = scratch.commands.commands().map(|c| c.kind).collect();
+    let kinds: Vec<u16> = scratch.segments()[0].commands.commands().map(|c| c.kind).collect();
     assert_eq!(kinds, vec![2, 12, 20, 1], "corners, gradient, shadow then its box");
     root.dispose();
 }
@@ -250,7 +252,7 @@ fn test_paint_scratch_reuses_its_allocations() {
     };
     let mut scratch = PaintScratch::default();
     scratch.build(&tree, 200.0, 100.0);
-    let cap = scratch.commands.staged_bytes();
+    let cap = scratch.segments()[0].commands.staged_bytes();
     scratch.build(&tree, 200.0, 100.0);
-    assert_eq!(scratch.commands.staged_bytes(), cap, "a rebuild produces the same bytes");
+    assert_eq!(scratch.segments()[0].commands.staged_bytes(), cap, "a rebuild produces the same bytes");
 }

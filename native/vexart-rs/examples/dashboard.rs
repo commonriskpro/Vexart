@@ -297,6 +297,7 @@ fn main() {
     let (mut s_total, mut s_layout, mut s_build, mut s_submit, mut s_present, mut s_e2e) =
         (Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames));
     let (mut batches, mut glyphs, mut payload) = (0u32, 0u32, 0u64);
+    let mut segments = 0u32;
     let mut phase_allocs = [0u64; 4];
     let (mut emitted, mut skipped) = (0usize, 0usize);
     let allocs_before = allocs();
@@ -313,6 +314,7 @@ fn main() {
                 s_submit.v.push(ft.submit_ns as f64 / 1e6);
                 s_present.v.push(ft.present_ns as f64 / 1e6);
                 (batches, glyphs, payload) = (ft.batches, ft.glyphs, ft.payload_bytes);
+                segments = ft.segments;
                 for (acc, a) in phase_allocs.iter_mut().zip(ft.allocs) {
                     *acc += a as u64;
                 }
@@ -337,6 +339,12 @@ fn main() {
         let pixels = app.render_rgba().expect("render");
         png(path, &pixels, width as usize, height as usize, png_scale);
     }
+    if std::env::var_os("VEXART_SEGDUMP").is_some() {
+        for (i, seg) in app.paint().segments().iter().enumerate() {
+            let kinds: Vec<(u16, u32)> = seg.commands.commands().map(|c| (c.kind, c.count)).collect();
+            eprintln!("segment {i}: scissor {:?} texts {} batches {:?}", seg.scissor, seg.texts.len(), kinds);
+        }
+    }
     let nodes = app.tree().len();
 
     let mb = |b: u64| b as f64 / 1048576.0;
@@ -345,7 +353,7 @@ fn main() {
 \"scope\":\"{}\",\"frames\":{frames},\"warmup\":{warmup},\"framesEmitted\":{emitted},\"framesSkipped\":{skipped},\"nodes\":{nodes},\
 \"startupToFirstFrameMs\":{startup_ms:.1},\"firstFrameMs\":{{\"layout\":{:.2},\"build\":{:.2},\"submit\":{:.2},\"present\":{:.2}}},\
 \"frameMs\":{{\"total\":{},\"layout\":{},\"build\":{},\"submit\":{},\"present\":{},\"e2e\":{}}},\
-\"batches\":{batches},\"glyphs\":{glyphs},\"payloadBytes\":{payload},\
+\"batches\":{batches},\"segments\":{segments},\"glyphs\":{glyphs},\"payloadBytes\":{payload},\
 \"allocsPerFrame\":{allocs_per_frame:.1},\"allocsPerFramePhases\":{{\"layout\":{:.1},\"build\":{:.1},\"submit\":{:.1},\"present\":{:.1}}},\
 \"rssMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0},\"peak\":{:.0}}},\
 \"footprintMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0}}},\
