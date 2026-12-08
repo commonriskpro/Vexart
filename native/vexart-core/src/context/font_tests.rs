@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::font;
-use crate::status::ERR_GPU_DEVICE_LOST;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -143,7 +142,7 @@ fn test_render_text_forwards_italic_to_fallback_lookup() {
     let text = MISSING.to_string();
     for (weight, italic) in [(701u16, true), (703, false)] {
         match context.render_text(target, &text, &style(weight, italic, &["sans-serif"])) {
-            Err(error) if error.code() == ERR_GPU_DEVICE_LOST => return,
+            Err(Error::GpuDeviceLost) => return,
             result => {
                 result.expect("render_text");
             }

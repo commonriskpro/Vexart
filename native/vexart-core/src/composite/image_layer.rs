@@ -2,7 +2,7 @@
 // Image layer rendering and affine quad transforms.
 
 use crate::composite::target;
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::error::{Error, Result};
 use crate::paint::instances::{BridgeImageInstance, BridgeImageTransformInstance};
 use crate::paint::PaintContext;
 use bytemuck::bytes_of;
@@ -28,9 +28,9 @@ pub(crate) fn composite_render_image_layer(
     h: f32,
     _z: u32,
     clear_rgba: u32,
-) -> i32 {
+) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
 
     // Look up target and image.
@@ -43,7 +43,7 @@ pub(crate) fn composite_render_image_layer(
                 .and_then(|l| l.scissor)
                 .or(r.scissor),
         ),
-        None => return ERR_INVALID_HANDLE,
+        None => return Err(Error::InvalidHandle),
     };
 
     let tw = tw_u32 as f32;
@@ -212,7 +212,7 @@ pub(crate) fn composite_render_image_layer(
         pctx.wgpu.queue.submit(std::iter::once(cmd));
     }
 
-    OK
+    Ok(())
 }
 
 /// Composite a source image onto a target using an explicit transformed quad + opacity.
@@ -222,11 +222,11 @@ pub(crate) fn composite_render_image_transform_layer(
     pctx: &mut PaintContext,
     target: u64,
     image: u64,
-    params: &[u8],
+    instance: &BridgeImageTransformInstance,
     clear_rgba: u32,
-) -> i32 {
-    if target == 0 || params.len() < std::mem::size_of::<BridgeImageTransformInstance>() {
-        return ERR_INVALID_ARG;
+) -> Result<()> {
+    if target == 0 {
+        return Err(Error::invalid("target handle must be non-zero"));
     }
 
     let (tw_u32, th_u32, scissor, target_view_ptr) = match pctx.targets.get(target) {
@@ -239,7 +239,7 @@ pub(crate) fn composite_render_image_transform_layer(
                 .or(r.scissor),
             &r.view as *const wgpu::TextureView,
         ),
-        None => return ERR_INVALID_HANDLE,
+        None => return Err(Error::InvalidHandle),
     };
 
     let bind_group: *const wgpu::BindGroup = if let Some(img) = pctx.images.get(&image) {
@@ -248,10 +248,7 @@ pub(crate) fn composite_render_image_transform_layer(
         &pctx.fallback_bind_group as *const wgpu::BindGroup
     };
 
-    let instance = bytemuck::pod_read_unaligned::<BridgeImageTransformInstance>(
-        &params[..std::mem::size_of::<BridgeImageTransformInstance>()],
-    );
-    let instance_bytes = bytes_of(&instance);
+    let instance_bytes = bytes_of(instance);
 
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
     pctx.wgpu
@@ -375,7 +372,7 @@ pub(crate) fn composite_render_image_transform_layer(
         pctx.wgpu.queue.submit(std::iter::once(cmd));
     }
 
-    OK
+    Ok(())
 }
 
 /// Composite a retained source target onto another target using an explicit transformed quad + opacity.
@@ -384,21 +381,15 @@ pub(crate) fn composite_update_uniform(
     pctx: &mut PaintContext,
     target: u64,
     source_target: u64,
-    params: &[u8],
+    instance: &BridgeImageTransformInstance,
     clear_rgba: u32,
-) -> i32 {
-    if target == 0
-        || source_target == 0
-        || params.len() < std::mem::size_of::<BridgeImageTransformInstance>()
-    {
-        return ERR_INVALID_ARG;
+) -> Result<()> {
+    if target == 0 || source_target == 0 {
+        return Err(Error::invalid("target handles must be non-zero"));
     }
 
     let bind_group_ptr: *const wgpu::BindGroup = {
-        let source_rec = match pctx.targets.get_mut(source_target) {
-            Some(r) => r,
-            None => return ERR_INVALID_HANDLE,
-        };
+        let source_rec = pctx.targets.get_mut(source_target).ok_or(Error::InvalidHandle)?;
         let bg = source_rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
@@ -407,10 +398,7 @@ pub(crate) fn composite_update_uniform(
         bg as *const wgpu::BindGroup
     };
 
-    let instance = bytemuck::pod_read_unaligned::<BridgeImageTransformInstance>(
-        &params[..std::mem::size_of::<BridgeImageTransformInstance>()],
-    );
-    let instance_bytes = bytes_of(&instance);
+    let instance_bytes = bytes_of(instance);
 
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
     pctx.wgpu
@@ -418,10 +406,7 @@ pub(crate) fn composite_update_uniform(
         .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
 
     let target_view_ptr: *const wgpu::TextureView = {
-        let target_rec = match pctx.targets.get(target) {
-            Some(r) => r,
-            None => return ERR_INVALID_HANDLE,
-        };
+        let target_rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
         &target_rec.view as *const wgpu::TextureView
     };
 
@@ -532,7 +517,7 @@ pub(crate) fn composite_update_uniform(
         pctx.wgpu.queue.submit(std::iter::once(cmd));
     }
 
-    OK
+    Ok(())
 }
 
 /// Composite a batch of layers onto a target in a single render pass.
@@ -542,12 +527,12 @@ pub(crate) fn composite_layers_batch(
     pctx: &mut PaintContext,
     target: u64,
     items: &[BridgeLayerBatchItem],
-) -> i32 {
+) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
     if items.is_empty() {
-        return OK;
+        return Ok(());
     }
 
     let (tw_u32, th_u32, scissor, target_view_ptr) = match pctx.targets.get(target) {
@@ -560,7 +545,7 @@ pub(crate) fn composite_layers_batch(
                 .or(r.scissor),
             &r.view as *const wgpu::TextureView,
         ),
-        None => return ERR_INVALID_HANDLE,
+        None => return Err(Error::InvalidHandle),
     };
 
     // Ensure sample bind groups for all source targets and collect them.
@@ -568,12 +553,12 @@ pub(crate) fn composite_layers_batch(
     let mut instances = Vec::with_capacity(items.len());
     for item in items {
         if item.source_target == 0 {
-            return ERR_INVALID_ARG;
+            return Err(Error::invalid("layer source target must be non-zero"));
         }
-        let source_rec = match pctx.targets.get_mut(item.source_target) {
-            Some(r) => r,
-            None => return ERR_INVALID_HANDLE,
-        };
+        let source_rec = pctx
+            .targets
+            .get_mut(item.source_target)
+            .ok_or(Error::InvalidHandle)?;
         let bg = source_rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
@@ -718,7 +703,7 @@ pub(crate) fn composite_layers_batch(
         pctx.wgpu.queue.submit(std::iter::once(cmd));
     }
 
-    OK
+    Ok(())
 }
 
 /// Fused clipped-region composite.
@@ -739,10 +724,10 @@ pub(crate) fn composite_render_clipped_region(
     dest: u64,
     src: u64,
     params: &[u32; 6],
-) -> i32 {
+) -> Result<()> {
     let [dest_x, dest_y, w, h, src_x, src_y] = *params;
     if dest == 0 || src == 0 || dest == src || w == 0 || h == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("clipped region needs distinct non-zero targets and a non-empty size"));
     }
     let (tw, th, scissor) = match pctx.targets.get(dest) {
         Some(r) if r.active_layer.is_some() => (
@@ -750,17 +735,17 @@ pub(crate) fn composite_render_clipped_region(
             r.height,
             r.active_layer.as_ref().and_then(|l| l.scissor).or(r.scissor),
         ),
-        Some(_) => return ERR_INVALID_ARG,
-        None => return ERR_INVALID_HANDLE,
+        Some(_) => return Err(Error::invalid("clipped region destination has no active layer")),
+        None => return Err(Error::InvalidHandle),
     };
     match pctx.targets.get(src) {
         Some(r) if r.active_layer.is_none() => {
             if src_x.saturating_add(w) > r.width || src_y.saturating_add(h) > r.height {
-                return ERR_INVALID_ARG;
+                return Err(Error::invalid("clipped region window lies outside the source target"));
             }
         }
-        Some(_) => return ERR_INVALID_ARG,
-        None => return ERR_INVALID_HANDLE,
+        Some(_) => return Err(Error::invalid("clipped region source has an active layer")),
+        None => return Err(Error::InvalidHandle),
     }
     let src_bg_ptr: *const wgpu::BindGroup = {
         let rec = pctx.targets.get_mut(src).expect("checked above");
@@ -848,5 +833,5 @@ pub(crate) fn composite_render_clipped_region(
             layer.retained_sources.push(record);
         }
     }
-    OK
+    Ok(())
 }

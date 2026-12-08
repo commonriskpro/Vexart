@@ -2,9 +2,9 @@
 // Error code constants and ffi_guard! macro for panic safety at FFI boundary.
 // See design §7 and REQ-NB-003.
 
-// The codes are defined once, in `vexart_core::status`; this module is where the C ABI
-// (and its tests) name them.
-pub use vexart_core::status::{
+// The codes are defined once, in `ffi::status`; this module is where the exports
+// (and their tests) name them.
+pub use super::status::{
     ERR_GPU_DEVICE_LOST, ERR_INVALID_ARG, ERR_INVALID_FONT, ERR_INVALID_HANDLE,
     ERR_KITTY_TRANSPORT, ERR_LAYOUT_FAILED, ERR_OUT_OF_BUDGET, ERR_PANIC, ERR_SHADER_COMPILE,
     ERR_SHM_RING_FULL, OK,

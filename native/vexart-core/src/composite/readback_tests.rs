@@ -813,8 +813,7 @@ fn read_back_on(
 ) -> Vec<Vec<u8>> {
     use crate::composite::{readback_rgba, target_create, target_destroy};
     pctx.wgpu.force_readback_path(path);
-    let mut handle = 0u64;
-    assert_eq!(target_create(pctx, width, height, &mut handle), crate::status::OK);
+    let handle = target_create(pctx, width, height).unwrap();
     {
         let rec = pctx.targets.get(handle).unwrap();
         pctx.wgpu.queue.write_texture(
@@ -836,8 +835,7 @@ fn read_back_on(
     let outputs = (0..repeats)
         .map(|_| {
             let mut dst = vec![0xA5u8; pixels.len()];
-            let rc = readback_rgba(pctx, handle, dst.as_mut_ptr(), dst.len() as u32, std::ptr::null_mut());
-            assert_eq!(rc, crate::status::OK);
+            readback_rgba(pctx, handle, &mut dst).unwrap();
             dst
         })
         .collect::<Vec<_>>();
@@ -852,7 +850,7 @@ fn read_back_on(
         }
     }
     assert!(!rec.staging_mapped[0] && !rec.staging_mapped[1]);
-    target_destroy(pctx, handle);
+    target_destroy(pctx, handle).unwrap();
     outputs
 }
 

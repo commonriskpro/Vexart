@@ -2,8 +2,6 @@ use super::*;
 use std::mem;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::error::code_of;
-use crate::status::{ERR_INVALID_ARG, ERR_KITTY_TRANSPORT, OK};
 use crate::kitty::writer::test_sink::TestSink;
 
 // Each fixture owns its transport and SHM state, so tests do not share frame caches or
@@ -15,7 +13,7 @@ fn ring_guard() -> MutexGuard<'static, ()> {
 }
 
 /// A transport wired to a recording sink, with the old free-function call shapes
-/// (status codes in, status codes out) so each test reads as before.
+/// so each test reads as before.
 struct Fx {
     t: Transport,
     sink: TestSink,
@@ -39,41 +37,41 @@ impl Fx {
     fn force_write_failure(&self, value: bool) {
         self.sink.set_fail(value);
     }
-    fn set_transport_mode(&mut self, mode: u32) -> i32 {
-        code_of(self.t.set_mode(mode))
+    fn set_transport_mode(&mut self, mode: u32) -> Result<()> {
+        self.t.set_mode(mode)
     }
-    fn emit_direct_rgba_at(&mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32) -> i32 {
-        code_of(self.t.emit_direct_rgba_at(frame(rgba, w, h), place(id, col, row, z)))
+    fn emit_direct_rgba_at(&mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32) -> Result<()> {
+        self.t.emit_direct_rgba_at(frame(rgba, w, h), place(id, col, row, z))
     }
     fn emit_direct_rgba_at_with_stats(
         &mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32,
-    ) -> (i32, DirectEmitStats) {
+    ) -> (Result<()>, DirectEmitStats) {
         let (result, stats) = self.t.emit_direct_rgba_at_with_stats(frame(rgba, w, h), place(id, col, row, z));
-        (code_of(result), stats)
+        (result, stats)
     }
     fn emit_shm_rgba_at_with_stats(
         &mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32,
-    ) -> (i32, ShmTransferStats) {
+    ) -> (Result<()>, ShmTransferStats) {
         let (result, stats) = self.t.emit_shm_rgba_at_with_stats(frame(rgba, w, h), place(id, col, row, z));
-        (code_of(result), stats)
+        (result, stats)
     }
     #[allow(clippy::too_many_arguments)]
     fn emit_shm_rgba_with_owner(
         &mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32, owner: Option<&mut u64>,
-    ) -> (i32, ShmTransferStats) {
+    ) -> (Result<()>, ShmTransferStats) {
         let (result, stats) = self.t.emit_shm_rgba_with_owner(frame(rgba, w, h), place(id, col, row, z), owner);
-        (code_of(result), stats)
+        (result, stats)
     }
     #[allow(clippy::too_many_arguments)]
     fn emit_region_rgba_with_stats(
         &mut self, rgba: &[u8], id: u32, rx: u32, ry: u32, rw: u32, rh: u32, mode: u32,
-    ) -> (i32, ShmTransferStats) {
+    ) -> (Result<()>, ShmTransferStats) {
         let (result, stats) = self.t.emit_region_rgba_with_stats(rgba, id, rx, ry, rw, rh, mode);
-        (code_of(result), stats)
+        (result, stats)
     }
-    fn emit_frame(&mut self, pctx: &mut PaintContext, target: u64, id: u32) -> i32 {
+    fn emit_frame(&mut self, pctx: &mut PaintContext, target: u64, id: u32) -> Result<()> {
         let mut stats = NativePresentationStats::default();
-        code_of(self.t.emit_frame_with_stats(pctx, target, id, &mut stats))
+        self.t.emit_frame_with_stats(pctx, target, id, &mut stats)
     }
     fn image_frame(&self, id: u32) -> Option<u32> {
         self.t.frames.image_frame(id)
@@ -139,30 +137,30 @@ fn hash_scan_count() -> usize {
 #[test]
 fn test_set_transport_mode_valid() {
     let mut fx = Fx::new();
-    assert_eq!(fx.set_transport_mode(0), OK);
-    assert_eq!(fx.set_transport_mode(2), OK);
+    assert!(fx.set_transport_mode(0).is_ok());
+    assert!(fx.set_transport_mode(2).is_ok());
 }
 
 #[test]
 fn test_set_transport_mode_invalid() {
     let mut fx = Fx::new();
-    assert_eq!(fx.set_transport_mode(1), ERR_INVALID_ARG);
-    assert_eq!(fx.set_transport_mode(3), ERR_INVALID_ARG);
-    assert_eq!(fx.set_transport_mode(99), ERR_INVALID_ARG);
+    assert!(matches!(fx.set_transport_mode(1), Err(Error::InvalidArg(_))));
+    assert!(matches!(fx.set_transport_mode(3), Err(Error::InvalidArg(_))));
+    assert!(matches!(fx.set_transport_mode(99), Err(Error::InvalidArg(_))));
 }
 
 #[test]
 fn test_transport_mode_is_per_transport() {
     // Set to shm (2), verify it reads back correctly.
     let mut fx = Fx::new();
-    fx.set_transport_mode(2);
+    fx.set_transport_mode(2).unwrap();
     assert_eq!(fx.t.mode(), 2);
     // Reset to direct.
-    fx.set_transport_mode(0);
+    fx.set_transport_mode(0).unwrap();
     assert_eq!(fx.t.mode(), 0);
     // A second transport has its own mode.
     let other = Fx::new();
-    fx.set_transport_mode(2);
+    fx.set_transport_mode(2).unwrap();
     assert_eq!(other.t.mode(), 0);
 }
 
@@ -192,10 +190,7 @@ fn test_failed_output_does_not_advance_frame() {
     let rgba = [0x10, 0x20, 0x30, 0xff];
     fx.force_write_failure(true);
 
-    assert_eq!(
-        fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 0, 0, 0),
-        ERR_KITTY_TRANSPORT
-    );
+    assert!(matches!(fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 0, 0, 0), Err(Error::Transport(_))));
     assert!(fx.image_frame(image_id).is_none());
 
     fx.force_write_failure(false);
@@ -211,11 +206,11 @@ fn test_shm_write_failure_unlinks_segment_fail_closed() {
     fx.force_write_failure(true);
 
     let (rc, _) = fx.emit_shm_rgba_at_with_stats(&rgba, 1, 1, image_id, 0, 0, 0);
-    assert_eq!(rc, ERR_KITTY_TRANSPORT);
+    assert!(matches!(rc, Err(Error::Transport(_))));
 
     // Region in SHM mode (mode 2)
     let (rc_region, _) = fx.emit_region_rgba_with_stats(&rgba, image_id, 0, 0, 1, 1, 2);
-    assert_eq!(rc_region, ERR_KITTY_TRANSPORT);
+    assert!(matches!(rc_region, Err(Error::Transport(_))));
 
     fx.force_write_failure(false);
     fx.forget_image_frame(image_id);
@@ -250,7 +245,7 @@ fn test_identical_payload_skips_direct_output() {
     fx.record_image_geometry(image_id, 1, 1);
     fx.record_payload(image_id, digest);
 
-    assert_eq!(fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 2, 3, 4), OK);
+    assert!(fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 2, 3, 4).is_ok());
 
     fx.force_write_failure(false);
     fx.forget_image_frame(image_id);
@@ -269,10 +264,7 @@ fn test_changed_pixels_attempt_output_and_keep_previous_digest_on_failure() {
     fx.record_payload(image_id, previous_digest);
     fx.force_write_failure(true);
 
-    assert_eq!(
-        fx.emit_direct_rgba_at(&changed, 1, 1, image_id, 2, 3, 4),
-        ERR_KITTY_TRANSPORT
-    );
+    assert!(matches!(fx.emit_direct_rgba_at(&changed, 1, 1, image_id, 2, 3, 4), Err(Error::Transport(_))));
     assert!(!fx.payload_unchanged(image_id, changed_digest));
     assert!(fx.payload_unchanged(image_id, previous_digest));
 
@@ -292,10 +284,7 @@ fn test_changed_metadata_attempts_output() {
     fx.record_payload(image_id, previous_digest);
     fx.force_write_failure(true);
 
-    assert_eq!(
-        fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 2, 4, 4),
-        ERR_KITTY_TRANSPORT
-    );
+    assert!(matches!(fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 2, 4, 4), Err(Error::Transport(_))));
     assert!(!fx.payload_unchanged(image_id, changed_digest));
     assert!(fx.payload_unchanged(image_id, previous_digest));
 
@@ -311,10 +300,7 @@ fn test_failed_output_does_not_commit_digest() {
     let digest = payload_hash(&rgba, 1, 1, 0, 0, 0);
     fx.force_write_failure(true);
 
-    assert_eq!(
-        fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 0, 0, 0),
-        ERR_KITTY_TRANSPORT
-    );
+    assert!(matches!(fx.emit_direct_rgba_at(&rgba, 1, 1, image_id, 0, 0, 0), Err(Error::Transport(_))));
     assert!(!fx.payload_unchanged(image_id, digest));
     assert!(fx.image_frame(image_id).is_none());
 
@@ -336,7 +322,7 @@ fn test_payload_cache_consumes_one_rgba_scan_per_attempt() {
     reset_hash_scan_count();
     fx.force_write_failure(false);
 
-    assert_eq!(fx.emit_direct_rgba_at(&changed, 1, 1, image_id, 0, 0, 0), OK);
+    assert!(fx.emit_direct_rgba_at(&changed, 1, 1, image_id, 0, 0, 0).is_ok());
     assert_eq!(hash_scan_count(), 1);
 
     // SHM mode hashes the RGBA buffer exactly once per emit attempt.
@@ -386,7 +372,7 @@ fn test_failed_resize_transmit_preserves_previous_geometry() {
     fx.record_payload(image_id, previous_digest);
     fx.force_write_failure(true);
 
-    assert_eq!(
+    assert!(matches!(
         fx.emit_direct_rgba_at(
             &[0x11, 0x20, 0x30, 0xff, 0x11, 0x20, 0x30, 0xff,],
             2,
@@ -396,8 +382,8 @@ fn test_failed_resize_transmit_preserves_previous_geometry() {
             0,
             0,
         ),
-        ERR_KITTY_TRANSPORT
-    );
+        Err(Error::Transport(_))
+    ));
     assert_eq!(fx.image_frame(image_id), Some(1));
     assert_eq!(fx.image_geometry(image_id), Some((1, 1)));
     assert!(fx.payload_unchanged(image_id, previous_digest));
@@ -416,7 +402,7 @@ fn test_region_patch_does_not_replace_root_geometry() {
 
     let result =
         fx.emit_region_rgba_with_stats(&[0x10, 0x20, 0x30, 0xff], image_id, 8, 4, 1, 1, 0);
-    assert_eq!(result.0, OK);
+    assert!(result.0.is_ok());
     assert_eq!(fx.image_geometry(image_id), Some((200, 120)));
 
     fx.forget_image_frame(image_id);
@@ -429,7 +415,7 @@ fn test_region_patch_does_not_replace_root_geometry() {
 fn present_shm(fx: &mut Fx, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32) {
     fx.force_write_failure(false);
     let (rc, _) = fx.emit_shm_rgba_at_with_stats(rgba, w, h, id, col, row, 0);
-    assert_eq!(rc, OK);
+    rc.unwrap();
     fx.cleanup_all_shm_handles();
 }
 
@@ -440,10 +426,10 @@ fn shm_would_skip(fx: &mut Fx, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, r
     let (rc, stats) = fx.emit_shm_rgba_at_with_stats(rgba, w, h, id, col, row, 0);
     fx.force_write_failure(false);
     assert!(fx.shm_ring_is_drained());
-    if rc == OK {
+    if rc.is_ok() {
         assert_eq!((stats.raw_bytes, stats.payload_bytes, stats.shm_prepare_us), (0, 0, 0));
     }
-    rc == OK
+    rc.is_ok()
 }
 
 #[test]
@@ -530,7 +516,7 @@ fn test_shm_owned_transfer_never_skips_and_invalidates_digest() {
     let mut handle = 0u64;
     fx.force_write_failure(false);
     let (rc, _) = fx.emit_shm_rgba_with_owner(&rgba, 1, 1, id, 0, 0, 0, Some(&mut handle));
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert_ne!(handle, 0);
     fx.shm_release(handle);
     // The owned transfer replaced the terminal image, so the old digest is stale.
@@ -734,7 +720,7 @@ fn direct_stream_decodes_to_the_input_across_hits_misses_and_resizes() {
                 .map(|frame| fx.emit_direct_rgba_at(frame, width, height, image_id, 2, 3, 1))
                 .collect::<Vec<_>>()
         });
-        assert!(rcs.iter().all(|&rc| rc == OK));
+        assert!(rcs.iter().all(|rc| rc.is_ok()));
         let images = decode_transmitted_images(&writes.concat());
         assert_eq!(images.len(), frames.len());
         for (decoded, frame) in images.iter().zip(&frames) {
@@ -742,7 +728,7 @@ fn direct_stream_decodes_to_the_input_across_hits_misses_and_resizes() {
         }
         // The same frame at the same placement is skipped (dedup unchanged)...
         let (rc, writes) = fx.capture(|fx| fx.emit_direct_rgba_at(&frames[3], width, height, image_id, 2, 3, 1));
-        assert_eq!(rc, OK);
+        rc.unwrap();
         assert!(writes.is_empty());
         // ...but not at another placement.
         let (_, writes) = fx.capture(|fx| fx.emit_direct_rgba_at(&frames[3], width, height, image_id, 4, 3, 1));
@@ -764,7 +750,7 @@ fn direct_emit_reports_compression_stats_and_zeroes_for_skipped_frames() {
     let frame = ui_like_frame(width, height, 2);
     let ((rc, stats), writes) =
         fx.capture(|fx| fx.emit_direct_rgba_at_with_stats(&frame, width, height, image_id, 0, 0, 0));
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert_eq!(writes.len(), 1);
     assert_eq!(stats.raw_bytes, frame.len() as u64);
     assert!(stats.compressed);
@@ -772,7 +758,7 @@ fn direct_emit_reports_compression_stats_and_zeroes_for_skipped_frames() {
     // The payload is exactly the zlib stream that was base64-transmitted.
     let ((rc, again), writes) =
         fx.capture(|fx| fx.emit_direct_rgba_at_with_stats(&frame, width, height, image_id, 0, 0, 0));
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert!(writes.is_empty());
     assert_eq!((again.raw_bytes, again.payload_bytes, again.compress_us, again.write_us), (0, 0, 0, 0));
     assert!(!again.compressed);
@@ -796,7 +782,7 @@ fn dedup_digest_is_unchanged_by_how_the_pixels_are_banded() {
     // The emit path records exactly this digest, so it is what dedup compares.
     let image_id = 40_120;
     let (rc, _) = fx.capture(|fx| fx.emit_direct_rgba_at(&frame, 300, 450, image_id, 2, 3, 1));
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert!(fx.payload_unchanged(image_id, digest));
     fx.forget_image_frame(image_id);
 }
@@ -819,8 +805,7 @@ fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() 
     let (width, height) = (333u32, 211u32);
     for (index, path) in paths.into_iter().enumerate() {
         pctx.wgpu.force_readback_path(path);
-        let mut target = 0u64;
-        assert_eq!(target_create(&mut pctx, width, height, &mut target), OK);
+        let target = target_create(&mut pctx, width, height).unwrap();
         let mut state = 0x5151_u64 + index as u64;
         let mut upload = |pctx: &PaintContext, seed: u32| {
             let mut pixels = ui_like_frame(width, height, seed);
@@ -840,13 +825,13 @@ fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() 
             );
         };
         let image_id = 40_130 + index as u32;
-        fx.set_transport_mode(0);
+        fx.set_transport_mode(0).unwrap();
         for seed in [0u32, 1, 1, 0, 2] {
             upload(&pctx, seed);
             let mut expected = vec![0u8; (width * height * 4) as usize];
-            assert_eq!(readback_rgba(&mut pctx, target, expected.as_mut_ptr(), expected.len() as u32, std::ptr::null_mut()), OK);
+            readback_rgba(&mut pctx, target, &mut expected).unwrap();
             let (rc, writes) = fx.capture(|fx| fx.emit_frame(&mut pctx, target, image_id));
-            assert_eq!(rc, OK);
+            rc.unwrap();
             let images = decode_transmitted_images(&writes.concat());
             // Identical consecutive content is skipped, otherwise one image per emit.
             assert!(images.len() <= 1);
@@ -855,7 +840,7 @@ fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() 
             }
         }
         fx.forget_image_frame(image_id);
-        target_destroy(&mut pctx, target);
+        target_destroy(&mut pctx, target).unwrap();
     }
     force_animation_support(None);
 }

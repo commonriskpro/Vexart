@@ -4,7 +4,7 @@
 
 pub(crate) mod atlas;
 
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::error::{Error, Result};
 use crate::paint::PaintContext;
 
 struct PreparedGlyphDraw {
@@ -20,11 +20,11 @@ pub(crate) fn dispatch_glyph_instances(
     pctx: &mut PaintContext,
     target: u64,
     glyphs: &[crate::paint::instances::MsdfGlyphInstance],
-) -> i32 {
+) -> Result<()> {
     use std::collections::BTreeMap;
 
     if glyphs.is_empty() {
-        return OK;
+        return Ok(());
     }
 
     // 1. Resolve target, render view, active layer, and scissor:
@@ -97,14 +97,14 @@ pub(crate) fn dispatch_glyph_instances(
         let rec_ptr: *mut crate::composite::target::TargetRecord =
             match pctx.targets.get_mut(target) {
                 Some(r) => r as *mut _,
-                None => return ERR_INVALID_HANDLE,
+                None => return Err(Error::InvalidHandle),
             };
 
         let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
         let layer: &mut crate::composite::target::ActiveLayerRecord =
             match unsafe { (*rec_ptr).active_layer.as_mut() } {
                 Some(l) => l,
-                None => return ERR_INVALID_ARG,
+                None => return Err(Error::invalid("text dispatch: target has no active layer")),
             };
 
         let load_op = if layer.first_pass {
@@ -253,7 +253,7 @@ pub(crate) fn dispatch_glyph_instances(
         }
     }
 
-    OK
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,7 +265,7 @@ mod tests {
         let mut pctx = PaintContext::new();
         let glyphs: Vec<crate::paint::instances::MsdfGlyphInstance> = Vec::new();
         let rc = dispatch_glyph_instances(&mut pctx, 0, &glyphs);
-        assert_eq!(rc, OK);
+        rc.unwrap();
     }
 
     #[test]
@@ -285,25 +285,15 @@ mod tests {
         glyphs[2].h = 20.0;
 
         let rc = dispatch_glyph_instances(&mut pctx, 0, &glyphs);
-        assert_eq!(rc, OK);
+        rc.unwrap();
     }
 
     #[test]
     fn dispatch_glyph_instances_should_render_to_target_active_layer_and_honor_scissor() {
         let mut pctx = PaintContext::new();
-        let mut target = 0u64;
-        assert_eq!(
-            crate::composite::target_create(&mut pctx, 128, 128, &mut target),
-            OK
-        );
-        assert_eq!(
-            crate::composite::target_set_scissor(&mut pctx, target, 10, 10, 40, 40),
-            OK
-        );
-        assert_eq!(
-            crate::composite::target_begin_layer(&mut pctx, target, 0, 0),
-            OK
-        );
+        let target = crate::composite::target_create(&mut pctx, 128, 128).unwrap();
+        crate::composite::target_set_scissor(&mut pctx, target, 10, 10, 40, 40).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
 
         let glyph = crate::paint::instances::MsdfGlyphInstance {
             w: 12.0,
@@ -312,29 +302,19 @@ mod tests {
             ..Default::default()
         };
         let rc = dispatch_glyph_instances(&mut pctx, target, &[glyph]);
-        assert_eq!(rc, OK);
+        rc.unwrap();
 
-        assert_eq!(crate::composite::target_end_layer(&mut pctx, target), OK);
-        assert_eq!(crate::composite::target_destroy(&mut pctx, target), OK);
+        crate::composite::target_end_layer(&mut pctx, target).unwrap();
+        crate::composite::target_destroy(&mut pctx, target).unwrap();
     }
 
     #[test]
     fn dispatch_glyph_instances_should_handle_out_of_bounds_scissor_gracefully() {
         let mut pctx = PaintContext::new();
-        let mut target = 0u64;
-        assert_eq!(
-            crate::composite::target_create(&mut pctx, 64, 64, &mut target),
-            OK
-        );
+        let target = crate::composite::target_create(&mut pctx, 64, 64).unwrap();
         // Scissor entirely outside target bounds
-        assert_eq!(
-            crate::composite::target_set_scissor(&mut pctx, target, 200, 200, 50, 50),
-            OK
-        );
-        assert_eq!(
-            crate::composite::target_begin_layer(&mut pctx, target, 0, 0),
-            OK
-        );
+        crate::composite::target_set_scissor(&mut pctx, target, 200, 200, 50, 50).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
 
         let glyph = crate::paint::instances::MsdfGlyphInstance {
             w: 10.0,
@@ -343,24 +323,17 @@ mod tests {
             ..Default::default()
         };
         let rc = dispatch_glyph_instances(&mut pctx, target, &[glyph]);
-        assert_eq!(rc, OK);
+        rc.unwrap();
 
-        assert_eq!(crate::composite::target_end_layer(&mut pctx, target), OK);
-        assert_eq!(crate::composite::target_destroy(&mut pctx, target), OK);
+        crate::composite::target_end_layer(&mut pctx, target).unwrap();
+        crate::composite::target_destroy(&mut pctx, target).unwrap();
     }
 
     #[test]
     fn test_persistent_pass_interleaved_with_glyph_instances() {
         let mut pctx = PaintContext::new();
-        let mut target = 0u64;
-        assert_eq!(
-            crate::composite::target_create(&mut pctx, 64, 64, &mut target),
-            OK
-        );
-        assert_eq!(
-            crate::composite::target_begin_layer(&mut pctx, target, 0, 0),
-            OK
-        );
+        let target = crate::composite::target_create(&mut pctx, 64, 64).unwrap();
+        crate::composite::target_begin_layer(&mut pctx, target, 0, 0).unwrap();
 
         // 1. Dispatch a paint rect to create and hold open a persistent render pass
         let rect = crate::paint::instances::BridgeShapeRectInstance {
@@ -404,7 +377,7 @@ mod tests {
             atlas_id: 1,
             ..Default::default()
         };
-        assert_eq!(dispatch_glyph_instances(&mut pctx, target, &[glyph]), OK);
+        dispatch_glyph_instances(&mut pctx, target, &[glyph]).unwrap();
 
         // The persistent pass must survive the glyph dispatch.
         {
@@ -422,7 +395,7 @@ mod tests {
         }
 
         // 4. End layer cleanly
-        assert_eq!(crate::composite::target_end_layer(&mut pctx, target), OK);
-        assert_eq!(crate::composite::target_destroy(&mut pctx, target), OK);
+        crate::composite::target_end_layer(&mut pctx, target).unwrap();
+        crate::composite::target_destroy(&mut pctx, target).unwrap();
     }
 }

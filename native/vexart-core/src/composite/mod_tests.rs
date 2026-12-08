@@ -3,27 +3,25 @@ use super::*;
 #[test]
 fn test_target_set_reset_scissor_invalid_args() {
     let mut pctx = PaintContext::new();
-    assert_eq!(target_set_scissor(&mut pctx, 0, 10, 10, 50, 50), ERR_INVALID_ARG);
-    assert_eq!(target_reset_scissor(&mut pctx, 0), ERR_INVALID_ARG);
-    assert_eq!(target_set_scissor(&mut pctx, 999999, 10, 10, 50, 50), ERR_INVALID_HANDLE);
-    assert_eq!(target_reset_scissor(&mut pctx, 999999), ERR_INVALID_HANDLE);
+    assert!(matches!(target_set_scissor(&mut pctx, 0, 10, 10, 50, 50), Err(Error::InvalidArg(_))));
+    assert!(matches!(target_reset_scissor(&mut pctx, 0), Err(Error::InvalidArg(_))));
+    assert_eq!(target_set_scissor(&mut pctx, 999999, 10, 10, 50, 50), Err(Error::InvalidHandle));
+    assert_eq!(target_reset_scissor(&mut pctx, 999999), Err(Error::InvalidHandle));
 }
 
 #[test]
 fn test_target_set_reset_scissor_valid() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
     assert_ne!(handle, 0);
 
-    assert_eq!(target_set_scissor(&mut pctx, handle, 5, 10, 20, 30), OK);
+    target_set_scissor(&mut pctx, handle, 5, 10, 20, 30).unwrap();
     assert_eq!(pctx.targets.get(handle).unwrap().scissor, Some([5, 10, 20, 30]));
 
-    assert_eq!(target_reset_scissor(&mut pctx, handle), OK);
+    target_reset_scissor(&mut pctx, handle).unwrap();
     assert_eq!(pctx.targets.get(handle).unwrap().scissor, None);
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
@@ -49,65 +47,41 @@ fn test_rect_parse_from_bytes() {
 #[test]
 fn readback_rgba_should_fail_when_buffer_is_too_small() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 100];
     // 64 * 64 * 4 = 16384 bytes needed; capacity 100 is too small.
-    let status = readback_rgba(
-        &mut pctx,
-        handle,
-        buf.as_mut_ptr(),
-        100,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_rgba(&mut pctx, handle, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_rgba_should_fail_when_dimensions_overflow() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 16];
 
     // Case 1: width * height overflows u32
     pctx.targets.get_mut(handle).unwrap().width = u32::MAX;
-    let status1 = readback_rgba(
-        &mut pctx,
-        handle,
-        buf.as_mut_ptr(),
-        u32::MAX,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status1, ERR_INVALID_ARG);
+    let status1 = readback_rgba(&mut pctx, handle, &mut buf);
+    assert!(matches!(status1, Err(Error::InvalidArg(_))));
 
     // Case 2: (width * height) * 4 overflows u32
     pctx.targets.get_mut(handle).unwrap().width = 1 << 30;
     pctx.targets.get_mut(handle).unwrap().height = 1;
-    let status2 = readback_rgba(
-        &mut pctx,
-        handle,
-        buf.as_mut_ptr(),
-        u32::MAX,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status2, ERR_INVALID_ARG);
+    let status2 = readback_rgba(&mut pctx, handle, &mut buf);
+    assert!(matches!(status2, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_fail_on_overflow_or_buffer_too_small() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 64];
 
@@ -116,15 +90,8 @@ fn readback_region_rgba_should_fail_on_overflow_or_buffer_too_small() {
     rect_small[8..12].copy_from_slice(&10u32.to_le_bytes()); // w = 10
     rect_small[12..16].copy_from_slice(&10u32.to_le_bytes()); // h = 10
 
-    let status_small = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_small,
-        buf.as_mut_ptr(),
-        64,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status_small, ERR_INVALID_ARG);
+    let status_small = readback_region_rgba(&mut pctx, handle, &rect_small, &mut buf);
+    assert!(matches!(status_small, Err(Error::InvalidArg(_))));
 
     // Target with overflow dimensions in region
     pctx.targets.get_mut(handle).unwrap().width = u32::MAX;
@@ -133,17 +100,10 @@ fn readback_region_rgba_should_fail_on_overflow_or_buffer_too_small() {
     rect_overflow[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // rw = u32::MAX
     rect_overflow[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // rh = u32::MAX
 
-    let status_overflow = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_overflow,
-        buf.as_mut_ptr(),
-        u32::MAX,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status_overflow, ERR_INVALID_ARG);
+    let status_overflow = readback_region_rgba(&mut pctx, handle, &rect_overflow, &mut buf);
+    assert!(matches!(status_overflow, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 fn make_test_rect(x: u32, y: u32, w: u32, h: u32) -> [u8; 16] {
@@ -158,203 +118,104 @@ fn make_test_rect(x: u32, y: u32, w: u32, h: u32) -> [u8; 16] {
 #[test]
 fn readback_region_rgba_should_fail_when_dimensions_are_zero() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 256];
 
     // rw == 0
     let rect_zero_w = make_test_rect(0, 0, 0, 10);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_zero_w,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_zero_w, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // rh == 0
     let rect_zero_h = make_test_rect(0, 0, 10, 0);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_zero_h,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_zero_h, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // both zero
     let rect_both_zero = make_test_rect(0, 0, 0, 0);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_both_zero,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_both_zero, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_fail_when_origin_is_out_of_bounds() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 256];
 
     // rx == tw (64)
     let rect_rx_eq_tw = make_test_rect(64, 0, 4, 4);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_rx_eq_tw,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_rx_eq_tw, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // rx > tw (100 > 64)
     let rect_rx_gt_tw = make_test_rect(100, 0, 4, 4);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_rx_gt_tw,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_rx_gt_tw, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // ry == th (64)
     let rect_ry_eq_th = make_test_rect(0, 64, 4, 4);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_ry_eq_th,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_ry_eq_th, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // ry > th (100 > 64)
     let rect_ry_gt_th = make_test_rect(0, 100, 4, 4);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_ry_gt_th,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_ry_gt_th, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_fail_when_region_exceeds_bounds_preventing_silent_clamping() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 1024];
 
     // rx < tw but rx + rw > tw (60 + 10 = 70 > 64)
     let rect_x_overflow = make_test_rect(60, 0, 10, 10);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_x_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_x_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // ry < th but ry + rh > th (0, 60 + 10 = 70 > 64)
     let rect_y_overflow = make_test_rect(0, 60, 10, 10);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_y_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_y_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // rx = 0, rw > tw (65 > 64)
     let rect_w_overflow = make_test_rect(0, 0, 65, 10);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_w_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_w_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // ry = 0, rh > th (65 > 64)
     let rect_h_overflow = make_test_rect(0, 0, 10, 65);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_h_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_h_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_fail_on_arithmetic_overflow() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     let mut buf = vec![0u8; 64];
 
     // rx + rw overflows u32
     let rect_rx_overflow = make_test_rect(u32::MAX, 0, 1, 1);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_rx_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_rx_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // ry + rh overflows u32
     let rect_ry_overflow = make_test_rect(0, u32::MAX, 1, 1);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_ry_overflow,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_ry_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // Byte calculation overflow (rw * rh * 4 overflows u32)
     // Set target dimensions large to pass bounds check first.
@@ -362,102 +223,55 @@ fn readback_region_rgba_should_fail_on_arithmetic_overflow() {
     pctx.targets.get_mut(handle).unwrap().height = u32::MAX;
 
     let rect_mul_overflow = make_test_rect(0, 0, u32::MAX, u32::MAX);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_mul_overflow,
-        buf.as_mut_ptr(),
-        u32::MAX,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_mul_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     let rect_bytes_overflow = make_test_rect(0, 0, 1 << 30, 1);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_bytes_overflow,
-        buf.as_mut_ptr(),
-        u32::MAX,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_bytes_overflow, &mut buf);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_fail_when_dst_cap_is_smaller_than_needed() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     // rw = 10, rh = 10 requires 10 * 10 * 4 = 400 bytes.
     let rect = make_test_rect(0, 0, 10, 10);
     let mut buf = vec![0u8; 400];
 
     // Capacity 399 < 400
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect,
-        buf.as_mut_ptr(),
-        399,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect, &mut buf[..399]);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
     // Capacity 0 < 400
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect,
-        buf.as_mut_ptr(),
-        0,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, ERR_INVALID_ARG);
+    let status = readback_region_rgba(&mut pctx, handle, &rect, &mut buf[..0]);
+    assert!(matches!(status, Err(Error::InvalidArg(_))));
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
 fn readback_region_rgba_should_succeed_for_valid_bounded_region() {
     let mut pctx = PaintContext::new();
-    let mut handle = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle);
-    assert_eq!(rc, OK);
+    let handle = target_create(&mut pctx, 64, 64).unwrap();
 
     // Interior sub-region: x=10, y=10, w=20, h=20 (right=30 <= 64, bottom=30 <= 64)
     let rect = make_test_rect(10, 10, 20, 20);
     let needed = 20 * 20 * 4;
     let mut buf = vec![0u8; needed as usize];
-    let mut stats = FrameStats::default();
 
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect,
-        buf.as_mut_ptr(),
-        needed,
-        &mut stats,
-    );
-    assert_eq!(status, OK);
+    let status = readback_region_rgba(&mut pctx, handle, &rect, &mut buf);
+    assert!(status.is_ok());
 
     // Edge-aligned region touching boundary: x=44, y=44, w=20, h=20 (right=64 == tw, bottom=64 == th)
     let rect_edge = make_test_rect(44, 44, 20, 20);
-    let status = readback_region_rgba(
-        &mut pctx,
-        handle,
-        &rect_edge,
-        buf.as_mut_ptr(),
-        needed,
-        std::ptr::null_mut(),
-    );
-    assert_eq!(status, OK);
+    let status = readback_region_rgba(&mut pctx, handle, &rect_edge, &mut buf);
+    assert!(status.is_ok());
 
-    assert_eq!(target_destroy(&mut pctx, handle), OK);
+    target_destroy(&mut pctx, handle).unwrap();
 }
 
 #[test]
@@ -465,24 +279,20 @@ fn test_target_create_destroy_pool_reuse() {
     let mut pctx = PaintContext::new();
     assert_eq!(pctx.texture_pool.available_count(), 0);
 
-    let mut handle1 = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle1);
-    assert_eq!(rc, OK);
+    let handle1 = target_create(&mut pctx, 64, 64).unwrap();
     assert_eq!(pctx.texture_pool.available_count(), 0);
 
     let rc = target_destroy(&mut pctx, handle1);
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert_eq!(pctx.texture_pool.available_count(), 1);
     assert_eq!(pctx.texture_pool.count_for_key(64, 64), 1);
 
-    let mut handle2 = 0u64;
-    let rc = target_create(&mut pctx, 64, 64, &mut handle2);
-    assert_eq!(rc, OK);
+    let handle2 = target_create(&mut pctx, 64, 64).unwrap();
     // Should have reused the pooled texture:
     assert_eq!(pctx.texture_pool.available_count(), 0);
 
     let rc = target_destroy(&mut pctx, handle2);
-    assert_eq!(rc, OK);
+    rc.unwrap();
     assert_eq!(pctx.texture_pool.available_count(), 1);
 }
 
@@ -522,48 +332,31 @@ fn fill_pattern_target(pctx: &mut PaintContext, w: u32, h: u32) -> u64 {
     }
     let img = pctx.alloc_image_handle();
     assert!(pctx.upload_image_record(img, &rgba, w, h));
-    let mut target = 0u64;
-    assert_eq!(target_create(pctx, w, h, &mut target), OK);
-    assert_eq!(target_begin_layer(pctx, target, 0, 0), OK);
-    assert_eq!(
-        composite_render_image_layer(pctx, target, img, 0.0, 0.0, w as f32, h as f32, 0, 0),
-        OK
-    );
-    assert_eq!(target_end_layer(pctx, target), OK);
+    let target = target_create(pctx, w, h).unwrap();
+    target_begin_layer(pctx, target, 0, 0).unwrap();
+    composite_render_image_layer(pctx, target, img, 0.0, 0.0, w as f32, h as f32, 0, 0).unwrap();
+    target_end_layer(pctx, target).unwrap();
     target
 }
 
 /// Composite `image` onto a fresh `w`x`h` target and read it back.
 fn image_pixels(pctx: &mut PaintContext, image: u64, w: u32, h: u32) -> Vec<u8> {
-    let mut out_target = 0u64;
-    assert_eq!(target_create(pctx, w, h, &mut out_target), OK);
-    assert_eq!(target_begin_layer(pctx, out_target, 0, 0), OK);
-    assert_eq!(
-        composite_render_image_layer(pctx, out_target, image, 0.0, 0.0, w as f32, h as f32, 0, 0),
-        OK
-    );
-    assert_eq!(target_end_layer(pctx, out_target), OK);
+    let out_target = target_create(pctx, w, h).unwrap();
+    target_begin_layer(pctx, out_target, 0, 0).unwrap();
+    composite_render_image_layer(pctx, out_target, image, 0.0, 0.0, w as f32, h as f32, 0, 0).unwrap();
+    target_end_layer(pctx, out_target).unwrap();
     let mut buf = vec![0u8; (w * h * 4) as usize];
-    let mut stats = FrameStats::default();
-    assert_eq!(
-        readback_rgba(pctx, out_target, buf.as_mut_ptr(), buf.len() as u32, &mut stats),
-        OK
-    );
-    assert_eq!(target_destroy(pctx, out_target), OK);
+    readback_rgba(pctx, out_target, &mut buf).unwrap();
+    target_destroy(pctx, out_target).unwrap();
     buf
 }
 
 /// Copy a region and run blur + color filter on it; return the result pixels.
 fn backdrop_chain_pixels(pctx: &mut PaintContext, target: u64, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
-    let mut copied = 0u64;
-    assert_eq!(copy_region_to_image(pctx, target, x, y, w, h, &mut copied), OK);
+    let copied = copy_region_to_image(pctx, target, x, y, w, h).unwrap();
     // blur, brightness, contrast, saturate, grayscale, invert, sepia, hue
     let params: [f32; 8] = [6.0, 130.0, 120.0, 150.0, 20.0, 10.0, 15.0, 40.0];
-    let mut filtered = 0u64;
-    assert_eq!(
-        image_filter_backdrop(pctx, copied, params.as_ptr() as *const u8, 32, &mut filtered),
-        OK
-    );
+    let filtered = image_filter_backdrop(pctx, copied, &params).unwrap();
     image_pixels(pctx, filtered, w.min(64 - x), h.min(64 - y))
 }
 
@@ -602,8 +395,7 @@ fn test_backdrop_chain_ignores_stale_pooled_texels() {
         dirty.texture_pool.release(tex, view, 24, 24, current_frame);
     }
     assert_eq!(dirty.texture_pool.count_for_key(24, 24), 4);
-    let mut probe = 0u64;
-    assert_eq!(copy_region_to_image(&mut dirty, t_dirty, 40, 40, 40, 30, &mut probe), OK);
+    let probe = copy_region_to_image(&mut dirty, t_dirty, 40, 40, 40, 30).unwrap();
     assert_eq!(
         dirty.texture_pool.count_for_key(24, 24),
         3,
@@ -623,27 +415,24 @@ fn test_bridge_layer_batch_item_layout() {
 #[test]
 fn test_composite_layers_batch_lifecycle() {
     let mut pctx = PaintContext::new();
-    let mut target = 0u64;
-    assert_eq!(target_create(&mut pctx, 64, 64, &mut target), OK);
+    let target = target_create(&mut pctx, 64, 64).unwrap();
 
-    let mut layer1 = 0u64;
-    assert_eq!(target_create(&mut pctx, 32, 32, &mut layer1), OK);
+    let layer1 = target_create(&mut pctx, 32, 32).unwrap();
 
-    let mut layer2 = 0u64;
-    assert_eq!(target_create(&mut pctx, 32, 32, &mut layer2), OK);
+    let layer2 = target_create(&mut pctx, 32, 32).unwrap();
 
     // Empty batch returns OK
-    assert_eq!(composite_layers_batch(&mut pctx, target, &[]), OK);
+    composite_layers_batch(&mut pctx, target, &[]).unwrap();
 
     // Invalid target returns ERR_INVALID_ARG
-    assert_eq!(composite_layers_batch(&mut pctx, 0, &[]), ERR_INVALID_ARG);
+    assert!(matches!(composite_layers_batch(&mut pctx, 0, &[]), Err(Error::InvalidArg(_))));
 
     // Invalid layer returns ERR_INVALID_HANDLE
     let invalid_item = BridgeLayerBatchItem {
         source_target: 999999,
         instance: Default::default(),
     };
-    assert_eq!(composite_layers_batch(&mut pctx, target, &[invalid_item]), ERR_INVALID_HANDLE);
+    assert_eq!(composite_layers_batch(&mut pctx, target, &[invalid_item]), Err(Error::InvalidHandle));
 
     let items = vec![
         BridgeLayerBatchItem {
@@ -657,14 +446,14 @@ fn test_composite_layers_batch_lifecycle() {
     ];
 
     // Standalone encoder mode
-    assert_eq!(composite_layers_batch(&mut pctx, target, &items), OK);
+    composite_layers_batch(&mut pctx, target, &items).unwrap();
 
     // Active layer mode
-    assert_eq!(target_begin_layer(&mut pctx, target, 0, 0), OK);
-    assert_eq!(composite_layers_batch(&mut pctx, target, &items), OK);
-    assert_eq!(target_end_layer(&mut pctx, target), OK);
+    target_begin_layer(&mut pctx, target, 0, 0).unwrap();
+    composite_layers_batch(&mut pctx, target, &items).unwrap();
+    target_end_layer(&mut pctx, target).unwrap();
 
-    assert_eq!(target_destroy(&mut pctx, layer1), OK);
-    assert_eq!(target_destroy(&mut pctx, layer2), OK);
-    assert_eq!(target_destroy(&mut pctx, target), OK);
+    target_destroy(&mut pctx, layer1).unwrap();
+    target_destroy(&mut pctx, layer2).unwrap();
+    target_destroy(&mut pctx, target).unwrap();
 }

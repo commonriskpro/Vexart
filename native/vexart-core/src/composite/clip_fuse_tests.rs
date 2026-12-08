@@ -52,38 +52,35 @@ fn read_tex(pctx: &PaintContext, target: u64, w: u32, h: u32) -> Vec<u8> {
 }
 
 fn run_case(pctx: &mut PaintContext, src_data: &[u8], dst_data: &[u8], w: u32, h: u32, sx: u32, sy: u32, cw: u32, ch: u32, dx: u32, dy: u32) -> (Vec<u8>, Vec<u8>) {
-    let mut s = 0u64; let mut d1 = 0u64; let mut d2 = 0u64; let mut t2 = 0u64;
-    assert_eq!(target_create(pctx, w, h, &mut s), OK);
+    let s = target_create(pctx, w, h).unwrap();
     write_tex(pctx, s, src_data, w, h);
     // reference chain: copy whole -> crop via image layer onto transparent -> copy -> transform composite
-    let mut i1 = 0u64;
-    assert_eq!(copy_region_to_image(pctx, s, 0, 0, w, h, &mut i1), OK);
-    assert_eq!(target_create(pctx, cw, ch, &mut t2), OK);
-    assert_eq!(target_begin_layer(pctx, t2, 0, 0), OK);
-    assert_eq!(composite_render_image_layer(pctx, t2, i1, -(sx as f32), -(sy as f32), w as f32, h as f32, 0, 0), OK);
-    assert_eq!(target_end_layer(pctx, t2), OK);
-    let mut i2 = 0u64;
-    assert_eq!(copy_region_to_image(pctx, t2, 0, 0, cw, ch, &mut i2), OK);
-    assert_eq!(target_create(pctx, w, h, &mut d1), OK);
-    assert_eq!(target_create(pctx, w, h, &mut d2), OK);
+    let i1 = copy_region_to_image(pctx, s, 0, 0, w, h).unwrap();
+    let t2 = target_create(pctx, cw, ch).unwrap();
+    target_begin_layer(pctx, t2, 0, 0).unwrap();
+    composite_render_image_layer(pctx, t2, i1, -(sx as f32), -(sy as f32), w as f32, h as f32, 0, 0).unwrap();
+    target_end_layer(pctx, t2).unwrap();
+    let i2 = copy_region_to_image(pctx, t2, 0, 0, cw, ch).unwrap();
+    let d1 = target_create(pctx, w, h).unwrap();
+    let d2 = target_create(pctx, w, h).unwrap();
     write_tex(pctx, d1, dst_data, w, h);
     write_tex(pctx, d2, dst_data, w, h);
     let l = (dx as f32 / w as f32) * 2.0 - 1.0; let r = ((dx + cw) as f32 / w as f32) * 2.0 - 1.0;
     let t = 1.0 - (dy as f32 / h as f32) * 2.0; let b = 1.0 - ((dy + ch) as f32 / h as f32) * 2.0;
     let inst = BridgeImageTransformInstance { p0x: l, p0y: t, p1x: r, p1y: t, p2x: l, p2y: b, p3x: r, p3y: b, opacity: 1.0, fit_x: 0.0, fit_y: 0.0, radius: 0.0 };
-    assert_eq!(target_begin_layer(pctx, d1, 1, 0), OK);
-    assert_eq!(composite_render_image_transform_layer(pctx, d1, i2, bytemuck::bytes_of(&inst), 0), OK);
-    assert_eq!(target_end_layer(pctx, d1), OK);
-    assert_eq!(target_begin_layer(pctx, d2, 1, 0), OK);
-    assert_eq!(composite_render_clipped_region(pctx, d2, s, &[dx, dy, cw, ch, sx, sy]), OK);
-    assert_eq!(target_end_layer(pctx, d2), OK);
+    target_begin_layer(pctx, d1, 1, 0).unwrap();
+    composite_render_image_transform_layer(pctx, d1, i2, &inst, 0).unwrap();
+    target_end_layer(pctx, d1).unwrap();
+    target_begin_layer(pctx, d2, 1, 0).unwrap();
+    composite_render_clipped_region(pctx, d2, s, &[dx, dy, cw, ch, sx, sy]).unwrap();
+    target_end_layer(pctx, d2).unwrap();
     pctx.images.remove(&i1);
     pctx.images.remove(&i2);
     let a = read_tex(pctx, d1, w, h);
     let b = read_tex(pctx, d2, w, h);
     // `s` was consumed by the fused composite and returned to the pool by end_layer.
     assert!(pctx.targets.get(s).is_none());
-    for t in [d1, d2, t2] { target_destroy(pctx, t); }
+    for t in [d1, d2, t2] { target_destroy(pctx, t).unwrap(); }
     (a, b)
 }
 
@@ -157,27 +154,25 @@ fn consumed_source_is_not_reused_before_submit() {
     // intact (not recycled by the pool) until the layer is submitted.
     let mut pctx = PaintContext::new();
     let (w, h) = (32u32, 32u32);
-    let mut s1 = 0u64; let mut s2 = 0u64; let mut d = 0u64;
-    assert_eq!(target_create(&mut pctx, w, h, &mut s1), OK);
+    let s1 = target_create(&mut pctx, w, h).unwrap();
     let a: Vec<u8> = (0..w * h).flat_map(|_| [255u8, 0, 0, 255]).collect();
     write_tex(&pctx, s1, &a, w, h);
-    assert_eq!(target_create(&mut pctx, w, h, &mut s2), OK);
+    let s2 = target_create(&mut pctx, w, h).unwrap();
     let b: Vec<u8> = (0..w * h).flat_map(|_| [0u8, 0, 255, 255]).collect();
     write_tex(&pctx, s2, &b, w, h);
-    assert_eq!(target_create(&mut pctx, 64, 32, &mut d), OK);
-    assert_eq!(target_begin_layer(&mut pctx, d, 0, 0), OK);
-    assert_eq!(composite_render_clipped_region(&mut pctx, d, s1, &[0, 0, w, h, 0, 0]), OK);
+    let d = target_create(&mut pctx, 64, 32).unwrap();
+    target_begin_layer(&mut pctx, d, 0, 0).unwrap();
+    composite_render_clipped_region(&mut pctx, d, s1, &[0, 0, w, h, 0, 0]).unwrap();
     // The consumed handle is gone, and a fresh target of the same size must not alias it.
-    let mut s3 = 0u64;
-    assert_eq!(target_create(&mut pctx, w, h, &mut s3), OK);
+    let s3 = target_create(&mut pctx, w, h).unwrap();
     let c: Vec<u8> = (0..w * h).flat_map(|_| [0u8, 255, 0, 255]).collect();
     write_tex(&pctx, s3, &c, w, h);
-    assert_eq!(composite_render_clipped_region(&mut pctx, d, s2, &[w, 0, w, h, 0, 0]), OK);
-    assert_eq!(target_end_layer(&mut pctx, d), OK);
+    composite_render_clipped_region(&mut pctx, d, s2, &[w, 0, w, h, 0, 0]).unwrap();
+    target_end_layer(&mut pctx, d).unwrap();
     let out = read_tex(&pctx, d, 64, 32);
     assert_eq!(&out[0..4], &[255, 0, 0, 255]);
     assert_eq!(&out[(w as usize) * 4..(w as usize) * 4 + 4], &[0, 0, 255, 255]);
     // Errors leave ownership with the caller.
-    assert_ne!(composite_render_clipped_region(&mut pctx, d, s3, &[0, 0, w, h, 0, 0]), OK);
+    assert!(composite_render_clipped_region(&mut pctx, d, s3, &[0, 0, w, h, 0, 0]).is_err());
     assert!(pctx.targets.get(s3).is_some());
 }
