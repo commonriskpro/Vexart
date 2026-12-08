@@ -1,0 +1,41 @@
+// native/vexart-core/src/lib.rs
+// vexart-core: the engine behind libvexart. A safe, owned `Context` over the GPU paint,
+// composite, font and Kitty-transport pipeline. The C ABI (`libvexart`) is a thin shim
+// over this crate's public surface; everything else here is `pub(crate)` or private.
+//
+// Public surface:
+// * `Context` and its handle/option/stat types (`context`)
+// * `Error` / `Result` and the numeric `status` codes
+// * `wire`: the packed paint-graph format the TypeScript encoder emits
+// * `FrameStats` / `NativePresentationStats`: the `#[repr(C)]` stat records callers read
+// * `Dispatch`, `Sink`, `LayoutMetrics`, `LineRecord`: types that appear in `Context` signatures
+
+mod composite;
+mod context;
+mod font;
+mod kitty;
+mod paint;
+mod text;
+mod types;
+
+pub mod error;
+pub mod status;
+pub mod wire;
+
+pub use context::{
+    Context, FontHandle, ImageId, LayoutOptions, PlaceholderParams, ResourceStats, ShmHandle,
+    TargetId, TextStyle, DEFAULT_BUDGET_BYTES, MIN_BUDGET_BYTES,
+};
+pub use error::{Error, Result};
+pub use font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};
+pub use kitty::writer::Sink;
+pub use paint::Dispatch;
+pub use types::{FrameStats, NativePresentationStats};
+
+/// Feature-gated surface so the crate's own benches can reach encoder internals.
+/// Not part of the API; never enabled by a release build.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support {
+    pub use crate::kitty::encoder::encode_frame_direct;
+}

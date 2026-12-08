@@ -1,7 +1,90 @@
+// FFI-level tests: every call goes through the `extern "C"` exports, and state is observed
+// only through the C ABI or the shim's own global context. Tests of engine internals live
+// in `vexart-core`.
+
 use super::*;
-use crate::ffi::panic::ERR_INVALID_HANDLE;
+use std::sync::atomic::Ordering;
+use vexart_core::wire::{BridgeShapeRectInstance, GRAPH_MAGIC, GRAPH_VERSION};
+use vexart_core::{NativePresentationStats, DEFAULT_BUDGET_BYTES};
+
+use crate::ffi::context::CONTEXT_REF_COUNT;
+use crate::ffi::panic::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::ffi::with_context;
 
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn has_gpu() -> bool {
+    with_context(|ctx| ctx.has_gpu())
+}
+
+/// A packed graph with one command: a rect covering the whole target.
+fn solid_graph(red: f32, green: f32, blue: f32) -> Vec<u8> {
+    let instance = BridgeShapeRectInstance {
+        x: -1.0,
+        y: 1.0,
+        w: 2.0,
+        h: -2.0,
+        fill_r: red,
+        fill_g: green,
+        fill_b: blue,
+        fill_a: 1.0,
+        has_fill: 1.0,
+        ..Default::default()
+    };
+    let payload = bytemuck::bytes_of(&instance);
+    let total = 8 + payload.len();
+    let mut buf = vec![0u8; 16 + total];
+    buf[0..4].copy_from_slice(&GRAPH_MAGIC.to_le_bytes());
+    buf[4..8].copy_from_slice(&GRAPH_VERSION.to_le_bytes());
+    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // shape_rect
+    buf[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf[24..24 + payload.len()].copy_from_slice(payload);
+    buf
+}
+
+/// The whole C lifecycle: create → target → dispatch → readback → destroy.
+#[test]
+fn test_ffi_smoke_create_dispatch_readback_destroy() {
+    let _lock = lock_or_recover(&TEST_LOCK);
+    while CONTEXT_REF_COUNT.load(Ordering::SeqCst) > 0 {
+        let _ = vexart_context_destroy(1);
+    }
+
+    assert_eq!(vexart_version(), 0x00020B00);
+
+    let mut ctx = 0u64;
+    let rc = unsafe { vexart_context_create(std::ptr::null(), 0, &mut ctx) };
+    assert_eq!(rc, OK);
+    assert_ne!(ctx, 0);
+
+    let mut target = 0u64;
+    assert_eq!(unsafe { vexart_composite_target_create(ctx, 8, 8, &mut target) }, OK);
+    assert_ne!(target, 0);
+
+    let graph = solid_graph(0.0, 1.0, 0.0);
+    let mut stats = vexart_core::FrameStats::default();
+    let rc = unsafe { vexart_paint_dispatch(ctx, target, graph.as_ptr(), graph.len() as u32, &mut stats) };
+    assert_eq!(rc, OK);
+    assert_eq!(stats.primitives, 1);
+
+    let mut pixels = vec![0u8; 8 * 8 * 4];
+    let mut read_stats = vexart_core::FrameStats::default();
+    let rc = unsafe {
+        vexart_composite_readback_rgba(ctx, target, pixels.as_mut_ptr(), pixels.len() as u32, &mut read_stats)
+    };
+    assert_eq!(rc, OK);
+    assert!(pixels.chunks_exact(4).all(|px| px == [0, 255, 0, 255]));
+
+    // A bad handle comes back as a code, with the message on the thread's last-error slot.
+    assert_eq!(vexart_composite_target_destroy(ctx, 999_999), ERR_INVALID_HANDLE);
+    assert!(vexart_get_last_error_length() > 0);
+
+    assert_eq!(vexart_composite_target_destroy(ctx, target), OK);
+    assert_eq!(vexart_context_destroy(ctx), OK);
+    assert!(!has_gpu(), "the last destroy must release the GPU");
+}
 
 #[test]
 fn test_context_destroy_cleans_all_registries() {
@@ -27,29 +110,24 @@ fn test_context_destroy_cleans_all_registries() {
     assert_ne!(handle, 0);
 
     // Create a target and set scissor to verify teardown drains it
-    {
-        let mut target = 0u64;
-        let rc = unsafe { vexart_composite_target_create(1, 32, 32, &mut target) };
-        assert_eq!(rc, OK);
-        assert_ne!(target, 0);
-        let rc = vexart_composite_target_set_scissor(1, target, 5, 5, 10, 10);
-        assert_eq!(rc, OK);
-    }
+    let mut target = 0u64;
+    let rc = unsafe { vexart_composite_target_create(1, 32, 32, &mut target) };
+    assert_eq!(rc, OK);
+    assert_ne!(target, 0);
+    let rc = vexart_composite_target_set_scissor(1, target, 5, 5, 10, 10);
+    assert_eq!(rc, OK);
 
     // Destroy context
     let rc = vexart_context_destroy(1);
     assert_eq!(rc, OK);
 
-    // Verify SHARED_PAINT was drained
-    {
-        let paint_guard = lock_or_recover(&SHARED_PAINT);
-        assert!(paint_guard.is_none());
-    }
-
-    // Verify frame counter and stats were reset
-    assert_eq!(FRAME_COUNT.load(Ordering::Relaxed), 1);
-    assert_eq!(BUDGET_BYTES.load(Ordering::Relaxed), DEFAULT_BUDGET_BYTES);
-    assert_eq!(HIGH_WATER_MARK.load(Ordering::Relaxed), 0);
+    // The GPU is released, and the budget and statistics are back at their defaults.
+    assert!(!has_gpu());
+    let stats = with_context(|ctx| ctx.resource_stats()).expect("stats");
+    assert_eq!((stats.image_count, stats.target_count), (0, 0));
+    assert_eq!(stats.budget_bytes, DEFAULT_BUDGET_BYTES);
+    assert_eq!(stats.high_water_mark, 0);
+    let _ = vexart_context_destroy(1);
 }
 
 #[test]
@@ -72,39 +150,24 @@ fn test_context_reference_counting_prevents_premature_teardown() {
     assert_eq!(rc2, OK);
     assert_ne!(ctx2, 0);
 
-    // Verify SHARED_PAINT is initialized and ref count is 2
-    {
-        let paint_guard = lock_or_recover(&SHARED_PAINT);
-        assert!(paint_guard.is_some());
-    }
+    // The GPU is initialised and the ref count is 2
+    assert!(has_gpu());
     assert_eq!(CONTEXT_REF_COUNT.load(Ordering::SeqCst), 2);
 
     // Destroy first context
     let rc = vexart_context_destroy(ctx1);
     assert_eq!(rc, OK);
 
-    // Verify SHARED_PAINT is still alive while ctx2 is active
-    {
-        let paint_guard = lock_or_recover(&SHARED_PAINT);
-        assert!(
-            paint_guard.is_some(),
-            "SHARED_PAINT must remain alive while ctx2 is active"
-        );
-    }
+    // The shared state must remain alive while ctx2 is active
+    assert!(has_gpu(), "the GPU must remain alive while ctx2 is active");
     assert_eq!(CONTEXT_REF_COUNT.load(Ordering::SeqCst), 1);
 
     // Destroy second context
     let rc = vexart_context_destroy(ctx2);
     assert_eq!(rc, OK);
 
-    // Verify SHARED_PAINT is now drained and ref count is 0
-    {
-        let paint_guard = lock_or_recover(&SHARED_PAINT);
-        assert!(
-            paint_guard.is_none(),
-            "SHARED_PAINT must be drained when all contexts are destroyed"
-        );
-    }
+    // The GPU is released and the ref count is 0
+    assert!(!has_gpu(), "the GPU must be released when all contexts are destroyed");
     assert_eq!(CONTEXT_REF_COUNT.load(Ordering::SeqCst), 0);
 }
 
@@ -137,76 +200,19 @@ fn test_target_scissor_lifecycle() {
     assert_eq!(rc, OK);
     assert_ne!(target, 0);
 
-    // Initial target has no scissor
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let rec = pctx.targets.get(target).unwrap();
-        assert_eq!(rec.scissor, None);
-    }
-
-    // Set scissor
-    let rc = vexart_composite_target_set_scissor(1, target, 10, 20, 30, 40);
-    assert_eq!(rc, OK);
-
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let rec = pctx.targets.get(target).unwrap();
-        assert_eq!(rec.scissor, Some([10, 20, 30, 40]));
-    }
-
-    // Begin layer — active layer inherits scissor
-    let rc = vexart_composite_target_begin_layer(1, target, 0, 0);
-    assert_eq!(rc, OK);
-
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let rec = pctx.targets.get(target).unwrap();
-        let layer = rec.active_layer.as_ref().unwrap();
-        assert_eq!(layer.scissor, Some([10, 20, 30, 40]));
-    }
-
-    // Update scissor while layer is active
-    let rc = vexart_composite_target_set_scissor(1, target, 5, 5, 50, 50);
-    assert_eq!(rc, OK);
-
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let rec = pctx.targets.get(target).unwrap();
-        assert_eq!(rec.scissor, Some([5, 5, 50, 50]));
-        let layer = rec.active_layer.as_ref().unwrap();
-        assert_eq!(layer.scissor, Some([5, 5, 50, 50]));
-    }
-
-    // Reset scissor while layer is active
-    let rc = vexart_composite_target_reset_scissor(1, target);
-    assert_eq!(rc, OK);
-
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let rec = pctx.targets.get(target).unwrap();
-        assert_eq!(rec.scissor, None);
-        let layer = rec.active_layer.as_ref().unwrap();
-        assert_eq!(layer.scissor, None);
-    }
-
-    // End layer
-    let rc = vexart_composite_target_end_layer(1, target);
-    assert_eq!(rc, OK);
-
-    // Destroy target
-    let rc = vexart_composite_target_destroy(1, target);
-    assert_eq!(rc, OK);
+    // Set, begin a layer, update while active, reset, end: every step is accepted.
+    assert_eq!(vexart_composite_target_set_scissor(1, target, 10, 20, 30, 40), OK);
+    assert_eq!(vexart_composite_target_begin_layer(1, target, 0, 0), OK);
+    assert_eq!(vexart_composite_target_set_scissor(1, target, 5, 5, 50, 50), OK);
+    assert_eq!(vexart_composite_target_reset_scissor(1, target), OK);
+    assert_eq!(vexart_composite_target_end_layer(1, target), OK);
+    assert_eq!(vexart_composite_target_destroy(1, target), OK);
 }
 
-/// Destroyed targets return their texture to the pool keyed by size; once the viewport changes
-/// those sizes are dead, and `vexart_composite_pool_clear` must release them all.
+/// Destroyed targets return their texture to the pool; `vexart_composite_pool_clear`
+/// must release them (the pool's tables are asserted in `vexart-core`).
 #[test]
-fn test_pool_clear_releases_textures_of_superseded_viewport() {
+fn test_pool_clear_after_target_churn() {
     let _lock = lock_or_recover(&TEST_LOCK);
     let mut targets = [0u64; 3];
     for (i, target) in targets.iter_mut().enumerate() {
@@ -216,17 +222,7 @@ fn test_pool_clear_releases_textures_of_superseded_viewport() {
     for target in targets {
         assert_eq!(vexart_composite_target_destroy(1, target), OK);
     }
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pool = &guard.as_ref().unwrap().texture_pool;
-        assert!(pool.available_count() >= 3);
-        assert!(pool.total_bytes >= 3 * 800 * 600 * 4);
-    }
     assert_eq!(vexart_composite_pool_clear(1), OK);
-    let guard = lock_or_recover(&SHARED_PAINT);
-    let pool = &guard.as_ref().unwrap().texture_pool;
-    assert_eq!(pool.available_count(), 0);
-    assert_eq!(pool.total_bytes, 0);
 }
 
 #[test]
@@ -269,15 +265,9 @@ fn test_copy_region_to_image_clamps_vram_reservation() {
     assert_eq!(rc, OK);
     assert_ne!(out_image, 0);
 
-    // Verify image size in PaintContext is exactly 10,000 bytes (not 16MB)
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        let img = &pctx.images[&out_image];
-        assert_eq!(img.width, 50);
-        assert_eq!(img.height, 50);
-        assert_eq!(img.size_bytes(), 10_000);
-    }
+    // The image is exactly 10,000 bytes (not the 16 MB requested).
+    let stats = with_context(|ctx| ctx.resource_stats()).expect("stats");
+    assert_eq!((stats.image_count, stats.image_bytes), (1, 10_000));
 
     let _ = vexart_context_destroy(1);
 }
@@ -308,29 +298,12 @@ fn test_image_asset_lifecycle_in_paint_context() {
     assert_eq!(vexart_image_asset_touch(1, handle), OK);
     assert_eq!(vexart_image_asset_touch(1, 999999), ERR_INVALID_ARG);
 
-    // Retain increments refcount
+    // Retain, then two releases: the first leaves the image alive, the second frees it.
     assert_eq!(vexart_image_asset_retain(handle), OK);
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        assert_eq!(pctx.images[&handle].references, 2);
-    }
-
-    // Release decrements refcount, image still exists
     assert_eq!(vexart_image_asset_release(handle), OK);
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        assert_eq!(pctx.images[&handle].references, 1);
-    }
-
-    // Second release frees image
+    assert_eq!(with_context(|ctx| ctx.resource_stats()).expect("stats").image_count, 1);
     assert_eq!(vexart_image_asset_release(handle), OK);
-    {
-        let guard = lock_or_recover(&SHARED_PAINT);
-        let pctx = guard.as_ref().unwrap();
-        assert!(!pctx.images.contains_key(&handle));
-    }
+    assert_eq!(with_context(|ctx| ctx.resource_stats()).expect("stats").image_count, 0);
 
     // Third release returns ERR_INVALID_ARG
     assert_eq!(vexart_image_asset_release(handle), ERR_INVALID_ARG);
@@ -381,25 +354,6 @@ fn test_resource_stats_reports_images_and_targets() {
 }
 
 #[test]
-fn test_frame_presentation_advances_frame_counter() {
-    let _lock = lock_or_recover(&TEST_LOCK);
-    let _ = vexart_context_destroy(1);
-
-    let initial_frame = FRAME_COUNT.load(Ordering::Relaxed);
-    let mut target = 0u64;
-    let rc = unsafe { vexart_composite_target_create(1, 10, 10, &mut target) };
-    assert_eq!(rc, OK);
-
-    // Advance presentation
-    let advanced = advance_presentation_frame();
-    assert_eq!(advanced, initial_frame);
-    assert_eq!(FRAME_COUNT.load(Ordering::Relaxed), initial_frame + 1);
-
-    let _ = vexart_context_destroy(1);
-    assert_eq!(FRAME_COUNT.load(Ordering::Relaxed), 1);
-}
-
-#[test]
 fn test_shm_ring_ffi_emit_and_drain_lifecycle() {
     let _lock = lock_or_recover(&TEST_LOCK);
     let _ = vexart_context_destroy(1);
@@ -410,17 +364,17 @@ fn test_shm_ring_ffi_emit_and_drain_lifecycle() {
     let rc = unsafe { vexart_composite_target_create(1, 8, 8, &mut target) };
     assert_eq!(rc, OK);
 
-    let mut stats = types::NativePresentationStats::default();
+    let mut stats = NativePresentationStats::default();
     let rc = unsafe { vexart_kitty_emit_frame_shm_ring(1, target, 77771, &mut stats) };
     assert_eq!(rc, OK);
-    assert_eq!(stats.transport, types::NativePresentationStats::TRANSPORT_SHM);
+    assert_eq!(stats.transport, NativePresentationStats::TRANSPORT_SHM);
     assert_eq!(stats.kitty_bytes_emitted, 8 * 8 * 4);
     assert_ne!(stats.total_us, 0);
     assert_eq!(vexart_kitty_shm_is_drained(), 0);
 
     // Placeholder ring emit
     let params: [u32; 5] = [77772, 1, 5, 5, 1];
-    let mut placeholder_stats = types::NativePresentationStats::default();
+    let mut placeholder_stats = NativePresentationStats::default();
     let rc = unsafe {
         vexart_kitty_emit_placeholder_shm_ring(
             1,
@@ -431,7 +385,7 @@ fn test_shm_ring_ffi_emit_and_drain_lifecycle() {
         )
     };
     assert_eq!(rc, OK);
-    assert_eq!(placeholder_stats.transport, types::NativePresentationStats::TRANSPORT_SHM);
+    assert_eq!(placeholder_stats.transport, NativePresentationStats::TRANSPORT_SHM);
     assert_eq!(vexart_kitty_shm_is_drained(), 0);
 
     // Cleanup drains everything

@@ -24,7 +24,7 @@ Flexily Layout Engine (packages/internal-flexily)
 Render Graph Construction
   │  Compiles layout rectangles, MSDF text, and visual effects into paint queues.
   ▼
-Rust/WGPU Native Rendering Boundary (native/libvexart via bun:ffi)
+Rust/WGPU Native Rendering Boundary (native/libvexart C ABI over native/vexart-core, via bun:ffi)
   │  Hardware-accelerated shader pipelines (21 pipelines): rounded rects,
   │  analytic box shadows, outer glows, linear/radial/conic gradients,
   │  and glassmorphic backdrop blurs.
@@ -36,7 +36,7 @@ Kitty Presentation Protocol
 ```
 
 ### Native FFI Boundary & Calling Convention
-All FFI exports from `libvexart` adhere strictly to the ARM64 register calling convention limit of **≤ 8 scalar parameters**. When transferring complex render graph commands, transformation matrices, or asset descriptors, parameters are serialized into contiguous `ArrayBuffer` instances (`Uint8Array`, `Float32Array`) passed as pointer + length pairs. Native state is encapsulated within the `SHARED_PAINT: LazyLock<Mutex<Option<PaintContext>>>` singleton, and `_ctx: u64` is reserved.
+All FFI exports from `libvexart` adhere strictly to the ARM64 register calling convention limit of **≤ 8 scalar parameters**. When transferring complex render graph commands, transformation matrices, or asset descriptors, parameters are serialized into contiguous `ArrayBuffer` instances (`Uint8Array`, `Float32Array`) passed as pointer + length pairs. Native state is owned by a safe `vexart_core::Context` (crate `native/vexart-core`) behind one global `Mutex<Option<Context>>` in the FFI layer, and `_ctx: u64` is reserved.
 
 ### Critical Execution Invariant
 The consumer barrel `vexart` and engine `vexart/engine` share a single universal reconciler instance. Code runs inside the **Bun** runtime with `--conditions=browser` and `--preload ./solid-plugin.ts` to execute JSX without a browser DOM.

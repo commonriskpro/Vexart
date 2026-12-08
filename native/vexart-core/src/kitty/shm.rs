@@ -1,0 +1,301 @@
+// native/vexart-core/src/kitty/shm.rs
+// POSIX SHM transport facade: the per-context `ShmState` (handle registry + ring),
+// and the process-level emergency cleanup that can reach it without any context lock.
+
+#[path = "shm_posix.rs"]
+pub(crate) mod shm_posix;
+#[path = "shm_ring.rs"]
+pub(crate) mod shm_ring;
+
+use std::collections::HashMap;
+use std::ffi::{c_void, CString};
+use std::num::NonZeroUsize;
+use std::os::fd::OwnedFd;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+
+use nix::fcntl::OFlag;
+use nix::sys::mman::{mmap, munmap, shm_open, shm_unlink, MapFlags, ProtFlags};
+use nix::sys::stat::Mode;
+use nix::unistd::ftruncate;
+
+use crate::error::{Error, Result};
+
+pub(crate) use shm_posix::{ensure_orphaned_shm_reaped, generate_shm_name, KittyShmHandle};
+#[cfg(test)]
+pub(crate) use shm_posix::{reap_orphaned_shm_segments, reap_orphaned_shm_segments_in_dir};
+pub(crate) use shm_ring::ShmRingBuffer;
+#[cfg(test)]
+pub(crate) use shm_ring::{ShmRingSlot, SHM_RING_SLOTS};
+
+/// All POSIX SHM state of one context: standalone handles handed to the caller
+/// (owned-frame and tmux presenters) and the fixed ring of the ring presenters.
+///
+/// Dropping the state unlinks every segment it still owns, so release is
+/// symmetric with acquisition on every exit path (context reset, context drop,
+/// and the emergency path below).
+pub(crate) struct ShmState {
+    handles: HashMap<u64, KittyShmHandle>,
+    /// One id space for standalone handles and ring slots.
+    next_handle: u64,
+    ring: ShmRingBuffer,
+}
+
+impl Default for ShmState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShmState {
+    pub(crate) fn new() -> Self {
+        Self {
+            handles: HashMap::new(),
+            next_handle: 1,
+            ring: ShmRingBuffer::new(),
+        }
+    }
+
+    /// POSIX SHM prepare: shm_open → ftruncate → mmap → memcpy → munmap → register handle.
+    pub(crate) fn prepare(&mut self, name: &[u8], data: &[u8], mode: u32) -> Result<u64> {
+        ensure_orphaned_shm_reaped();
+
+        // 1. Validate inputs.
+        if name.is_empty() || data.is_empty() {
+            return Err(Error::invalid("invalid arguments: null or zero-length pointer"));
+        }
+
+        // 2. Build CString from name bytes; reject embedded NUL bytes.
+        let name = CString::new(name).map_err(|_| Error::invalid("invalid SHM name (contains NUL)"))?;
+
+        // 3. Pre-cleanup: unlink any leftover segment with the same name (ignore errors).
+        let _ = shm_unlink(name.as_c_str());
+
+        // 4. Open: O_CREAT | O_EXCL | O_RDWR.
+        let mode_bits = Mode::from_bits_truncate(mode as nix::libc::mode_t);
+        let fd: OwnedFd = shm_open(
+            name.as_c_str(),
+            OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_RDWR,
+            mode_bits,
+        )
+        .map_err(|e| Error::transport(format!("shm_open failed: {e}")))?;
+
+        // 5. Resize the segment.
+        if let Err(e) = ftruncate(&fd, data.len() as nix::libc::off_t) {
+            let _ = shm_unlink(name.as_c_str());
+            return Err(Error::transport(format!("ftruncate failed: {e}")));
+        }
+
+        // 6. Map the segment into our address space.
+        let Some(size) = NonZeroUsize::new(data.len()) else {
+            let _ = shm_unlink(name.as_c_str());
+            return Err(Error::transport("data_len is zero after validation (internal error)"));
+        };
+        // SAFETY: `fd` is a freshly created segment of exactly `size` bytes.
+        let mapped: NonNull<c_void> = match unsafe {
+            mmap(
+                None,
+                size,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+                &fd,
+                0,
+            )
+        } {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                // SAFETY: nothing is mapped; `cleanup_on_error` only unlinks and closes `fd`.
+                unsafe { shm_posix::cleanup_on_error(&name, fd, None, data.len()) };
+                return Err(Error::transport(format!("mmap failed: {e}")));
+            }
+        };
+
+        // 7. Copy caller data into the segment.
+        // SAFETY: the mapping is `data.len()` bytes, writable, and cannot overlap `data`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.as_ptr() as *mut u8, data.len());
+        }
+
+        // 8. Unmap.
+        // SAFETY: `mapped` came from the `mmap` above with this length.
+        if let Err(e) = unsafe { munmap(mapped, data.len()) } {
+            // SAFETY: unmap failed, so the mapping is still ours to release with `cleanup_on_error`.
+            unsafe { shm_posix::cleanup_on_error(&name, fd, None, data.len()) };
+            return Err(Error::transport(format!("munmap failed: {e}")));
+        }
+
+        // 9. Register the handle.
+        let handle_id = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(handle_id, KittyShmHandle { fd, name });
+        Ok(handle_id)
+    }
+
+    /// Prepare a native RGBA payload in a private, short-lived POSIX SHM object.
+    pub(crate) fn prepare_native(&mut self, data: &[u8]) -> Result<(u64, CString)> {
+        if data.is_empty() {
+            return Err(Error::invalid("native SHM payload must be non-empty"));
+        }
+        if data.len() > u32::MAX as usize {
+            return Err(Error::invalid("native SHM payload exceeds the u32 FFI length bound"));
+        }
+
+        let name = CString::new(generate_shm_name())
+            .map_err(|_| Error::invalid("native SHM name contains NUL"))?;
+        if name.as_bytes().len() > 31 {
+            return Err(Error::invalid("native SHM name exceeds the 31-byte Kitty bound"));
+        }
+
+        let handle = self.prepare(name.as_bytes(), data, 0o600)?;
+        Ok((handle, name))
+    }
+
+    /// Close a handle and optionally unlink its segment. Unknown handles are a no-op.
+    pub(crate) fn release(&mut self, handle: u64, unlink: bool) -> Result<()> {
+        if handle == 0 {
+            return Ok(());
+        }
+        let Some(entry) = self.handles.remove(&handle) else {
+            return Ok(());
+        };
+        if unlink {
+            if let Err(e) = shm_unlink(entry.name.as_c_str()) {
+                if e != nix::errno::Errno::ENOENT {
+                    return Err(Error::transport(format!("shm_unlink failed: {e}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the terminal has unlinked a registered segment.
+    pub(crate) fn is_consumed(&self, handle: u64) -> Result<bool> {
+        if handle == 0 {
+            return Err(Error::invalid("invalid SHM handle"));
+        }
+        let Some(entry) = self.handles.get(&handle) else {
+            return Err(Error::invalid(format!("unknown SHM handle {handle}")));
+        };
+        match shm_open(entry.name.as_c_str(), OFlag::O_RDONLY, Mode::empty()) {
+            Ok(fd) => {
+                drop(fd);
+                Ok(false)
+            }
+            Err(nix::errno::Errno::ENOENT) => Ok(true),
+            Err(error) => Err(Error::transport(format!("shm_open probe failed: {error}"))),
+        }
+    }
+
+    /// Claim a ring slot and fill it with `data`.
+    pub(crate) fn prepare_ring(&mut self, data: &[u8]) -> Result<(usize, CString)> {
+        self.ring.acquire(data, &mut self.next_handle)
+    }
+
+    pub(crate) fn ring_mark_in_flight(&mut self, slot: usize) {
+        self.ring.mark_in_flight(slot);
+    }
+
+    pub(crate) fn ring_fail_closed(&mut self, slot: usize) {
+        self.ring.fail_closed(slot);
+    }
+
+    pub(crate) fn ring_is_drained(&self) -> bool {
+        self.ring.is_drained()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Unlink and release every handle and every ring slot.
+    pub(crate) fn cleanup_all(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            let _ = shm_unlink(handle.name.as_c_str());
+            // handle.fd is closed when dropped
+        }
+        self.ring.cleanup_all();
+    }
+}
+
+impl Drop for ShmState {
+    fn drop(&mut self) {
+        self.cleanup_all();
+    }
+}
+
+/// A context's SHM state, shared with the emergency registry below.
+///
+/// Lock order: the FFI context lock, then this mutex. Nothing holding this mutex
+/// ever takes the context lock or another `SharedShm`.
+pub(crate) type SharedShm = Arc<Mutex<ShmState>>;
+
+/// Lock `shm`, recovering from poison (a panic elsewhere must not wedge cleanup).
+pub(crate) fn lock_shm(shm: &SharedShm) -> MutexGuard<'_, ShmState> {
+    shm.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// Every live `SharedShm`, weakly. This is the only process-wide piece of SHM state and it
+// is process-wide by nature: `atexit` and the panic hook have no context to reach. It owns
+// nothing; a context that drops removes itself by dropping its `Arc`.
+static EMERGENCY: Mutex<Vec<Weak<Mutex<ShmState>>>> = Mutex::new(Vec::new());
+
+/// Create a context's SHM state and make it reachable to emergency cleanup.
+pub(crate) fn new_shared() -> SharedShm {
+    ensure_emergency_cleanup_registered();
+    let shared: SharedShm = Arc::new(Mutex::new(ShmState::new()));
+    let mut live = EMERGENCY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.retain(|weak| weak.strong_count() > 0);
+    live.push(Arc::downgrade(&shared));
+    shared
+}
+
+static EMERGENCY_CLEANUP_INIT: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn atexit_shm_cleanup() {
+    cleanup_all_shm_handles(true);
+}
+
+/// Ensures the emergency C atexit handler and Rust panic hook are registered.
+/// Thread-safe and executes exactly once per process.
+pub(crate) fn ensure_emergency_cleanup_registered() {
+    shm_posix::ensure_orphaned_shm_reaped();
+    EMERGENCY_CLEANUP_INIT.call_once(|| {
+        unsafe {
+            nix::libc::atexit(atexit_shm_cleanup);
+        }
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // The panicking thread may itself hold a SHM lock: never block on it.
+            cleanup_all_shm_handles(false);
+            prev_hook(info);
+        }));
+    });
+}
+
+/// Unlink and release everything every live context's SHM state still owns.
+///
+/// `blocking` is true at process exit (no panicking thread can hold a lock) and false
+/// from the panic hook, which must not wait on a lock its own thread may hold.
+pub(crate) fn cleanup_all_shm_handles(blocking: bool) {
+    let live: Vec<SharedShm> = {
+        let live = EMERGENCY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.iter().filter_map(Weak::upgrade).collect()
+    };
+    for shm in live {
+        if blocking {
+            lock_shm(&shm).cleanup_all();
+            continue;
+        }
+        match shm.try_lock() {
+            Ok(mut state) => state.cleanup_all(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().cleanup_all(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "shm_tests.rs"]
+mod tests;

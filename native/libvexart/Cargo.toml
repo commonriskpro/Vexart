@@ -12,34 +12,11 @@ name = "vexart"                 # produces libvexart.{dylib,so,dll}
 crate-type = ["cdylib", "rlib"] # cdylib for FFI; rlib so Rust integration tests can link
 
 [dependencies]
-wgpu   = "29.0.1"   # GPU rendering — upgrade from bridge's pinned 26
-pollster = "0.4"    # minimal sync executor to block on wgpu async — kept from old bridge
-bytemuck = { version = "1.25", features = ["derive"] } # Pod/Zeroable for instance buffers
-nix    = { version = "0.29", default-features = false, features = ["mman", "fs"] } # POSIX SHM only
-
-base64 = "0.22"       # Kitty protocol encoding — Phase 2b Tier 1 / DEC-010
-flate2 = "1.1"        # zlib deflate for Kitty o=z — Phase 2b Tier 1 / DEC-010
-adler2 = "2"          # adler32 of each band of the banded direct-transport zlib stream
-xxhash-rust = { version = "0.8", features = ["xxh3"] } # XXH3-64 frame digest for direct-transport dedup
-
-# ── MSDF text pipeline (Phase 2b / DEC-008) ──────────────────────────────
-fontdb         = "0.23"     # System font discovery — CSS-like queries, macOS/Linux/Windows
-ttf-parser     = "0.25"     # Font file parsing (also transitive via fontdb)
-fdsm           = "0.8"      # Pure-Rust MSDF generation from glyph outlines
-fdsm-ttf-parser = "0.2"     # Bridge: ttf-parser outlines → fdsm MSDF shapes
-image          = { version = "0.25", default-features = false }  # Image buffers for MSDF output (fdsm dep)
-nalgebra       = "0.34"     # Affine transforms for MSDF glyph scaling (fdsm dep)
+vexart-core = { path = "../vexart-core" } # the engine; this crate is only its C ABI
 
 [dev-dependencies]
-# Integration-test helpers land here when tests/ is populated.
-
-[[test]]
-name = "roundtrip"
-path = "tests/integration/roundtrip.rs"
-
-[[bench]]
-name = "bench_kitty_encoding"
-harness = false # use custom timing; avoids criterion dependency for now
+bytemuck = "1.25" # Pod casts for the wire records the integration tests build
+vexart-core = { path = "../vexart-core", features = ["test-support"] } # hidden probes for the FFI tests
 
 [features]
 gpu-tests = [] # gated integration tests requiring real WGPU (run with --features gpu-tests)

@@ -4,11 +4,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ffi::panic::{ERR_INVALID_ARG, OK};
+use crate::ffi::{fail, with_context};
 use crate::ffi_guard;
-use crate::{
-    font, kitty, lock_or_recover, BUDGET_BYTES, DEFAULT_BUDGET_BYTES, FRAME_COUNT,
-    HIGH_WATER_MARK, SHARED_MSDF_ATLAS, SHARED_PAINT,
-};
 
 pub use super::error::{vexart_copy_last_error, vexart_get_last_error_length};
 
@@ -25,11 +22,9 @@ pub extern "C" fn vexart_version() -> u32 {
 
 /// Creates a Vexart rendering context.
 ///
-/// The context handle is an opaque identifier for API symmetry. Actual GPU
-/// state is managed internally via a lazy-initialized singleton (`SHARED_PAINT`)
-/// because the WGPU device must persist across all paint/composite/text calls.
-/// The handle exists so the API can evolve toward per-context isolation in the
-/// future without breaking the FFI contract.
+/// The returned handle is an opaque identifier for API symmetry: every handle names the
+/// one shared global `Context`, reference counted. The GPU is initialised eagerly so a
+/// missing adapter fails here, not on the first frame.
 ///
 /// # Safety
 /// `out_ctx` must be a valid mutable pointer.
@@ -44,8 +39,9 @@ pub unsafe extern "C" fn vexart_context_create(
         if out_ctx.is_null() {
             return ERR_INVALID_ARG;
         }
-        // Ensure the GPU singleton is initialized eagerly (fail fast on GPU errors).
-        let _guard = crate::get_or_init_paint();
+        if let Err(error) = with_context(|ctx| ctx.ensure_gpu()) {
+            return fail(error);
+        }
         CONTEXT_REF_COUNT.fetch_add(1, Ordering::SeqCst);
         *out_ctx = 1;
         OK
@@ -54,9 +50,9 @@ pub unsafe extern "C" fn vexart_context_create(
 
 /// Releases a Vexart rendering context.
 ///
-/// Ensures complete native teardown: drains SHARED_PAINT (releasing WGPU device,
-/// queue, pipelines, and targets), symmetrically resets associated registries,
-/// and unlinks active POSIX SHM mappings.
+/// When the last reference goes, the shared `Context` is reset: GPU drained, atlas and
+/// counters reset, SHM segments unlinked, frame caches cleared, zlib workers joined (see
+/// `Context::reset` for the order).
 #[no_mangle]
 pub extern "C" fn vexart_context_destroy(ctx: u64) -> i32 {
     ffi_guard!({
@@ -72,25 +68,7 @@ pub extern "C" fn vexart_context_destroy(ctx: u64) -> i32 {
             return OK;
         }
 
-        // 1. Drain SHARED_PAINT (releases WGPU device, queue, pipeline caches, render targets + scissor state, images, atlases, texture pool)
-        {
-            let mut guard = lock_or_recover(&SHARED_PAINT);
-            if let Some(pctx) = guard.as_mut() {
-                pctx.texture_pool.clear();
-            }
-            let _ = guard.take();
-        }
-        // 2. Symmetrically reset/drain SHARED_MSDF_ATLAS
-        {
-            let mut guard = lock_or_recover(&SHARED_MSDF_ATLAS);
-            *guard = font::msdf_atlas::MsdfAtlasManager::new();
-        }
-        // 3. Symmetrically reset frame counter and budget stats
-        FRAME_COUNT.store(1, Ordering::Relaxed);
-        BUDGET_BYTES.store(DEFAULT_BUDGET_BYTES, Ordering::Relaxed);
-        HIGH_WATER_MARK.store(0, Ordering::Relaxed);
-        // 4. Release any active SHM mappings
-        kitty::transport::cleanup_shm_on_shutdown();
+        with_context(|ctx| ctx.reset());
         OK
     })
 }

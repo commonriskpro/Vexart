@@ -30,7 +30,7 @@ bun --preload=./preload.ts run app.tsx
 git clone https://github.com/commonriskpro/Vexart.git vexart
 cd vexart
 bun install
-cd native/libvexart && cargo build --release && cd ../..
+cargo build --release
 ```
 
 Verify:
@@ -46,8 +46,8 @@ bun run showcase   # Full feature showcase (7 tabs)
 | `bun install` | Install JS dependencies |
 | `bun typecheck` | TypeScript type check |
 | `bun test` | Run TS tests |
-| `cd native/libvexart && cargo test` | Run Rust tests |
-| `cd native/libvexart && cargo build --release` | Build native library |
+| `cargo test --workspace` | Run Rust tests (engine and C ABI) |
+| `cargo build --release` | Build native library |
 | `bun run showcase` | Feature showcase |
 | `bun run build:dist` | Build npm dist package |
 

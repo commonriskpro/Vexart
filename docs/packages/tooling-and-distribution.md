@@ -57,7 +57,7 @@ Vexart enforces five rigorous, automated verification gates that must pass prior
 - **Scope**: Reconciler damage tracking, layout writeback atomicity, transform projective math, focus tree manipulation, hover/drag hooks, and router reactivity.
 
 ### 2.3 Rust Native Test Gate
-- **Command**: `cd native/libvexart && cargo test`
+- **Command**: `cargo test --workspace` (from the repo root; `cd native/libvexart && cargo test` runs only the C ABI tests, `cd native/vexart-core && cargo test` only the engine's)
 - **Scope**: Headless WGPU device creation, vertex buffer expansion and 120-frame decay cooldown, instance buffer stride alignment, Kitty protocol zlib compression, and POSIX SHM allocation.
 
 ### 2.4 Golden Visual Regression Gate
@@ -105,7 +105,7 @@ runtime; `@vexart/engine/jsx-runtime` is compiler-only workspace wiring, and
 `@vexart/engine/internal` is not included in the export map.
 
 ### 3.2 Platform Resolution Strategy (`bun:ffi`)
-1. **Development Mode**: `packages/engine/src/ffi/vexart-bridge.ts` resolves local compilation artifacts in `native/libvexart/target/release/`.
+1. **Development Mode**: `packages/engine/src/ffi/vexart-bridge.ts` resolves local compilation artifacts in the workspace `target/release/` (the `libvexart` crate's cdylib; `vexart-core` is an rlib and produces no loadable artifact).
 2. **Distribution Mode**: When running from an installed npm package (`process.env.VEXART_DIST === "true"`), the bridge loads `libvexart` from the platform package installed in `node_modules/@vexart-native/<platform>/`.
 
 ### 3.3 Target Size Budgets

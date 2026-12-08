@@ -1,0 +1,574 @@
+// native/vexart-core/src/context/text.rs
+// Font queries, text measurement and MSDF text rendering of a `Context`.
+//
+// The font system and the MSDF atlas are plain fields of the owning `Context`, borrowed
+// disjointly: layout is lent the font system, glyph generation the atlas, and the GPU
+// upload the paint context, all from one `&mut self`. No lock is taken anywhere in this
+// file, which is what makes the lock re-entrancy that once deadlocked fallback-glyph
+// layout (`5065e84`) impossible by construction.
+
+use std::sync::Arc;
+
+use super::{Context, FontHandle, TargetId};
+use crate::error::{Error, Result};
+use crate::font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};
+use crate::font::msdf_atlas::{MsdfAtlasManager, MsdfGlyphEntry};
+use crate::font::system::FontSystem;
+use crate::font::{self, text_run_cache};
+use crate::paint::instances::MsdfGlyphInstance;
+use crate::paint::PaintContext;
+use crate::text;
+use crate::types::FrameStats;
+
+/// `"VXTX"`: first word of a packed text batch.
+const BATCH_MAGIC: u32 = 0x56585458;
+const BATCH_VERSION: u32 = 1;
+const BATCH_HEADER_BYTES: usize = 16;
+const BATCH_ITEM_BYTES: usize = 32;
+
+/// Font database (created on first use: scanning system fonts is expensive) and MSDF atlas.
+pub(crate) struct TextState {
+    fonts: Option<FontSystem>,
+    atlas: MsdfAtlasManager,
+}
+
+impl TextState {
+    pub(crate) fn new() -> Self {
+        Self {
+            fonts: None,
+            atlas: MsdfAtlasManager::new(),
+        }
+    }
+
+    /// The font system, scanning the system fonts the first time.
+    fn fonts(&mut self) -> &mut FontSystem {
+        self.fonts.get_or_insert_with(FontSystem::new)
+    }
+
+    /// Both halves at once, for code that lends one to layout while filling the other.
+    fn split(&mut self) -> (&mut FontSystem, &mut MsdfAtlasManager) {
+        (self.fonts.get_or_insert_with(FontSystem::new), &mut self.atlas)
+    }
+
+    /// Replace the atlas with a fresh one. Text-run cache entries built against the old
+    /// atlas are dropped the next time they are looked up (`bind_atlas`).
+    pub(crate) fn reset_atlas(&mut self) {
+        self.atlas = MsdfAtlasManager::new();
+    }
+}
+
+/// Style of one text run for `Context::render_text`.
+#[derive(Debug, Clone, Copy)]
+pub struct TextStyle<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub max_width: f32,
+    /// 0xRRGGBBAA.
+    pub color_rgba: u32,
+    pub weight: u16,
+    pub italic: bool,
+    /// Family fallback chain; first match wins.
+    pub families: &'a [&'a str],
+}
+
+/// Layout flags of `Context::layout_measure` (the C ABI packs them in one `u32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutOptions {
+    pub italic: bool,
+    pub white_space: WhiteSpaceMode,
+    pub word_break: WordBreakMode,
+}
+
+impl LayoutOptions {
+    /// Decode the C-ABI flag word: bit 0 italic, bits 1-2 white-space, bit 3 word-break.
+    pub fn from_flags(flags: u32) -> Self {
+        Self {
+            italic: (flags & 1) != 0,
+            white_space: match (flags >> 1) & 0x3 {
+                1 => WhiteSpaceMode::PreWrap,
+                2 => WhiteSpaceMode::NoWrap,
+                _ => WhiteSpaceMode::Normal,
+            },
+            word_break: match (flags >> 3) & 0x1 {
+                1 => WordBreakMode::KeepAll,
+                _ => WordBreakMode::Normal,
+            },
+        }
+    }
+}
+
+/// Upload every dirty MSDF atlas page (whole page, or just the dirty subregions).
+fn upload_dirty_atlas_pages(pctx: &mut PaintContext, atlas: &mut MsdfAtlasManager) {
+    let page_size = atlas.page_size();
+    let stride = page_size * 4;
+    for (page_idx, page) in atlas.pages.iter_mut().enumerate() {
+        if !page.dirty {
+            continue;
+        }
+        let msdf_atlas_id = (page_idx as u32) + 2;
+        if msdf_atlas_id <= 15 {
+            if !pctx.atlases.contains(msdf_atlas_id) || page.dirty_subregions.is_empty() {
+                // Initial upload if not loaded yet, or in-place full update if no
+                // specific subregions were recorded.
+                let _ = pctx.atlases.load_atlas_raw(
+                    &pctx.wgpu.device,
+                    &pctx.wgpu.queue,
+                    &pctx.wgpu.image_bind_group_layout,
+                    msdf_atlas_id,
+                    &page.rgba,
+                    page_size,
+                    page_size,
+                );
+            } else {
+                for sub in page.dirty_subregions.drain(..) {
+                    let offset = (sub.y as u64 * stride as u64) + (sub.x as u64 * 4);
+                    let _ = pctx.atlases.update_subregion(
+                        &pctx.wgpu.queue,
+                        msdf_atlas_id,
+                        sub.x,
+                        sub.y,
+                        sub.width,
+                        sub.height,
+                        &page.rgba,
+                        stride,
+                        offset,
+                    );
+                }
+            }
+        }
+        page.dirty = false;
+        page.dirty_subregions.clear();
+    }
+}
+
+/// Target size in pixels for glyph-space → NDC conversion; unknown or empty targets
+/// fall back to 1920x1080.
+fn target_dims(pctx: &PaintContext, target: TargetId, fallback_when_missing: bool) -> (f32, f32) {
+    let missing = (1920.0, 1080.0);
+    if target.0 == 0 {
+        return missing;
+    }
+    let found = pctx
+        .targets
+        .get(target.0)
+        .map(|t| (t.width as f32, t.height as f32));
+    let (w, h) = found.unwrap_or(missing);
+    if fallback_when_missing {
+        (if w <= 0.0 { 1920.0 } else { w }, if h <= 0.0 { 1080.0 } else { h })
+    } else {
+        (w, h)
+    }
+}
+
+impl Context {
+    /// Direct access to the font system, for tests that inspect its caches.
+    #[cfg(test)]
+    pub(crate) fn font_system(&mut self) -> &mut FontSystem {
+        self.text.fonts()
+    }
+
+    /// The cached outcome of a fallback-face lookup for exactly this (codepoint, weight,
+    /// italic): `None` if that request was never made, `Some(None)` for a negative entry,
+    /// `Some(Some(id))` for the face it resolved (an opaque, comparable identifier).
+    /// Lets the FFI tests observe which style a call asked for without depending on the
+    /// installed fonts. Test support only; not API.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn cached_fallback_face(
+        &mut self,
+        codepoint: char,
+        weight: u16,
+        italic: bool,
+    ) -> Option<Option<String>> {
+        let entry = self.text.fonts().fallback_entry(codepoint, weight, italic)?;
+        Some(entry.map(|face| format!("{face:?}")))
+    }
+
+    /// Number of font faces on this system (scans the system fonts on first use).
+    pub fn font_count(&mut self) -> usize {
+        self.text.fonts().face_count()
+    }
+
+    /// Resolve a font face by its NUL-separated family fallback list.
+    pub fn query_font(&mut self, families: &str, weight: u16, italic: bool) -> Result<FontHandle> {
+        let list: Vec<&str> = families.split('\0').collect();
+        match self.text.fonts().query_face(&list, weight, italic) {
+            Some(face) => Ok(FontHandle(Arc::as_ptr(&face.data) as u64)),
+            None => Err(Error::InvalidFont(format!(
+                "no font found for families={families} weight={weight}"
+            ))),
+        }
+    }
+
+    /// Measure unwrapped text with the face's advance widths: `(width, height)`.
+    /// Unresolvable faces measure as zero.
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        families: &[&str],
+        font_size: f32,
+        weight: u16,
+        italic: bool,
+    ) -> (f32, f32) {
+        let Some(resolved) = self.text.fonts().query_face(families, weight, italic) else {
+            return (0.0, 0.0);
+        };
+        let Some(face) = resolved.parse() else {
+            return (0.0, 0.0);
+        };
+        let scale = font_size / face.units_per_em() as f32;
+        let mut width = 0.0f32;
+        let mut lines = 1u32;
+        for ch in text.chars() {
+            if ch == '\n' {
+                lines += 1;
+                continue;
+            }
+            if let Some(glyph_id) = face.glyph_index(ch) {
+                width += face.glyph_hor_advance(glyph_id).unwrap_or(0) as f32 * scale;
+            } else {
+                width += font_size * 0.5;
+            }
+        }
+        (width, lines as f32 * font_size * 1.2)
+    }
+
+    /// Lay out `text` (wrapping, fallback faces) and return its metrics; per-line records are
+    /// written into `lines` as far as it has room. An empty `text` is one empty line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_measure(
+        &mut self,
+        text: &str,
+        families: &[&str],
+        font_size: f32,
+        line_height: f32,
+        max_width: f32,
+        weight: u16,
+        options: LayoutOptions,
+        lines: Option<&mut [LineRecord]>,
+    ) -> Result<LayoutMetrics> {
+        let eff_line_height = if line_height > 0.0 { line_height } else { font_size * 1.2 };
+
+        if text.is_empty() {
+            if let Some(first) = lines.and_then(|lines| lines.first_mut()) {
+                *first = LineRecord {
+                    start_byte: 0,
+                    end_byte: 0,
+                    width: 0.0,
+                    glyph_count: 0,
+                };
+            }
+            return Ok(LayoutMetrics {
+                total_width: 0.0,
+                total_height: eff_line_height,
+                max_content_width: 0.0,
+                min_content_width: 0.0,
+                line_count: 1,
+                glyph_count: 0,
+            });
+        }
+
+        let system = self.text.fonts();
+        let resolved = match system.query_face(families, weight, options.italic) {
+            Some(face) => face,
+            None => match system.query_face(&["sans-serif"], weight, options.italic) {
+                Some(face) => face,
+                None => {
+                    // No usable face anywhere: approximate half an em per byte.
+                    let approx = text.len() as f32 * font_size * 0.5;
+                    let glyphs = text.chars().count() as u32;
+                    if let Some(first) = lines.and_then(|lines| lines.first_mut()) {
+                        *first = LineRecord {
+                            start_byte: 0,
+                            end_byte: text.len() as u32,
+                            width: approx,
+                            glyph_count: glyphs,
+                        };
+                    }
+                    return Ok(LayoutMetrics {
+                        total_width: approx,
+                        total_height: eff_line_height,
+                        max_content_width: approx,
+                        min_content_width: font_size * 0.5,
+                        line_count: 1,
+                        glyph_count: glyphs,
+                    });
+                }
+            },
+        };
+        let face = resolved
+            .parse()
+            .ok_or_else(|| Error::invalid("font face could not be parsed"))?;
+
+        // `system` is lent to the layout for fallback-face lookups: the one borrower.
+        let (metrics, _written) = font::layout::layout_measure(
+            system,
+            text,
+            &face,
+            font_size,
+            eff_line_height,
+            max_width,
+            weight,
+            options.italic,
+            options.white_space,
+            options.word_break,
+            lines,
+        );
+        Ok(metrics)
+    }
+
+    /// Render one text run with the MSDF pipeline. Returns the primitive count in
+    /// `FrameStats` (all zero when nothing was drawn).
+    pub fn render_text(&mut self, target: TargetId, text: &str, style: &TextStyle) -> Result<FrameStats> {
+        let color = [
+            ((style.color_rgba >> 24) & 0xFF) as f32 / 255.0,
+            ((style.color_rgba >> 16) & 0xFF) as f32 / 255.0,
+            ((style.color_rgba >> 8) & 0xFF) as f32 / 255.0,
+            (style.color_rgba & 0xFF) as f32 / 255.0,
+        ];
+
+        let Some(resolved) = self
+            .text
+            .fonts()
+            .query_face(style.families, style.weight, style.italic)
+        else {
+            return Ok(FrameStats::default());
+        };
+
+        let pctx = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let (target_w, target_h) = target_dims(pctx, target, false);
+
+        let face_data = resolved.data.clone();
+        let face_index = resolved.face_index;
+        let face = resolved
+            .parse()
+            .ok_or_else(|| Error::invalid("font face could not be parsed"))?;
+
+        let scale = style.font_size / face.units_per_em() as f32;
+        // Ascender in font units → pixels: the baseline offset from the line top.
+        let ascender = face.ascender() as f32;
+
+        let (fonts, atlas) = self.text.split();
+        let layout = font::layout::layout_text(
+            fonts,
+            text,
+            &face_data,
+            face_index,
+            style.font_size,
+            style.line_height,
+            style.max_width,
+        );
+
+        let mut instances: Vec<MsdfGlyphInstance> = Vec::new();
+        for (line_idx, line) in layout.lines.iter().enumerate() {
+            // pen_y is the TOP of the line box. The baseline sits at ascender below.
+            let baseline_y =
+                (style.y + line_idx as f32 * style.line_height + ascender * scale).round();
+            let mut pen_x = style.x;
+
+            for ch in line.text.chars() {
+                let entry: Option<MsdfGlyphEntry> = match atlas.get_or_generate(&face_data, face_index, ch) {
+                    Some(entry) => Some(entry),
+                    None => fonts
+                        .find_face_for_codepoint(ch, style.weight, style.italic)
+                        .and_then(|fallback| atlas.get_or_generate(&fallback.data, fallback.face_index, ch)),
+                };
+                let Some(entry) = entry else {
+                    pen_x += style.font_size * 0.5;
+                    continue;
+                };
+
+                let advance = entry.advance * scale;
+
+                if entry.bbox_w > 0.0 && entry.bbox_h > 0.0 {
+                    let glyph_w = entry.quad_w(scale);
+                    let glyph_h = entry.quad_h(scale);
+                    let glyph_x = pen_x + entry.quad_offset_x(scale);
+                    let glyph_y = baseline_y + entry.quad_offset_y(scale);
+
+                    instances.push(MsdfGlyphInstance {
+                        x: (glyph_x / target_w) * 2.0 - 1.0,
+                        y: 1.0 - (glyph_y / target_h) * 2.0,
+                        w: (glyph_w / target_w) * 2.0,
+                        h: -((glyph_h / target_h) * 2.0),
+                        uv_x: entry.uv_x(),
+                        uv_y: entry.uv_y(),
+                        uv_w: entry.uv_w(),
+                        uv_h: entry.uv_h(),
+                        color_r: color[0],
+                        color_g: color[1],
+                        color_b: color[2],
+                        color_a: color[3],
+                        atlas_id: entry.page + 2,
+                        msdf_flag: 1,
+                        _pad1: 0,
+                        _pad2: 0,
+                    });
+                }
+                pen_x += advance;
+            }
+        }
+
+        upload_dirty_atlas_pages(pctx, atlas);
+
+        if instances.is_empty() {
+            return Ok(FrameStats::default());
+        }
+
+        crate::error::check(text::dispatch_glyph_instances(pctx, target.0, &instances))?;
+        Ok(FrameStats {
+            primitives: instances.len() as u32,
+            draw_calls: 1,
+            ..FrameStats::default()
+        })
+    }
+
+    /// Render a packed batch of text runs (header `VXTX`, 32-byte items followed by their
+    /// family and text bytes). Returns the number of glyphs drawn.
+    pub fn render_text_batch(&mut self, target: TargetId, batch: &[u8]) -> Result<u32> {
+        let word = |at: usize| u32::from_le_bytes([batch[at], batch[at + 1], batch[at + 2], batch[at + 3]]);
+        if batch.len() < BATCH_HEADER_BYTES {
+            return Err(Error::invalid("text batch is smaller than its header"));
+        }
+        let (magic, version, item_count, total_bytes) = (word(0), word(4), word(8), word(12) as usize);
+        if magic != BATCH_MAGIC
+            || version != BATCH_VERSION
+            || batch.len() < total_bytes
+            || total_bytes < BATCH_HEADER_BYTES
+        {
+            return Err(Error::invalid("text batch header is invalid"));
+        }
+        if item_count == 0 {
+            return Ok(0);
+        }
+
+        let pctx = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let (target_w, target_h) = target_dims(pctx, target, true);
+
+        let (fonts, atlas) = self.text.split();
+        // Entries built against a replaced atlas hold stale slots: drop them.
+        fonts.text_runs.bind_atlas(atlas.id());
+
+        struct CachedFace {
+            family: String,
+            weight: u16,
+            italic: bool,
+            data: Arc<Vec<u8>>,
+            face_index: u32,
+            units_per_em: f32,
+            ascender: f32,
+        }
+
+        let mut cached_face: Option<CachedFace> = None;
+        let mut instances: Vec<MsdfGlyphInstance> = Vec::new();
+
+        let mut offset = BATCH_HEADER_BYTES;
+        for _ in 0..item_count {
+            if offset + BATCH_ITEM_BYTES > total_bytes {
+                return Err(Error::invalid("text batch item is truncated"));
+            }
+            let item = &batch[offset..];
+            let f32_at = |at: usize| f32::from_le_bytes([item[at], item[at + 1], item[at + 2], item[at + 3]]);
+            let x = f32_at(0);
+            let y = f32_at(4);
+            let font_size = f32_at(8);
+            let line_height = f32_at(12);
+            let max_width = f32_at(16);
+            let color_rgba = u32::from_le_bytes([item[20], item[21], item[22], item[23]]);
+            let weight = u16::from_le_bytes([item[24], item[25]]);
+            let flags = u16::from_le_bytes([item[26], item[27]]);
+            let italic = (flags & 1) != 0;
+            let family_len = u16::from_le_bytes([item[28], item[29]]) as usize;
+            let text_len = u16::from_le_bytes([item[30], item[31]]) as usize;
+
+            let item_total = BATCH_ITEM_BYTES + family_len + text_len;
+            if offset + item_total > total_bytes {
+                return Err(Error::invalid("text batch item overruns the batch"));
+            }
+
+            let family_bytes = &item[BATCH_ITEM_BYTES..BATCH_ITEM_BYTES + family_len];
+            let text_bytes = &item[BATCH_ITEM_BYTES + family_len..item_total];
+            offset += item_total;
+
+            let text = std::str::from_utf8(text_bytes)
+                .map_err(|_| Error::invalid("text batch item text is not UTF-8"))?;
+            let family_str = std::str::from_utf8(family_bytes)
+                .map_err(|_| Error::invalid("text batch item family is not UTF-8"))?;
+
+            if text.is_empty() || font_size <= 0.0 {
+                continue;
+            }
+
+            let family_norm = if family_str.is_empty() { "sans-serif" } else { family_str };
+
+            let is_match = match &cached_face {
+                Some(cf) => cf.family == family_norm && cf.weight == weight && cf.italic == italic,
+                None => false,
+            };
+
+            if !is_match {
+                let families: Vec<&str> = family_norm.split('\0').collect();
+                cached_face = fonts.query_face(&families, weight, italic).and_then(|rf| {
+                    let parsed = rf.parse()?;
+                    Some(CachedFace {
+                        family: family_norm.to_string(),
+                        weight,
+                        italic,
+                        data: rf.data.clone(),
+                        face_index: rf.face_index,
+                        units_per_em: parsed.units_per_em() as f32,
+                        ascender: parsed.ascender() as f32,
+                    })
+                });
+            }
+
+            let Some(face) = &cached_face else {
+                continue;
+            };
+
+            let color = [
+                ((color_rgba >> 24) & 0xFF) as f32 / 255.0,
+                ((color_rgba >> 16) & 0xFF) as f32 / 255.0,
+                ((color_rgba >> 8) & 0xFF) as f32 / 255.0,
+                (color_rgba & 0xFF) as f32 / 255.0,
+            ];
+
+            // Layout + glyph resolution is memoised in layout space; position, colour and
+            // target size are applied by `emit`. A hit needs no atlas work: the atlas is
+            // append-only within `atlas.id()`, so every glyph a cached run references
+            // already exists.
+            let params = text_run_cache::RunParams {
+                text,
+                face_data: &face.data,
+                face_index: face.face_index,
+                units_per_em: face.units_per_em,
+                ascender: face.ascender,
+                font_size,
+                line_height,
+                max_width,
+                weight,
+                italic,
+            };
+
+            if let Some(run) = fonts.text_runs.get(&params) {
+                run.emit(x, y, target_w, target_h, color, &mut instances);
+                continue;
+            }
+            let run = text_run_cache::build_run(fonts, atlas, &params);
+            run.emit(x, y, target_w, target_h, color, &mut instances);
+            fonts.text_runs.insert(&params, run);
+        }
+
+        upload_dirty_atlas_pages(pctx, atlas);
+
+        if instances.is_empty() {
+            return Ok(0);
+        }
+
+        let total_glyphs = instances.len() as u32;
+        crate::error::check(text::dispatch_glyph_instances(pctx, target.0, &instances))?;
+        Ok(total_glyphs)
+    }
+}
