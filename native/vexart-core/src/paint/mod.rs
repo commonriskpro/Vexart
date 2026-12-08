@@ -7,6 +7,9 @@ pub(crate) mod context;
 pub(crate) mod instances;
 pub(crate) mod pipeline_cache;
 pub(crate) mod pipelines;
+mod shapes;
+#[cfg(test)]
+pub(crate) mod ts_oracle;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -15,7 +18,8 @@ use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
 
-pub use command::{CommandBuffer, DecodeInfo};
+pub use command::{Command, CommandBuffer, DecodeInfo};
+pub use shapes::{Color, CornerRadii, Glow, Gradient, Radii, Rect, Scissor, Shadow, ShapeRect, Size};
 use crate::types::FrameStats;
 
 /// 2MB base vertex buffer capacity to accommodate a full 4K terminal grid without reallocating.

@@ -361,3 +361,32 @@ fn test_submit_of_a_decoded_buffer_matches_dispatch() {
     commands.clear();
     assert_eq!(context.submit(by_buffer, &commands).unwrap().draw_calls, 0);
 }
+
+#[test]
+fn test_typed_command_buffers_render_pixel_identical_to_the_wire_bytes() {
+    use crate::paint::ts_oracle::{mixes, Both};
+    let Some(mut context) = gpu_context() else { return };
+    let render = |context: &mut Context, submit: &dyn Fn(&mut Context, TargetId)| {
+        let target = context.create_target(64, 64).unwrap();
+        context.begin_layer(target, 0, 0x10203040).unwrap();
+        submit(context, target);
+        context.end_layer(target).unwrap();
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        context.readback_rgba(target, &mut pixels).unwrap();
+        context.destroy_target(target).unwrap();
+        pixels
+    };
+    for (name, build) in mixes() {
+        let mut both = Both::new(64, 64);
+        build(&mut both);
+        let bytes = both.oracle.finish();
+        let by_bytes = render(&mut context, &|context, target| {
+            context.dispatch(target, &bytes).unwrap();
+        });
+        let by_typed = render(&mut context, &|context, target| {
+            context.submit(target, &both.typed).unwrap();
+        });
+        assert!(by_bytes.iter().any(|&b| b != 0), "mix {name} drew nothing");
+        assert!(by_bytes == by_typed, "mix {name}: typed path differs from the wire bytes path");
+    }
+}
