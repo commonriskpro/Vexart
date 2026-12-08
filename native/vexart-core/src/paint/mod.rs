@@ -91,6 +91,8 @@ pub(crate) struct PaintContext {
     /// Command buffer the byte-graph path (`dispatch`) decodes into, kept across calls so
     /// it stops allocating once warm.
     scratch: CommandBuffer,
+    /// Grouping and draw-list buffers of `text::dispatch_glyph_instances`, kept across calls.
+    pub(crate) glyph_scratch: crate::text::GlyphDispatchScratch,
     /// Pooled GPU buffers for regional readback, eliminating per-frame buffer allocations.
     #[cfg(test)]
     pub(crate) regional_pool: Option<crate::composite::readback::RegionalReadbackPool>,
@@ -344,6 +346,7 @@ impl PaintContext {
             vertex_buffer_idle_frames: 0,
             vertex_buffer_peak_frame_bytes: 0,
             scratch: CommandBuffer::new(),
+            glyph_scratch: Default::default(),
             #[cfg(test)]
             regional_pool,
             frame: 1,

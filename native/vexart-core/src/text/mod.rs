@@ -7,26 +7,47 @@ pub(crate) mod atlas;
 use crate::error::{Error, Result};
 use crate::paint::PaintContext;
 
-struct PreparedGlyphDraw {
+/// One draw of the glyphs that share an atlas: their instance bytes in the vertex buffer
+/// and the atlas whose bind group they sample.
+pub(crate) struct PreparedGlyphDraw {
     offset: usize,
     size: usize,
-    bind_group_ptr: *const wgpu::BindGroup,
+    atlas_id: u32,
     instance_count: u32,
 }
 
+/// Buffers `dispatch_glyph_instances` reuses from call to call, so a text batch allocates
+/// nothing for grouping or for its draw list once they have grown to the batch's size.
+#[derive(Default)]
+pub(crate) struct GlyphDispatchScratch {
+    /// The glyphs ordered by atlas, used only when the input is not already ordered.
+    sorted: Vec<crate::paint::instances::MsdfGlyphInstance>,
+    draws: Vec<PreparedGlyphDraw>,
+}
+
 /// Dispatch glyph instances through the glyph pipeline.
-/// Groups by atlas_id and issues one draw call per atlas in a single render pass.
+/// Groups by atlas_id (ascending, instances keeping their order within an atlas) and
+/// issues one draw call per atlas in a single render pass.
 pub(crate) fn dispatch_glyph_instances(
     pctx: &mut PaintContext,
     target: u64,
     glyphs: &[crate::paint::instances::MsdfGlyphInstance],
 ) -> Result<()> {
-    use std::collections::BTreeMap;
-
     if glyphs.is_empty() {
         return Ok(());
     }
+    let mut scratch = std::mem::take(&mut pctx.glyph_scratch);
+    let outcome = dispatch_grouped(pctx, target, glyphs, &mut scratch);
+    pctx.glyph_scratch = scratch;
+    outcome
+}
 
+fn dispatch_grouped(
+    pctx: &mut PaintContext,
+    target: u64,
+    glyphs: &[crate::paint::instances::MsdfGlyphInstance],
+    scratch: &mut GlyphDispatchScratch,
+) -> Result<()> {
     // 1. Resolve target, render view, active layer, and scissor:
     let (render_view_ptr, use_active_encoder, target_scissor, target_dims) = if target != 0 {
         if let Some(rec) = pctx.targets.get(target) {
@@ -59,35 +80,33 @@ pub(crate) fn dispatch_glyph_instances(
         )
     };
 
-    // Group glyphs by atlas_id.
-    let mut by_atlas: BTreeMap<u32, Vec<crate::paint::instances::MsdfGlyphInstance>> =
-        BTreeMap::new();
-    for g in glyphs {
-        by_atlas.entry(g.atlas_id).or_default().push(*g);
-    }
+    // Group glyphs by atlas_id: text batches almost always arrive ordered already (one atlas
+    // page), and then they are drawn straight from the caller's slice.
+    let ordered = glyphs.windows(2).all(|pair| pair[0].atlas_id <= pair[1].atlas_id);
+    let grouped: &[crate::paint::instances::MsdfGlyphInstance] = if ordered {
+        glyphs
+    } else {
+        scratch.sorted.clear();
+        scratch.sorted.extend_from_slice(glyphs);
+        // Stable: instances keep their relative order within an atlas.
+        scratch.sorted.sort_by_key(|glyph| glyph.atlas_id);
+        &scratch.sorted
+    };
 
-    // 2. For each atlas in by_atlas, build vertex buffers and prepare instance draws.
-    let mut prepared_draws = Vec::with_capacity(by_atlas.len());
-    for (atlas_id, atlas_glyphs) in &by_atlas {
-        // Look up atlas bind group (fallback to default if atlas not loaded yet).
-        let bind_group_ptr: *const wgpu::BindGroup =
-            if let Some(atlas) = pctx.atlases.get(*atlas_id) {
-                &atlas.bind_group as *const _
-            } else {
-                &pctx.fallback_bind_group as *const _
-            };
-
-        let payload: &[u8] = bytemuck::cast_slice(atlas_glyphs.as_slice());
+    // 2. For each atlas run, upload its instances and prepare its draw.
+    scratch.draws.clear();
+    for run in grouped.chunk_by(|a, b| a.atlas_id == b.atlas_id) {
+        let payload: &[u8] = bytemuck::cast_slice(run);
         let offset = pctx.alloc_vertex_space(payload.len());
         pctx.wgpu
             .queue
             .write_buffer(&pctx.vertex_buffer, offset as u64, payload);
 
-        prepared_draws.push(PreparedGlyphDraw {
+        scratch.draws.push(PreparedGlyphDraw {
             offset,
             size: payload.len(),
-            bind_group_ptr,
-            instance_count: atlas_glyphs.len() as u32,
+            atlas_id: run[0].atlas_id,
+            instance_count: run.len() as u32,
         });
     }
 
@@ -159,14 +178,14 @@ pub(crate) fn dispatch_glyph_instances(
             };
 
             if should_draw {
-                for draw in &prepared_draws {
+                for draw in &scratch.draws {
                     pass.set_vertex_buffer(
                         0,
                         pctx.vertex_buffer
                             .slice(draw.offset as u64..(draw.offset + draw.size) as u64),
                     );
-                    // SAFETY: bind_group_ptr points to an atlas or fallback bind group valid for this frame.
-                    pass.set_bind_group(0, unsafe { &*draw.bind_group_ptr }, &[]);
+                    // The atlas bind group, or the fallback when that atlas is not loaded yet.
+                    pass.set_bind_group(0, glyph_bind_group(pctx, draw.atlas_id), &[]);
                     pass.draw(0..6, 0..draw.instance_count);
                 }
             }
@@ -219,14 +238,14 @@ pub(crate) fn dispatch_glyph_instances(
             };
 
             if should_draw {
-                for draw in &prepared_draws {
+                for draw in &scratch.draws {
                     pass.set_vertex_buffer(
                         0,
                         pctx.vertex_buffer
                             .slice(draw.offset as u64..(draw.offset + draw.size) as u64),
                     );
-                    // SAFETY: bind_group_ptr points to an atlas or fallback bind group valid for this frame.
-                    pass.set_bind_group(0, unsafe { &*draw.bind_group_ptr }, &[]);
+                    // The atlas bind group, or the fallback when that atlas is not loaded yet.
+                    pass.set_bind_group(0, glyph_bind_group(pctx, draw.atlas_id), &[]);
                     pass.draw(0..6, 0..draw.instance_count);
                 }
             }
@@ -239,6 +258,15 @@ pub(crate) fn dispatch_glyph_instances(
     }
 
     Ok(())
+}
+
+/// The bind group a glyph draw samples: its atlas, or the fallback texture when that atlas
+/// has not been uploaded.
+fn glyph_bind_group(pctx: &PaintContext, atlas_id: u32) -> &wgpu::BindGroup {
+    match pctx.atlases.get(atlas_id) {
+        Some(atlas) => &atlas.bind_group,
+        None => &pctx.fallback_bind_group,
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +299,33 @@ mod tests {
 
         let rc = dispatch_glyph_instances(&mut pctx, 0, &glyphs);
         rc.unwrap();
+    }
+
+    #[test]
+    fn dispatch_groups_by_ascending_atlas_keeping_order_and_reuses_its_scratch() {
+        let glyph = |atlas_id: u32, x: f32| crate::paint::instances::MsdfGlyphInstance {
+            x,
+            w: 10.0,
+            h: 12.0,
+            atlas_id,
+            ..Default::default()
+        };
+        let mut pctx = PaintContext::new();
+        // Unordered input: grouped 1,2,3 with the two 1s and the two 3s in input order.
+        let glyphs = [glyph(3, 0.0), glyph(1, 1.0), glyph(2, 2.0), glyph(1, 3.0), glyph(3, 4.0)];
+        dispatch_glyph_instances(&mut pctx, 0, &glyphs).unwrap();
+        let draws: Vec<(u32, u32)> = pctx.glyph_scratch.draws.iter().map(|d| (d.atlas_id, d.instance_count)).collect();
+        assert_eq!(draws, [(1, 2), (2, 1), (3, 2)]);
+        let xs: Vec<f32> = pctx.glyph_scratch.sorted.iter().map(|g| g.x).collect();
+        assert_eq!(xs, [1.0, 3.0, 2.0, 0.0, 4.0]);
+
+        // Ordered input is drawn from the caller's slice: no copy, and the scratch is kept.
+        let capacity = pctx.glyph_scratch.sorted.capacity();
+        let ordered = [glyph(1, 0.0), glyph(1, 1.0), glyph(2, 2.0)];
+        dispatch_glyph_instances(&mut pctx, 0, &ordered).unwrap();
+        let draws: Vec<(u32, u32)> = pctx.glyph_scratch.draws.iter().map(|d| (d.atlas_id, d.instance_count)).collect();
+        assert_eq!(draws, [(1, 2), (2, 1)]);
+        assert_eq!(pctx.glyph_scratch.sorted.capacity(), capacity);
     }
 
     #[test]
