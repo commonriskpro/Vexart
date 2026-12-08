@@ -30,7 +30,9 @@ pub(crate) mod direct_transport;
 
 #[cfg(test)]
 pub(crate) use direct_transport::DirectEmitStats;
-pub(crate) use frame_cache::{next_animation_frame, payload_hash, FrameCache};
+pub(crate) use frame_cache::{next_animation_frame, payload_hash_banded, FrameCache};
+#[cfg(test)]
+pub(crate) use frame_cache::payload_hash;
 #[cfg(test)]
 pub(crate) use frame_cache::animation_supported_from_env;
 
@@ -160,12 +162,19 @@ enum ShmLease {
 }
 
 impl ShmLease {
-    fn prepare(shm: &SharedShm, bytes: &[u8], owned: bool) -> Result<(Self, std::ffi::CString)> {
+    /// Create the segment and copy `bytes` into it, the copy spread over `zlib`'s workers.
+    fn prepare(
+        shm: &SharedShm,
+        zlib: &mut BandZlib,
+        bytes: &[u8],
+        owned: bool,
+    ) -> Result<(Self, std::ffi::CString)> {
         let mut state = lock_shm(shm);
+        let fill = |dst: &mut [u8]| zlib.copy(dst, bytes);
         if owned {
-            state.prepare_native(bytes).map(|(handle, name)| (Self::Owned(handle), name))
+            state.prepare_native_with(bytes.len(), fill).map(|(handle, name)| (Self::Owned(handle), name))
         } else {
-            state.prepare_ring(bytes).map(|(slot, name)| (Self::Ring(slot), name))
+            state.prepare_ring_with(bytes.len(), fill).map(|(slot, name)| (Self::Ring(slot), name))
         }
     }
 
@@ -447,7 +456,7 @@ impl Transport {
         // copy or escape. Owned transfers must hand a handle to the caller, so
         // they never skip and drop the digest the new image makes stale.
         let digest = if owner.is_none() {
-            let digest = payload_hash(rgba, width, height, col, row, z);
+            let digest = payload_hash_banded(&self.zlib.scan(rgba, width), width, height, col, row, z);
             if self.frames.payload_unchanged(image_id, digest) {
                 return (Ok(()), ShmTransferStats::default());
             }
@@ -477,7 +486,7 @@ impl Transport {
         let compression_param = encoded.parameter();
         let t_shm = Instant::now();
         let shm = self.shm().clone();
-        let (lease, shm_name) = match ShmLease::prepare(&shm, payload, owner.is_some()) {
+        let (lease, shm_name) = match ShmLease::prepare(&shm, &mut self.zlib, payload, owner.is_some()) {
             Ok(res) => res,
             Err(error) => return (Err(error), stats),
         };

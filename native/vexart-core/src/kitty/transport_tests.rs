@@ -834,3 +834,136 @@ fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() 
     }
     force_animation_support(None);
 }
+
+// ─── Parallel scan/copy paths: frames above the worker threshold ───────────
+
+/// The segment name a `t=s` escape in `stream` points at, read back the way a terminal
+/// does: open it by name, map it, copy the bytes out and unlink it.
+fn take_shm_segments(stream: &[u8], expected_len: usize) -> Vec<Vec<u8>> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use nix::fcntl::OFlag;
+    use nix::sys::mman::{mmap, munmap, shm_open, shm_unlink, MapFlags, ProtFlags};
+    use nix::sys::stat::Mode;
+    let text = std::str::from_utf8(stream).expect("escape stream is ASCII");
+    let mut segments = Vec::new();
+    for apc in text.split("\x1b_G").skip(1) {
+        let apc = apc.split("\x1b\\").next().unwrap();
+        let Some((control, name_b64)) = apc.split_once(';') else { continue };
+        if !control.contains("t=s") {
+            continue;
+        }
+        let name = std::ffi::CString::new(B64.decode(name_b64).expect("valid base64 name")).unwrap();
+        let fd = shm_open(name.as_c_str(), OFlag::O_RDONLY, Mode::empty()).expect("segment exists");
+        let size = std::num::NonZeroUsize::new(expected_len).unwrap();
+        // SAFETY: a read-only shared mapping of a segment of at least `expected_len` bytes.
+        let mapped = unsafe { mmap(None, size, ProtFlags::PROT_READ, MapFlags::MAP_SHARED, &fd, 0) }.expect("map");
+        // SAFETY: the mapping is `expected_len` bytes and stays mapped until `munmap` below.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.as_ptr() as *const u8, expected_len) }.to_vec();
+        unsafe { munmap(mapped, expected_len) }.unwrap();
+        drop(fd);
+        shm_unlink(name.as_c_str()).unwrap();
+        segments.push(bytes);
+    }
+    segments
+}
+
+#[test]
+fn frames_above_the_worker_threshold_decode_to_the_input_on_direct_and_shm() {
+    let _ring = ring_guard();
+    let mut fx = Fx::new();
+    // 640x480 RGBA is 1.17 MiB: scanned, hashed and (shm) copied on the worker threads.
+    let (width, height) = (640u32, 480u32);
+    let len = (width * height * 4) as usize;
+    assert!(len >= 1024 * 1024);
+    for animation in [false, true] {
+        force_animation_support(Some(animation));
+        let image_id = 40_200 + animation as u32;
+        for mode in [TransportMode::Direct, TransportMode::Shm] {
+            fx.set_transport_mode(mode);
+            fx.forget_image_frame(image_id);
+            for seed in [0u32, 1, 1, 0] {
+                let rgba = ui_like_frame(width, height, seed);
+                let (result, writes) = fx.capture(|fx| {
+                    let (r, _) = match mode {
+                        TransportMode::Direct => {
+                            let (r, s) = fx.emit_direct_rgba_at_with_stats(&rgba, width, height, image_id, 0, 0, 0);
+                            (r, s.raw_bytes)
+                        }
+                        TransportMode::Shm => {
+                            let (r, s) = fx.emit_shm_rgba_at_with_stats(&rgba, width, height, image_id, 0, 0, 0);
+                            (r, s.raw_bytes)
+                        }
+                    };
+                    r
+                });
+                result.unwrap();
+                let stream = writes.concat();
+                let images = match mode {
+                    TransportMode::Direct => decode_transmitted_images(&stream),
+                    TransportMode::Shm => take_shm_segments(&stream, len),
+                };
+                // A repeat of the previous frame is skipped; anything else is exactly one image.
+                assert!(images.len() <= 1, "{mode:?} seed {seed}");
+                if let Some(image) = images.first() {
+                    assert!(image == &rgba, "{mode:?} animation={animation} seed {seed}: decoded image differs");
+                } else {
+                    assert_eq!(seed, 1, "only the repeated frame may be skipped");
+                }
+            }
+            fx.cleanup_all_shm_handles();
+        }
+    }
+    force_animation_support(None);
+}
+
+/// Full pipeline on the real GPU at a size that takes the parallel paths: texture ->
+/// readback -> emitted stream (direct inflate, shm segment) == `readback_rgba`.
+#[test]
+fn gpu_frame_above_the_worker_threshold_decodes_to_readback_rgba_on_direct_and_shm() {
+    let _ring = ring_guard();
+    use crate::composite::{readback_rgba, target_create, target_destroy};
+    use crate::paint::PaintContext;
+    let mut fx = Fx::new();
+    force_animation_support(Some(true));
+    let mut pctx = PaintContext::new();
+    let (width, height) = (640u32, 480u32);
+    let len = (width * height * 4) as usize;
+    let target = target_create(&mut pctx, width, height).unwrap();
+    let mut state = 0x7777_u64;
+    for (index, mode) in [TransportMode::Direct, TransportMode::Shm].into_iter().enumerate() {
+        fx.set_transport_mode(mode);
+        let image_id = 40_300 + index as u32;
+        for seed in [0u32, 1, 2] {
+            let mut pixels = ui_like_frame(width, height, seed);
+            for pixel in pixels.chunks_exact_mut(4) {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                let alpha = 128 + (state >> 40) as u8 % 128;
+                pixel[3] = alpha;
+                for channel in &mut pixel[..3] { *channel = (*channel as u32 * alpha as u32 / 255) as u8; }
+            }
+            let rec = pctx.targets.get(target).unwrap();
+            pctx.wgpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &rec.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            let mut expected = vec![0u8; len];
+            readback_rgba(&mut pctx, target, &mut expected).unwrap();
+            let (result, writes) = fx.capture(|fx| fx.emit_frame(&mut pctx, target, image_id));
+            result.unwrap();
+            let stream = writes.concat();
+            let images = match mode {
+                TransportMode::Direct => decode_transmitted_images(&stream),
+                TransportMode::Shm => take_shm_segments(&stream, len),
+            };
+            assert_eq!(images.len(), 1, "{mode:?} seed {seed}");
+            assert!(images[0] == expected, "{mode:?} seed {seed}: emitted pixels differ from readback_rgba");
+        }
+        fx.cleanup_all_shm_handles();
+        fx.forget_image_frame(image_id);
+    }
+    target_destroy(&mut pctx, target).unwrap();
+    force_animation_support(None);
+}

@@ -76,10 +76,22 @@ impl ShmState {
 
     /// POSIX SHM prepare: shm_open → ftruncate → mmap → memcpy → munmap → register handle.
     pub(crate) fn prepare(&mut self, name: &[u8], data: &[u8], mode: u32) -> Result<u64> {
+        self.prepare_with(name, data.len(), mode, |dst| dst.copy_from_slice(data))
+    }
+
+    /// `prepare` for a segment of `len` bytes whose contents `fill` writes through the
+    /// temporary mapping.
+    pub(crate) fn prepare_with(
+        &mut self,
+        name: &[u8],
+        len: usize,
+        mode: u32,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<u64> {
         ensure_orphaned_shm_reaped();
 
         // 1. Validate inputs.
-        if name.is_empty() || data.is_empty() {
+        if name.is_empty() || len == 0 {
             return Err(Error::invalid("invalid arguments: null or zero-length pointer"));
         }
 
@@ -99,13 +111,13 @@ impl ShmState {
         .map_err(|e| Error::transport(format!("shm_open failed: {e}")))?;
 
         // 5. Resize the segment.
-        if let Err(e) = ftruncate(&fd, data.len() as nix::libc::off_t) {
+        if let Err(e) = ftruncate(&fd, len as nix::libc::off_t) {
             let _ = shm_unlink(name.as_c_str());
             return Err(Error::transport(format!("ftruncate failed: {e}")));
         }
 
         // 6. Map the segment into our address space.
-        let Some(size) = NonZeroUsize::new(data.len()) else {
+        let Some(size) = NonZeroUsize::new(len) else {
             let _ = shm_unlink(name.as_c_str());
             return Err(Error::transport("data_len is zero after validation (internal error)"));
         };
@@ -123,38 +135,46 @@ impl ShmState {
             Ok(ptr) => ptr,
             Err(e) => {
                 // SAFETY: nothing is mapped; `cleanup_on_error` only unlinks and closes `fd`.
-                unsafe { shm_posix::cleanup_on_error(&name, fd, None, data.len()) };
+                unsafe { shm_posix::cleanup_on_error(&name, fd, None, len) };
                 return Err(Error::transport(format!("mmap failed: {e}")));
             }
         };
 
-        // 7. Copy caller data into the segment.
-        // SAFETY: the mapping is `data.len()` bytes, writable, and cannot overlap `data`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.as_ptr() as *mut u8, data.len());
-        }
+        // 7. Let the caller write the segment's bytes.
+        // SAFETY: the mapping is `len` bytes, writable, and nothing else references it.
+        fill(unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr().cast::<u8>(), len) });
 
         // 8. Unmap.
         // SAFETY: `mapped` came from the `mmap` above with this length.
-        if let Err(e) = unsafe { munmap(mapped, data.len()) } {
+        if let Err(e) = unsafe { munmap(mapped, len) } {
             // SAFETY: unmap failed, so the mapping is still ours to release with `cleanup_on_error`.
-            unsafe { shm_posix::cleanup_on_error(&name, fd, None, data.len()) };
+            unsafe { shm_posix::cleanup_on_error(&name, fd, None, len) };
             return Err(Error::transport(format!("munmap failed: {e}")));
         }
 
-        // 9. Register the handle.
+        // 9. Register the handle; the descriptor closes here, the name keeps the segment alive.
+        drop(fd);
         let handle_id = self.next_handle;
         self.next_handle += 1;
-        self.handles.insert(handle_id, KittyShmHandle { fd, name });
+        self.handles.insert(handle_id, KittyShmHandle { name });
         Ok(handle_id)
     }
 
     /// Prepare a native RGBA payload in a private, short-lived POSIX SHM object.
     pub(crate) fn prepare_native(&mut self, data: &[u8]) -> Result<(u64, CString)> {
-        if data.is_empty() {
+        self.prepare_native_with(data.len(), |dst| dst.copy_from_slice(data))
+    }
+
+    /// `prepare_native` for `len` bytes written by `fill`.
+    pub(crate) fn prepare_native_with(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(u64, CString)> {
+        if len == 0 {
             return Err(Error::invalid("native SHM payload must be non-empty"));
         }
-        if data.len() > u32::MAX as usize {
+        if len > u32::MAX as usize {
             return Err(Error::invalid("native SHM payload exceeds the u32 FFI length bound"));
         }
 
@@ -164,7 +184,7 @@ impl ShmState {
             return Err(Error::invalid("native SHM name exceeds the 31-byte Kitty bound"));
         }
 
-        let handle = self.prepare(name.as_bytes(), data, 0o600)?;
+        let handle = self.prepare_with(name.as_bytes(), len, 0o600, fill)?;
         Ok((handle, name))
     }
 
@@ -207,6 +227,15 @@ impl ShmState {
     /// Claim a ring slot and fill it with `data`.
     pub(crate) fn prepare_ring(&mut self, data: &[u8]) -> Result<(usize, CString)> {
         self.ring.acquire(data, &mut self.next_handle)
+    }
+
+    /// `prepare_ring` for `len` bytes written by `fill`.
+    pub(crate) fn prepare_ring_with(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(usize, CString)> {
+        self.ring.acquire_with(len, &mut self.next_handle, fill)
     }
 
     pub(crate) fn ring_mark_in_flight(&mut self, slot: usize) {

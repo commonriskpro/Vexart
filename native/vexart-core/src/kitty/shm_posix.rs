@@ -55,20 +55,6 @@ pub(crate) unsafe fn posix_mmap_shared(
     )
 }
 
-pub(crate) unsafe fn posix_mmap_fixed(
-    existing: NonNull<u8>,
-    size: NonZeroUsize,
-    fd: &OwnedFd,
-) -> Result<NonNull<c_void>, nix::errno::Errno> {
-    mmap(
-        NonZeroUsize::new(existing.as_ptr() as usize),
-        size,
-        ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-        MapFlags::MAP_SHARED | MapFlags::MAP_FIXED,
-        fd,
-        0,
-    )
-}
 
 pub(crate) unsafe fn posix_munmap(addr: NonNull<c_void>, size: usize) -> Result<(), nix::errno::Errno> {
     munmap(addr, size)
@@ -76,11 +62,10 @@ pub(crate) unsafe fn posix_munmap(addr: NonNull<c_void>, size: usize) -> Result<
 
 // ─── Handle registry ──────────────────────────────────────────────────────
 
-/// Owned handle for a POSIX SHM segment.
-/// Dropping `fd` closes the file descriptor (RAII via OwnedFd).
-#[allow(dead_code)]
+/// A POSIX SHM segment this context created and has not released. Only the name is kept:
+/// a descriptor held on an unlinked segment would keep its pages alive after the terminal
+/// consumed it.
 pub(crate) struct KittyShmHandle {
-    pub(crate) fd: OwnedFd,
     pub(crate) name: CString,
 }
 

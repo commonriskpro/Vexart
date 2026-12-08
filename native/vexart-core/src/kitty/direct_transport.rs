@@ -5,7 +5,6 @@ use std::io::Write;
 use std::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::kitty::band_zlib::BandHashes;
 use crate::kitty::encoder::{
     append_animation_frame_direct, append_frame_direct, escape_capacity, PixelPayload,
 };
@@ -46,7 +45,7 @@ impl Transport {
         let animation_frame = existing_frame
             .filter(|_| !self.frames.needs_full_transmit(image_id, width, height));
         let full_transmit = animation_frame.is_none();
-        let bands = BandHashes::scan(rgba, width);
+        let bands = self.zlib.scan(rgba, width);
         let digest = payload_hash_banded(&bands, width, height, col, row, z);
         if self.frames.payload_unchanged(image_id, digest) {
             return (Ok(()), DirectEmitStats::default());
