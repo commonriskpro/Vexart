@@ -76,10 +76,68 @@ function partialStartLength(buf: Buffer) {
   return 0
 }
 
-export function createShmConsumer(options: ShmConsumerOptions = {}): ShmConsumer {
-  const libc = openLibc()
-  const summary: ShmConsumerSummary = { segments: 0, bytes: 0, otherCommands: 0, failures: [] }
+export interface ApcScanner {
+  feed: (chunk: Uint8Array) => void
+  /** Flushes held bytes. Call once, at end of stream. */
+  finish: () => void
+}
+
+export interface ApcScannerOptions {
+  /** Called for every complete Kitty graphics command: the control keys and the (still base64) payload. */
+  onCommand: (control: string, payload: Buffer) => void
+  /** Receives every byte that is not part of an APC sequence. */
+  onText?: (text: Uint8Array) => void
+}
+
+/**
+ * Splits a byte stream into Kitty graphics commands (`ESC _ G <control> ; <payload> ESC \`)
+ * and everything else, which may arrive split across reads at any byte.
+ */
+export function createApcScanner(options: ApcScannerOptions): ApcScanner {
   let pending: Buffer = Buffer.alloc(0)
+  const forward = (bytes: Buffer) => {
+    if (bytes.length > 0) options.onText?.(bytes)
+  }
+  const command = (body: Buffer) => {
+    const semi = body.indexOf(0x3b)
+    if (semi < 0) return options.onCommand(body.toString("latin1"), Buffer.alloc(0))
+    options.onCommand(body.subarray(0, semi).toString("latin1"), body.subarray(semi + 1))
+  }
+  return {
+    feed(chunk) {
+      pending = pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([pending, chunk])
+      for (;;) {
+        const start = pending.indexOf(APC_START)
+        if (start < 0) {
+          const keep = partialStartLength(pending)
+          forward(pending.subarray(0, pending.length - keep))
+          pending = pending.subarray(pending.length - keep)
+          return
+        }
+        const end = pending.indexOf(APC_END, start + APC_START.length)
+        if (end < 0) {
+          forward(pending.subarray(0, start))
+          pending = pending.subarray(start)
+          return
+        }
+        forward(pending.subarray(0, start))
+        command(pending.subarray(start + APC_START.length, end))
+        pending = pending.subarray(end + APC_END.length)
+      }
+    },
+    finish() {
+      forward(pending)
+      pending = Buffer.alloc(0)
+    },
+  }
+}
+
+/**
+ * Handler for `t=s` commands: opens, maps, reads and unlinks the announced
+ * segment, like a terminal does. Returns false for any other command.
+ */
+export function createShmHandler(summary: ShmConsumerSummary) {
+  const libc = openLibc()
   // Reused sink for segment contents: a terminal reads every byte (it uploads
   // them to the GPU); doing the same keeps memory traffic realistic without
   // allocating 8 MB per frame in the consumer.
@@ -106,52 +164,32 @@ export function createShmConsumer(options: ShmConsumerOptions = {}): ShmConsumer
     summary.bytes += size
   }
 
-  const handle = (body: string) => {
-    const semi = body.indexOf(";")
-    const control = semi < 0 ? body : body.slice(0, semi)
-    const payload = semi < 0 ? "" : body.slice(semi + 1)
-    if (!/(?:^|,)t=s(?:,|$)/.test(control)) {
-      summary.otherCommands++
-      return
-    }
-    const name = Buffer.from(payload, "base64").toString()
+  return (control: string, payload: Buffer) => {
+    if (!/(?:^|,)t=s(?:,|$)/.test(control)) return false
+    const name = Buffer.from(payload.toString("latin1"), "base64").toString()
     const size = Number(/(?:^|,)S=(\d+)/.exec(control)?.[1])
     if (!name || !Number.isFinite(size) || size <= 0) {
       summary.failures.push(`malformed t=s command: ${control}`)
-      return
+      return true
     }
     consume(name, size)
+    return true
   }
+}
 
-  const forward = (bytes: Buffer) => {
-    if (bytes.length > 0) options.onText?.(bytes)
-  }
-
-  return {
-    feed(chunk) {
-      pending = pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([pending, chunk])
-      for (;;) {
-        const start = pending.indexOf(APC_START)
-        if (start < 0) {
-          const keep = partialStartLength(pending)
-          forward(pending.subarray(0, pending.length - keep))
-          pending = pending.subarray(pending.length - keep)
-          return
-        }
-        const end = pending.indexOf(APC_END, start + APC_START.length)
-        if (end < 0) {
-          forward(pending.subarray(0, start))
-          pending = pending.subarray(start)
-          return
-        }
-        forward(pending.subarray(0, start))
-        handle(pending.subarray(start + APC_START.length, end).toString("latin1"))
-        pending = pending.subarray(end + APC_END.length)
-      }
+export function createShmConsumer(options: ShmConsumerOptions = {}): ShmConsumer {
+  const summary: ShmConsumerSummary = { segments: 0, bytes: 0, otherCommands: 0, failures: [] }
+  const shm = createShmHandler(summary)
+  const scanner = createApcScanner({
+    onText: options.onText,
+    onCommand: (control, payload) => {
+      if (!shm(control, payload)) summary.otherCommands++
     },
+  })
+  return {
+    feed: scanner.feed,
     finish() {
-      forward(pending)
-      pending = Buffer.alloc(0)
+      scanner.finish()
       return summary
     },
   }
@@ -160,7 +198,7 @@ export function createShmConsumer(options: ShmConsumerOptions = {}): ShmConsumer
 // Cursor save/restore, cursor position and autowrap toggles the native emitter
 // wraps around every frame so a real terminal does not scroll or move the cursor.
 // They are meaningless in a log, so the relay drops them.
-const CURSOR_PARK = /\x1b[78]|\x1b\[\d+;\d+H|\x1b\[\?7[lh]/g
+const CURSOR_PARK = /\x1b[78]|\x1b\[\d+;\d+H|\x1b\[\?7[lh]|\x1b\[5n|\r(?=\n)/g
 
 /**
  * Line-buffered relay for the text a shm consumer passes through: removes the

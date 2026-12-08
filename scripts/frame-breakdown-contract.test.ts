@@ -9,7 +9,9 @@ import {
   DEFAULT_FRAME_BREAKDOWN_REPORT_PATH,
   emissionProblem,
   hasChangingCompositorTransforms,
+  metricMeanings,
   needsBuiltinConsumer,
+  resolveConsumerKind,
   parseFrameBreakdownOptions,
   SCENARIO,
   SCENARIO_EMISSION,
@@ -63,21 +65,34 @@ describe("compositor workload", () => {
   })
 })
 
-describe("shm consumer selection", () => {
+describe("consumer selection", () => {
   const piped = { isTTY: false, env: {} }
   const ghostty = { isTTY: true, env: { TERM_PROGRAM: "ghostty" } }
 
-  test("auto runs the built-in consumer unless stdout is a Kitty-capable terminal", () => {
-    expect(needsBuiltinConsumer("auto", "shm", piped)).toBe(true)
-    expect(needsBuiltinConsumer("auto", "shm", { isTTY: true, env: { TERM: "xterm-256color" } })).toBe(true)
-    expect(needsBuiltinConsumer("auto", "shm", ghostty)).toBe(false)
-    expect(needsBuiltinConsumer("auto", "shm", { isTTY: true, env: { TERM_PROGRAM: "ghostty", TMUX: "/tmp/tmux" } })).toBe(true)
+  test("auto runs the built-in consumer unless stdout is a Kitty-capable terminal, for both transports", () => {
+    expect(needsBuiltinConsumer("auto", piped)).toBe(true)
+    expect(needsBuiltinConsumer("auto", { isTTY: true, env: { TERM: "xterm-256color" } })).toBe(true)
+    expect(needsBuiltinConsumer("auto", ghostty)).toBe(false)
+    expect(needsBuiltinConsumer("auto", { isTTY: true, env: { TERM_PROGRAM: "ghostty", TMUX: "/tmp/tmux" } })).toBe(true)
   })
 
-  test("explicit modes override detection and direct never needs a consumer", () => {
-    expect(needsBuiltinConsumer("builtin", "shm", ghostty)).toBe(true)
-    expect(needsBuiltinConsumer("none", "shm", piped)).toBe(false)
-    expect(needsBuiltinConsumer("auto", "direct", piped)).toBe(false)
+  test("explicit modes override detection", () => {
+    expect(needsBuiltinConsumer("builtin", ghostty)).toBe(true)
+    expect(needsBuiltinConsumer("none", piped)).toBe(false)
+  })
+
+  test("the consumer kind says who processed the frames", () => {
+    expect(resolveConsumerKind("auto", piped)).toBe("builtin-standin")
+    expect(resolveConsumerKind("auto", ghostty)).toBe("real-terminal")
+    expect(resolveConsumerKind("builtin", ghostty)).toBe("builtin-standin")
+    expect(resolveConsumerKind("none", ghostty)).toBe("none")
+  })
+
+  test("producer-only reports are labelled as such and e2e is not measured", () => {
+    expect(metricMeanings("none").totalMs).toContain("PRODUCER-ONLY (no terminal)")
+    expect(metricMeanings("none").e2eMs).toBe("not measured")
+    expect(metricMeanings("builtin-standin").e2eMs).toContain("stand-in, not a terminal")
+    expect(metricMeanings("real-terminal").e2eMs).toContain("real terminal")
   })
 
   test("a redirected stdout is never a terminal even with Kitty variables set", () => {

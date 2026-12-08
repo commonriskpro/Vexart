@@ -6,6 +6,7 @@ const run = (mins: Record<string, number>, overrides: Record<string, unknown> = 
   warmup: 60,
   transport: "direct",
   invalidReasons: [],
+  consumerKind: "builtin-standin",
   scenarios: Object.entries(mins).map(([name, min]) => ({ name, summary: { totalMs: { min, p50: min * 3, p95: min * 30 } } })),
   ...overrides,
 })
@@ -47,5 +48,10 @@ describe("budget derivation", () => {
     expect(() => deriveBudgets([run({ a: 1 }, { transport: "shm" })], "direct")).toThrow("expected direct")
     expect(() => deriveBudgets([run({ a: 1, b: 1 }), run({ a: 1 })], "direct")).toThrow("missing scenario b")
     expect(() => deriveBudgets([], "direct")).toThrow("at least one")
+  })
+
+  test.each(["direct", "shm"] as const)("refuses a producer-only %s run: budgets need a consumer attached", (transport) => {
+    expect(() => deriveBudgets([run({ a: 1 }, { transport, consumerKind: "none" })], transport)).toThrow("producer-only")
+    expect(() => deriveBudgets([run({ a: 1 }, { transport, consumerKind: undefined })], transport)).toThrow("producer-only")
   })
 })

@@ -11,24 +11,29 @@ import {
   hasChangingNumbers,
   emissionProblem,
   MEASUREMENT_SCOPE,
+  metricMeanings,
   needsBuiltinConsumer,
   parseFrameBreakdownOptions,
+  resolveConsumerKind,
   SCENARIO,
   SCENARIO_EMISSION,
   TRANSPORT_OBSERVATION,
+  type ConsumerKind,
   type EmissionExpectation,
   type FrameBreakdownOptions,
   type ScenarioName,
   type TransmissionMode,
 } from "./frame-breakdown-contract"
-import { createShmConsumer, createTextRelay } from "./shm-consumer"
+import { DsrTimeout, openDsrChannel, type DsrChannel } from "./dsr-channel"
+import { createTextRelay } from "./shm-consumer"
+import { createTerminalStandIn, DSR_REPLY } from "./terminal-standin"
 
-/** Set in the producer process the benchmark re-executes itself as when it feeds a built-in shm consumer. */
+/** Set in the producer process the benchmark re-executes itself as when it runs behind the built-in stand-in consumer's pty. */
 const CHILD_ENV = "VEXART_FRAME_BREAKDOWN_CHILD"
 /** A run whose numbers cannot be trusted; reported without a stack trace. */
 class InvalidMeasurement extends Error {}
 
-/** Longest wait for the shm ring to drain between frames before the run is declared invalid. */
+/** Longest wait for the shm ring to drain, or for the consumer's DSR reply, before the run is declared invalid. */
 const SHM_DRAIN_TIMEOUT_MS = 10_000
 
 interface Size {
@@ -128,6 +133,11 @@ interface FrameSample {
   nativePresented: number
   /** 1 when that presentation wrote pixels (payload > 0, for shm and direct), else 0. */
   nativeEmitted: number
+  /**
+   * Frame start until the consumer (stand-in or real terminal) finished processing the frame; null when no
+   * consumer answers (producer-only). Includes totalMs. Only meaningful for emitted frames.
+   */
+  e2eMs: number | null
 }
 
 interface PercentileSummary {
@@ -137,6 +147,11 @@ interface PercentileSummary {
   p99: number
   max: number
   avg: number
+}
+
+/** Percentiles of `e2eMs` over the emitted frames only; `samples` is how many that was (0 = not measured). */
+interface E2eSummary extends PercentileSummary {
+  samples: number
 }
 
 interface StageSummary {
@@ -198,6 +213,8 @@ interface ScenarioReport {
   framesNotPresented: number
   emission: EmissionExpectation
   summary: StageSummary
+  /** End-to-end time (producer frame start -> consumer processed it) over the emitted frames. See report.metrics. */
+  e2eMs: E2eSummary
   topFfiSymbols: SymbolCount[]
   frames: FrameSample[]
   compositorTransformValues?: number[]
@@ -223,11 +240,24 @@ interface BenchmarkReport {
   presentationPath: typeof FULL_FRAME_PRESENTATION_PATH
   transportObservation: typeof TRANSPORT_OBSERVATION
   deprecatedMetrics: string[]
-  /** Who drained the shm ring: this benchmark ("builtin"), the terminal/caller ("external"), or n/a on direct. */
-  consumer: "builtin" | "external" | "not-applicable"
-  /** Filled by the consumer process (builtin only): segments it opened, read and unlinked. */
-  consumerSegments?: number
-  consumerBytes?: number
+  /** Who consumed the frames: the built-in stand-in (not a terminal), the real terminal, or nobody (producer-only). */
+  consumerKind: ConsumerKind
+  /** True when nothing consumed the stream: totalMs is producer-side only and direct/shm are not comparable. */
+  producerOnly: boolean
+  /** True when e2eMs was measured (a consumer answered the DSR query after every frame). */
+  e2eMeasured: boolean
+  /** What totalMs and e2eMs mean for this run. */
+  metrics: { totalMs: string; e2eMs: string }
+  /** Filled by the parent for the built-in stand-in: what it processed. */
+  consumerStats?: {
+    shmSegments: number
+    shmBytes: number
+    images: number
+    imageBytes: number
+    wireBytes: number
+    compressedImages: number
+    markers: number
+  }
   /** Non-empty means the numbers must not be used; the gate rejects the report. */
   invalidReasons: string[]
   scenarios: ScenarioReport[]
@@ -589,6 +619,11 @@ function summarizeFrames(frames: FrameSample[]): StageSummary {
   }
 }
 
+function summarizeE2e(frames: FrameSample[]): E2eSummary {
+  const values = frames.flatMap((frame) => (frame.nativeEmitted === 1 && frame.e2eMs !== null ? [frame.e2eMs] : []))
+  return { ...summarize(values), samples: values.length }
+}
+
 function topSymbols(counts: Map<string, number>): SymbolCount[] {
   return Array.from(counts.entries())
     .map(([symbol, count]) => ({ symbol, count }))
@@ -607,7 +642,7 @@ function topStageP95(summary: StageSummary) {
 
 
 
-async function runScenario(engine: EngineModules, name: ScenarioName, size: Size, frames: number, warmup: number, transport: TransmissionMode, nativePresentation: boolean): Promise<ScenarioReport> {
+async function runScenario(engine: EngineModules, name: ScenarioName, size: Size, frames: number, warmup: number, transport: TransmissionMode, nativePresentation: boolean, channel: DsrChannel | null): Promise<ScenarioReport> {
   engine.resetVexartFfiCallCounts()
   const capturedProfiles: FrameSample[] = []
   engine.setFrameProfileSink((profile) => {
@@ -654,6 +689,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       nativeEncodeMs: 0,
       nativePresented: 0,
       nativeEmitted: 0,
+      e2eMs: null,
     })
   })
   engine.configureKittyTransportManager({
@@ -727,7 +763,19 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
    */
   const shmSymbols = transport === "shm" ? engine.openKittyShmSymbols() : null
   if (transport === "shm" && !shmSymbols) throw new Error("native library does not export the shm ring ABI (vexart_kitty_shm_is_drained)")
-  const settle = async () => {
+  /** Sends the DSR query that brackets the frame just emitted (null without a consumer). */
+  const mark = () => channel?.send() ?? null
+  const replied = async (pending: Promise<void> | null) => {
+    if (!pending) return
+    try {
+      await pending
+    } catch (error) {
+      if (error instanceof DsrTimeout) throw new InvalidMeasurement(`${name}: ${error.message}`)
+      throw error
+    }
+  }
+  const settle = async (pending: Promise<void> | null = null) => {
+    await replied(pending)
     await tick()
     if (!shmSymbols) return
     const deadline = performance.now() + SHM_DRAIN_TIMEOUT_MS
@@ -775,7 +823,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         engine.markDirty()
         loop.frame()
       }
-      await settle()
+      await settle(mark())
     }
 
     capturedProfiles.length = 0
@@ -828,8 +876,12 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         loop.frame()
       }
       const elapsed = performance.now() - start
+      // Queued right behind the frame's escape stream, outside the timed window; answered once the consumer processed everything before it.
+      const pending = mark()
       const ffiCallCount = engine.getVexartFfiCallCount() - beforeFfi
       const native = observeNative()
+      await replied(pending)
+      const e2eMs = pending ? performance.now() - start : null
       manualFrames.push({
         totalMs: elapsed,
         scrollMs: 0,
@@ -873,6 +925,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
         nativeEncodeMs: native.nativeEncodeMs,
         nativePresented: native.nativePresented,
         nativeEmitted: native.nativeEmitted,
+        e2eMs,
       })
       await settle()
     }
@@ -886,6 +939,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
           nativeEncodeMs: manualFrames[index]?.nativeEncodeMs ?? 0,
           nativePresented: manualFrames[index]?.nativePresented ?? 0,
           nativeEmitted: manualFrames[index]?.nativeEmitted ?? 0,
+          e2eMs: manualFrames[index]?.e2eMs ?? null,
         }))
     const framesEmitted = framesMeasured.reduce((count, frame) => count + frame.nativeEmitted, 0)
     const framesPresented = framesMeasured.reduce((count, frame) => count + frame.nativePresented, 0)
@@ -900,6 +954,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       framesNotPresented: framesMeasured.length - framesPresented,
       emission: SCENARIO_EMISSION[name],
       summary: summarizeFrames(framesMeasured),
+      e2eMs: summarizeE2e(framesMeasured),
       topFfiSymbols: topSymbols(engine.getVexartFfiCallCountsBySymbol()),
       frames: framesMeasured,
       ...(name === SCENARIO.COMPOSITOR_ONLY
@@ -940,14 +995,18 @@ function tick() {
   return new Promise<void>((resolve) => setTimeout(resolve, 0))
 }
 
-function printScenario(report: ScenarioReport) {
+function printScenario(report: ScenarioReport, kind: ConsumerKind) {
   const total = report.summary.totalMs
   const layout = report.summary.layoutMs
   const paint = report.summary.paintMs
   const ffi = report.summary.ffiCallCount
   const stages = topStageP95(report.summary)
+  const e2e = report.e2eMs
   console.log(`  ${report.name.padEnd(18)} ${report.width}×${report.height} frames=${report.framesMeasured} emitted=${report.framesEmitted} skipped=${report.framesSkipped} not-presented=${report.framesNotPresented} (${report.emission})`)
-  console.log(`    total p50=${total.p50.toFixed(2)} p95=${total.p95.toFixed(2)} p99=${total.p99.toFixed(2)} avg=${total.avg.toFixed(2)} ms`)
+  console.log(`    ${kind === "none" ? "producer-only (no terminal) " : ""}totalMs p50=${total.p50.toFixed(2)} p95=${total.p95.toFixed(2)} p99=${total.p99.toFixed(2)} avg=${total.avg.toFixed(2)} ms`)
+  if (kind === "none") console.log("    e2eMs not measured (no consumer)")
+  else if (e2e.samples === 0) console.log("    e2eMs n/a (no frame was emitted)")
+  else console.log(`    e2eMs p50=${e2e.p50.toFixed(2)} p95=${e2e.p95.toFixed(2)} avg=${e2e.avg.toFixed(2)} max=${e2e.max.toFixed(2)} ms over ${e2e.samples} emitted frames (${kind === "real-terminal" ? "real terminal" : "stand-in consumer, not a terminal"})`)
   console.log(`    layout p95=${layout.p95.toFixed(2)} paint p95=${paint.p95.toFixed(2)} ffi avg=${ffi.avg.toFixed(1)}`)
   if (stages.length > 0) {
     console.log(`    bottlenecks p95: ${stages.map((entry) => `${entry.stage}=${entry.p95.toFixed(2)}`).join(", ")}`)
@@ -964,40 +1023,74 @@ function printScenario(report: ScenarioReport) {
   }
 }
 
+/** The legend printed before any number: which clock each figure is on and who consumed the frames. */
+function printMeaning(kind: ConsumerKind) {
+  const meaning = metricMeanings(kind)
+  console.log(`   consumer: ${kind === "builtin-standin" ? "built-in stand-in behind a pty (a stand-in, NOT a terminal; absolute numbers differ from a real terminal)" : kind === "real-terminal" ? "the real terminal this benchmark runs in" : "none: PRODUCER-ONLY (no terminal)"}`)
+  console.log(`   totalMs = ${meaning.totalMs}`)
+  console.log(`   e2eMs   = ${meaning.e2eMs}\n`)
+}
+
 /**
- * Re-executes this script as the producer with stdout piped into an in-process
- * shm consumer (see shm-consumer.ts), which plays the terminal: it reads and
- * unlinks every segment the producer announces. Log text the producer prints
- * is forwarded to this process's stdout unchanged. Returns the exit code.
+ * Re-executes this script as the producer with stdout and stdin attached to a
+ * pseudo-terminal whose master side is the stand-in consumer (terminal-standin.ts).
+ * The stand-in does what a Kitty terminal does with the stream: `shm` segments
+ * are read and unlinked, `direct` images are reassembled, base64-decoded and
+ * inflated. It answers the producer's DSR query only after everything sent
+ * before it was processed, which is what makes the producer's e2e timing and
+ * backpressure real. Log text the producer prints is relayed to this process's
+ * stdout. Returns the exit code.
  */
 async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<number> {
+  const relay = createTextRelay((text) => process.stdout.write(text))
+  const standin = createTerminalStandIn({ onText: relay.write, onMarker: () => child.terminal?.write(DSR_REPLY) })
+  // Resolves when the pty reports EOF, i.e. every byte the producer wrote has been delivered to `data`.
+  let eof: () => void = () => {}
+  const drained = new Promise<void>((resolve) => { eof = resolve })
   const child = Bun.spawn([process.execPath, ...process.execArgv, import.meta.path, ...process.argv.slice(2)], {
-    stdin: "inherit",
-    stdout: "pipe",
-    stderr: "inherit",
+    terminal: {
+      cols: 200,
+      rows: 50,
+      data: (_terminal, chunk) => standin.feed(chunk),
+      exit: () => eof(),
+    },
     env: { ...process.env, [CHILD_ENV]: "1" },
   })
-  const relay = createTextRelay((text) => process.stdout.write(text))
-  const consumer = createShmConsumer({ onText: relay.write })
-  for await (const chunk of child.stdout) consumer.feed(chunk)
   const code = await child.exited
-  const summary = consumer.finish()
+  await drained
+  child.terminal?.close()
+  const summary = standin.finish()
   relay.flush()
   const problems: string[] = summary.failures.map((failure) => `consumer: ${failure}`)
 
   if (existsSync(options.output)) {
     const report = JSON.parse(await readFile(options.output, "utf8")) as BenchmarkReport
     const emitted = report.scenarios.reduce((total, scenario) => total + scenario.framesEmitted, 0)
+    const processed = options.transport === "shm" ? summary.shm.segments : summary.direct.images
     // Warmup frames are emitted too, so the consumer must have seen at least every measured emit.
-    if (code === 0 && summary.segments < emitted) {
-      problems.push(`consumer opened ${summary.segments} segments but the report claims ${emitted} emitted frames`)
+    if (code === 0 && processed < emitted) {
+      problems.push(`consumer processed ${processed} ${options.transport === "shm" ? "segments" : "images"} but the report claims ${emitted} emitted frames`)
     }
-    report.consumerSegments = summary.segments
-    report.consumerBytes = summary.bytes
+    const queries = report.scenarios.length * (report.warmup + report.frames)
+    if (code === 0 && summary.markers !== queries) {
+      problems.push(`consumer answered ${summary.markers} DSR queries but the run brackets ${queries} frames`)
+    }
+    report.consumerStats = {
+      shmSegments: summary.shm.segments,
+      shmBytes: summary.shm.bytes,
+      images: summary.direct.images,
+      imageBytes: summary.direct.imageBytes,
+      wireBytes: summary.direct.wireBytes,
+      compressedImages: summary.direct.compressedImages,
+      markers: summary.markers,
+    }
     report.invalidReasons.push(...problems)
     await writeFile(options.output, JSON.stringify(report, null, 2) + "\n")
   }
-  console.log(`   shm consumer: ${summary.segments} segments (${(summary.bytes / (1024 * 1024)).toFixed(0)} MB) read and unlinked`)
+  const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(0)
+  console.log(options.transport === "shm"
+    ? `   stand-in consumer: ${summary.shm.segments} shm segments (${mb(summary.shm.bytes)} MB) read and unlinked, ${summary.markers} DSR replies`
+    : `   stand-in consumer: ${summary.direct.images} direct images (${mb(summary.direct.wireBytes)} MB base64 on the pty, ${mb(summary.direct.imageBytes)} MB of pixels after inflate, ${summary.direct.compressedImages} compressed), ${summary.markers} DSR replies`)
   if (problems.length > 0) {
     problems.forEach((problem) => console.error(`❌ ${problem}`))
     return code === 0 ? 1 : code
@@ -1008,9 +1101,14 @@ async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<n
 async function main() {
   const options = parseCli()
   const isChild = process.env[CHILD_ENV] === "1"
-  if (!isChild && needsBuiltinConsumer(options.consumer, options.transport, { isTTY: process.stdout.isTTY === true, env: process.env })) {
+  const hints = { isTTY: process.stdout.isTTY === true, env: process.env }
+  if (!isChild && needsBuiltinConsumer(options.consumer, hints)) {
     process.exitCode = await runWithBuiltinConsumer(options)
     return
+  }
+  const kind: ConsumerKind = isChild ? "builtin-standin" : resolveConsumerKind(options.consumer, hints)
+  if (kind !== "none" && process.stdin.isTTY !== true) {
+    throw new InvalidMeasurement("end-to-end timing reads the terminal's DSR reply on stdin, which is not a terminal; run inside the terminal, or pass --consumer=builtin (or --consumer=none for producer-only numbers)")
   }
   // A failed run must never leave a previous run's report behind for the gate to pass.
   await rm(options.output, { force: true })
@@ -1029,15 +1127,21 @@ async function main() {
     { name: SCENARIO.TEXT_HEAVY, size: { width: 1920, height: 1080 } },
   ]
 
+  printMeaning(kind)
   console.log("\n🔬 Vexart frame breakdown — frames=" + String(options.frames) + " warmup=" + String(options.warmup) + " transport=" + options.transport + " transportObservation=requested-mode nativePresentationRequested=" + (options.nativePresentation ? "on" : "off") + " presentationPath=full-frame scope=internal-frame-timing visibleTerminalLatency=not-measured\n")
   const filtered = options.scenarioFilter
     ? scenarios.filter((s) => options.scenarioFilter!.split(",").map((x) => x.trim()).includes(s.name))
     : scenarios
   const reports: ScenarioReport[] = []
-  for (const scenario of filtered) {
-    const report = await runScenario(engine, scenario.name, scenario.size, options.frames, options.warmup, options.transport, options.nativePresentation)
-    reports.push(report)
-    printScenario(report)
+  const channel = kind === "none" ? null : openDsrChannel()
+  try {
+    for (const scenario of filtered) {
+      const report = await runScenario(engine, scenario.name, scenario.size, options.frames, options.warmup, options.transport, options.nativePresentation, channel)
+      reports.push(report)
+      printScenario(report, kind)
+    }
+  } finally {
+    channel?.close()
   }
 
   const invalidReasons = reports
@@ -1060,7 +1164,10 @@ async function main() {
     presentationPath: FULL_FRAME_PRESENTATION_PATH,
     transportObservation: TRANSPORT_OBSERVATION,
     deprecatedMetrics: ["paintNativeSnapshotMs"],
-    consumer: options.transport !== "shm" ? "not-applicable" : isChild ? "builtin" : "external",
+    consumerKind: kind,
+    producerOnly: kind === "none",
+    e2eMeasured: kind !== "none",
+    metrics: metricMeanings(kind),
     invalidReasons,
     scenarios: reports,
   }
