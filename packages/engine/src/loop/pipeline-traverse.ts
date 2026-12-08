@@ -57,6 +57,7 @@ import {
   pushLayer,
   popLayer,
   emitOp,
+  nodeRegistryEpoch,
 } from "./pipeline-types"
 import { decodeImageForNode } from "./image"
 import {
@@ -81,18 +82,14 @@ import {
   applyRootTransform,
 } from "./pipeline-transform"
 import {
-  accumulateNodeDamage,
-  accumulateNodeDamageScalars,
   clipWindow,
   computeClipWindow,
   evaluateAABBCull,
   isOutsideClipWindow,
   isolatesSubtree,
-  damageRectForLayoutTransition,
   traversalFacts,
 } from "./pipeline-damage"
 
-export { damageRectForLayoutTransition } from "./pipeline-damage"
 
 // ── Traversal Result ────────────────────────────────────────────────────────
 
@@ -118,8 +115,12 @@ export type TraversalResult = {
  * - `seq`: strictly increasing per traversal; retained data is only trusted if
  *   it was produced by the immediately preceding traversal.
  * - `reuse`: the previous traversal ran in this same `epoch` and completed.
+ * - `layoutChanged`: only meaningful with `reuse`. The Flexily layout was
+ *   recomputed since that traversal, and nothing else (structure, props, theme,
+ *   viewport) changed; retained culled children are revalidated against
+ *   Flexily instead of trusted (see "Retained children under a layout change").
  */
-export type TraversalRetention = { epoch: number; seq: number; reuse: boolean }
+export type TraversalRetention = { epoch: number; seq: number; reuse: boolean; layoutChanged?: boolean }
 
 // ── Module Constants & Singletons ──────────────────────────────────────────
 
@@ -234,6 +235,21 @@ function recordCulledSubtreeExtents(node: TGENode, parentAbsX: number, parentAbs
 // still-culled child is accounted for in O(1) (counters and extents) without
 // touching the node, its subtree, or `nodeRefById` (which the coordinator keeps
 // across such frames). Anything else is visited exactly as before.
+//
+// Retained children under a layout change. A frame whose only news is a layout
+// change (`TraversalRetention.layoutChanged`: no structure, prop, theme or
+// viewport change, the coordinator keeps the epoch) used to start a new epoch
+// and walk all N children again. Now each retained culled child is revalidated
+// against Flexily, which stamps every node it recomputes with the id of the
+// layout pass (`Node.getCalcGen`). The invariant relied on: a node whose stamp
+// is unchanged since it was recorded was not recomputed, so its subtree is
+// byte-for-byte what the recorded visit saw, relative to the node, and only
+// the node's own placement can differ (a rigid shift by a sibling that grew
+// or shrank). The recorded rect and extents contribution are then exact up to
+// that translation, which is applied only when it is an integer (see the
+// conditions in `visitChildren`). The container origin must also be the one the
+// record was made against, because extents are stored relative to it. Anything
+// else, including a child Flexily recomputed, takes the full visit.
 
 const CHILD_PLAIN = 0
 const CHILD_CULLED = 1
@@ -250,16 +266,22 @@ type ScrollRetention = {
   height: Float64Array
   extRight: Float64Array
   extBottom: Float64Array
+  /** Flexily pass id that last recomputed each child when it was recorded. */
+  gen: Float64Array
+  /** Container absolute origin the offsets above were recorded against. */
+  contAbsX: number
+  contAbsY: number
 }
 
 const _retained = new WeakMap<TGENode, ScrollRetention>()
 let _retention: TraversalRetention | null = null
+let _layoutAware = false
 let _acquiredReusable = false
 /** Id of the node whose visit ended in an AABB cull (0 = none since reset). */
 let _culledNodeId = 0
 
 /** Counters for the current traversal; exposed for tests and profiling. */
-export const retentionStats = { skippedChildren: 0 }
+export const retentionStats = { skippedChildren: 0, shiftedChildren: 0 }
 
 /**
  * True when `node` is a direct child that the retained bookkeeping of its scroll
@@ -331,6 +353,9 @@ function acquireRetention(container: TGENode, layerKey: string): ScrollRetention
       height: new Float64Array(n),
       extRight: new Float64Array(n),
       extBottom: new Float64Array(n),
+      gen: new Float64Array(n),
+      contAbsX: NaN,
+      contAbsY: NaN,
     }
     _retained.set(container, rec)
   } else {
@@ -500,7 +525,6 @@ export function visitNode(
     node.layout.y = absY
     node.layout.width = width
     node.layout.height = height
-    accumulateNodeDamageScalars(node, prevX, prevY, prevW, prevH, state)
   }
 
   if (_extentDepth > 0) {
@@ -1170,6 +1194,15 @@ function visitChildren(
     clipBottom = clipWindow.bottom
     scanCulled = true
   }
+  // Under a layout change the recorded rects are only trusted for children
+  // Flexily did not recompute, and only against an unchanged container origin.
+  const layoutAware = scanCulled && _layoutAware
+  if (layoutAware && (rec!.contAbsX !== _extentContainerAbsX[d] || rec!.contAbsY !== _extentContainerAbsY[d])) scanCulled = false
+  if (rec !== null) {
+    rec.contAbsX = _extentContainerAbsX[d]
+    rec.contAbsY = _extentContainerAbsY[d]
+  }
+  const gens = rec !== null ? rec.gen : null
   const kinds = rec !== null ? rec.state : null
   const lefts = rec !== null ? rec.left : null
   const tops = rec !== null ? rec.top : null
@@ -1187,15 +1220,59 @@ function visitChildren(
     // arrays instead of chasing one node and props object per row. The effects
     // are those of the culled visit minus its idempotent re-registration: dfs
     // slot, node / culled counters, extents contribution.
-    if (
-      scanCulled &&
-      kinds![i] === CHILD_CULLED &&
-      isOutsideClipWindow(lefts![i] + offX, tops![i] + offY, widths![i], heights![i], clipLeft, clipTop, clipRight, clipBottom)
-    ) {
-      _skipped++
-      if (extRights![i] > _skippedRight) _skippedRight = extRights![i]
-      if (extBottoms![i] > _skippedBottom) _skippedBottom = extBottoms![i]
-      continue
+    if (scanCulled && kinds![i] === CHILD_CULLED) {
+      const left = lefts![i]
+      const top = tops![i]
+      let skip = false
+      if (!layoutAware) {
+        skip = isOutsideClipWindow(left + offX, top + offY, widths![i], heights![i], clipLeft, clipTop, clipRight, clipBottom)
+      } else {
+        // Layout changed this frame (see "Retained children under a layout
+        // change"). Skippable only if ALL hold; any miss falls through to the
+        // full visit below:
+        //  1. Flexily did not recompute the child in the latest pass, so its
+        //     whole subtree is unchanged relative to the child.
+        //  2. Its computed size is the recorded one.
+        //  3. It is still outside the window at its new position, tested with
+        //     the same predicate as the cull.
+        //  4. If it moved, the move is an exact integer translation, so every
+        //     rect derived from it (its own, and the extents contribution)
+        //     moves by the same delta with no rounding difference.
+        const flex = sortedChildren[i]._flexNode
+        if (flex !== null && flex.getCalcGen() === gens![i] && flex.getComputedWidth() === widths![i] && flex.getComputedHeight() === heights![i]) {
+          const nx = parentAbsX + flex.getComputedLeft()
+          const ny = parentAbsY + flex.getComputedTop()
+          const moved = nx !== left || ny !== top
+          if (
+            (!moved || (
+              Number.isInteger(nx) && Number.isInteger(ny) && Number.isInteger(left) && Number.isInteger(top) &&
+              Number.isInteger(extRights![i]) && Number.isInteger(extBottoms![i])
+            )) &&
+            isOutsideClipWindow(nx + offX, ny + offY, widths![i], heights![i], clipLeft, clipTop, clipRight, clipBottom)
+          ) {
+            skip = true
+            if (moved) {
+              const child = sortedChildren[i]
+              const layout = child.layout
+              // Journalled so a failed traversal rolls the move back.
+              recordLayoutChange(child, layout.x, layout.y, layout.width, layout.height)
+              extRights![i] += nx - left
+              extBottoms![i] += ny - top
+              layout.x = nx
+              layout.y = ny
+              lefts![i] = nx
+              tops![i] = ny
+              retentionStats.shiftedChildren++
+            }
+          }
+        }
+      }
+      if (skip) {
+        _skipped++
+        if (extRights![i] > _skippedRight) _skippedRight = extRights![i]
+        if (extBottoms![i] > _skippedBottom) _skippedBottom = extBottoms![i]
+        continue
+      }
     }
 
     const child = sortedChildren[i]
@@ -1276,6 +1353,7 @@ function visitChildren(
       rec.height[i] = child.layout.height
       rec.extRight[i] = childRight
       rec.extBottom[i] = childBottom
+      rec.gen[i] = child._flexNode !== null ? child._flexNode.getCalcGen() : -1
     } else {
       rec.state[i] = CHILD_PLAIN
     }
@@ -1302,14 +1380,17 @@ export function traverseFrame(
   scrollOffsets?: Map<number, { x: number; y: number }>,
   retention?: TraversalRetention,
 ): TraversalResult {
+  nodeRegistryEpoch.value++
   effectPoolIdx = 0
   autoLayerCount = 0
   _journalCount = 0
   _retention = retention ?? null
+  _layoutAware = retention?.layoutChanged === true
   _acquiredReusable = false
   _culledNodeId = 0
   traversalFacts.elementAttach = false
   retentionStats.skippedChildren = 0
+  retentionStats.shiftedChildren = 0
   _skipped = 0
   _skippedRight = 0
   _skippedBottom = 0
@@ -1331,7 +1412,6 @@ export function traverseFrame(
       root.layout.y = 0
       root.layout.width = viewportW
       root.layout.height = viewportH
-      accumulateNodeDamageScalars(root, rootPrevX, rootPrevY, rootPrevW, rootPrevH, state)
     }
     root._dfsIndex = ctx.dfsIndex++
     if (state.nodeCount) state.nodeCount.value++

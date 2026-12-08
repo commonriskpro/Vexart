@@ -250,7 +250,7 @@ pub(crate) fn render_effect_chain(
             create_image_bind_group(pctx, "vexart-blur-horizontal-bind-group", &mid_view);
         {
             let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-horizontal-pass", &mid_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur());
             pass.set_vertex_buffer(
                 0,
                 pctx.vertex_buffer.slice(h_off as u64..(h_off + size) as u64),
@@ -260,7 +260,7 @@ pub(crate) fn render_effect_chain(
         }
         {
             let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-vertical-pass", &dst_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur());
             pass.set_vertex_buffer(
                 0,
                 pctx.vertex_buffer.slice(v_off as u64..(v_off + size) as u64),
@@ -290,7 +290,7 @@ pub(crate) fn render_effect_chain(
                 None => &pctx.images.get(&image).ok_or(ERR_INVALID_HANDLE)?.bind_group,
             };
             let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-pass", &out_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter);
+            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter());
             pass.set_vertex_buffer(
                 0,
                 pctx.vertex_buffer.slice(f_off as u64..(f_off + size) as u64),
@@ -529,7 +529,7 @@ pub(crate) fn image_mask_rounded_rect_impl(
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_mask);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_mask());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer

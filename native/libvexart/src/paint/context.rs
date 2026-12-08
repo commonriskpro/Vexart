@@ -21,12 +21,15 @@ pub struct WgpuContext {
     /// Optional pipeline cache handle for warm-start persistence.
     pub pipeline_cache: Option<wgpu::PipelineCache>,
     /// Pipeline cache manager for fast warm-start persistence (REQ-2B-601).
-    pub pipeline_cache_mgr: PipelineCacheManager,
+    pub pipeline_cache_mgr: std::sync::Arc<PipelineCacheManager>,
+    /// How full-target readback reaches the CPU. Decided once at device creation
+    /// from the adapter's features (see `ReadbackPath`); never changes afterwards.
+    pub readback_path: crate::composite::readback::ReadbackPath,
 }
 
 impl WgpuContext {
     /// Initialize WGPU: request adapter → request device → load pipeline cache →
-    /// build image BGL → create all pipelines (with cache) → save cache to disk.
+    /// build image BGL → create first-frame pipelines (with cache) and start the warm-up thread.
     ///
     /// Blocks on the async calls via pollster. Panics if no suitable adapter is found
     /// (caller's ffi_guard! converts that to ERR_PANIC with a descriptive message).
@@ -62,11 +65,15 @@ impl WgpuContext {
         .expect("no suitable WGPU adapter found");
 
         let pipeline_cache_supported = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
-        let required_features = if pipeline_cache_supported {
+        let mut required_features = if pipeline_cache_supported {
             wgpu::Features::PIPELINE_CACHE
         } else {
             wgpu::Features::empty()
         };
+        // MAP_READ storage buffers let the unpremultiply pass write straight into
+        // mappable memory, skipping the staging copy (see `ReadbackPath::Mappable`).
+        let readback_path = crate::composite::readback::ReadbackPath::for_features(adapter.features());
+        required_features |= readback_path.required_features();
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vexart-device"),
@@ -81,7 +88,7 @@ impl WgpuContext {
         // Load persisted pipeline cache from disk (REQ-2B-601).
         // On first run / cold start: cached_data is None.
         // On warm start: cached_data is Some(bytes) from previous run.
-        let pipeline_cache_mgr = PipelineCacheManager::new();
+        let pipeline_cache_mgr = std::sync::Arc::new(PipelineCacheManager::new());
 
         // Create the WGPU PipelineCache handle.
         // SAFETY: data comes from a previous wgpu call (get_data()) on the same platform/version.
@@ -134,20 +141,24 @@ impl WgpuContext {
             ..Default::default()
         });
 
+        // Persist the compiled cache once the warm-up thread has created every pipeline.
+        // get_data() returns None on Metal/non-Vulkan — save() handles that gracefully.
+        let on_warm: Option<Box<dyn FnOnce() + Send>> = wgpu_pipeline_cache.clone().map(|cache| {
+            let mgr = std::sync::Arc::clone(&pipeline_cache_mgr);
+            Box::new(move || {
+                if let Some(data) = cache.get_data() {
+                    mgr.save(&data);
+                }
+            }) as Box<dyn FnOnce() + Send>
+        });
+
         let pipelines = PipelineRegistry::new(
             &device,
             wgpu::TextureFormat::Rgba8Unorm,
             &image_bind_group_layout,
             wgpu_pipeline_cache.as_ref(),
+            on_warm,
         );
-
-        // Save compiled pipeline cache to disk for next run (REQ-2B-601).
-        // get_data() returns None on Metal/non-Vulkan — save() handles that gracefully.
-        if let Some(cache) = &wgpu_pipeline_cache {
-            if let Some(data) = cache.get_data() {
-                pipeline_cache_mgr.save(&data);
-            }
-        }
 
         Self {
             device,
@@ -157,6 +168,19 @@ impl WgpuContext {
             pipelines,
             pipeline_cache: wgpu_pipeline_cache,
             pipeline_cache_mgr,
+            readback_path,
         }
+    }
+
+    /// Test hook: force a readback path so both can be exercised on one adapter.
+    /// `Mappable` is only accepted when the device was created with its feature.
+    #[cfg(test)]
+    pub fn force_readback_path(&mut self, path: crate::composite::readback::ReadbackPath) {
+        assert!(
+            path == crate::composite::readback::ReadbackPath::Staged
+                || self.device.features().contains(path.required_features()),
+            "device lacks the features of the forced readback path"
+        );
+        self.readback_path = path;
     }
 }

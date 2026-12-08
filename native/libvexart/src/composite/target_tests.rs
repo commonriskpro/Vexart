@@ -356,7 +356,7 @@ fn test_staging_double_buffering_and_raii_unmap() {
             },
         ],
     });
-    assert!(rec.ensure_readback_buffers(&device, &bgl).is_some());
+    assert!(rec.ensure_readback_buffers(&device, &bgl, ReadbackPath::Staged).is_some());
     assert!(rec.staging_buffers[0].is_some());
     assert!(rec.staging_buffers[1].is_some());
     assert_eq!(rec.staging_index, 0);

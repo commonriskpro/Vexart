@@ -126,7 +126,7 @@ interface FrameSample {
   nativeEncodeMs: number
   /** 1 when the native emitter reported a presentation (new stats object) during this frame, else 0. */
   nativePresented: number
-  /** 1 when that presentation wrote pixels (shm: payload > 0; direct: any presentation), else 0. */
+  /** 1 when that presentation wrote pixels (payload > 0, for shm and direct), else 0. */
   nativeEmitted: number
 }
 
@@ -745,8 +745,8 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
     const stats = engine.getLastNativeStats()
     const presented = stats !== null && stats !== lastStats
     lastStats = stats
-    // shm: a skipped identical frame still reports stats, with payload 0. direct reports no byte counts.
-    const wrote = presented && (transport === "direct" || (stats?.payloadBytes ?? 0) > 0)
+    // A skipped identical frame still reports stats, with payload 0 (shm and direct alike).
+    const wrote = presented && (stats?.payloadBytes ?? 0) > 0
     return {
       nativePresented: presented ? 1 : 0,
       nativeEmitted: wrote ? 1 : 0,

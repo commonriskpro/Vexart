@@ -187,6 +187,62 @@ function hitTestNode(
   )
 }
 
+// ── Pointer-motion observability ─────────────────────────────────────────
+
+/**
+ * A node whose interactive state can be observed by pointer motion alone:
+ * hover style or enter/leave handlers (hover edge), activeStyle (active edge)
+ * or a move handler. Nodes that are merely pressable/focusable are excluded:
+ * their `_hovered` flag is recomputed from scratch on every press/release
+ * frame and is invisible in between.
+ */
+export type PointerObserver = {
+  node: TGENode
+  hover: boolean
+  active: boolean
+  move: boolean
+}
+
+/** Classify a node for pointer-motion observability; null when it has none. */
+export function toPointerObserver(node: TGENode): PointerObserver | null {
+  if (node.destroyed) return null
+  const props = resolveProps(node)
+  const hover = !!(props.hoverStyle || props.onMouseOver || props.onMouseEnter || props.onHoverEnter ||
+    props.onMouseOut || props.onMouseLeave || props.onHoverLeave)
+  const active = !!props.activeStyle
+  const move = !!props.onMouseMove
+  if (!hover && !active && !move) return null
+  return { node, hover, active, move }
+}
+
+/**
+ * Side-effect-free mirror of updateInteractiveStates for a pointer move with
+ * no button edge: returns true when running that pass at the current pointer
+ * position would change a hover/active flag a style or handler can observe,
+ * or would invoke a move handler. Must stay in lockstep with the loop above.
+ */
+export function pointerMotionIsObservable(
+  observers: PointerObserver[],
+  pointerX: number,
+  pointerY: number,
+  pointerDown: boolean,
+  scrollOffsets: Map<number, { x: number; y: number }>,
+): boolean {
+  for (const observer of observers) {
+    const node = observer.node
+    if (node.destroyed) return true
+    if (isFullyOutsideScrollViewport(node)) {
+      if (node._hovered || node._active) return true
+      continue
+    }
+    const isOver = hitTestNode(node, pointerX, pointerY, false, scrollOffsets)
+    if (observer.move && isOver) return true
+    if (observer.hover && node._hovered !== isOver) return true
+    if (observer.active && node._active !== (isOver && pointerDown)) return true
+  }
+  return false
+}
+
 // ── Scroll viewport culling ──────────────────────────────────────────────
 
 /** Returns true if node is outside its scroll viewport and should be skipped. */

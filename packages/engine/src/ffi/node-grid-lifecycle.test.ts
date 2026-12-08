@@ -186,7 +186,7 @@ describe("Grid node lifecycle", () => {
     expect(grid._flexNode).not.toBeNull()
   })
 
-  test("resizes a nested Grid with one complete root calculate and local child rects", () => {
+  test("resizes a nested Grid with one complete root calculate and local child rects", async () => {
     const fixture = terminal(240, 120)
     const loop = createRenderLoop(fixture.term, { experimental: { forceLayerRepaint: true } })
     loops.push(loop)
@@ -220,6 +220,7 @@ describe("Grid node lifecycle", () => {
 
     calculates = 0
     fixture.resize(320, 160)
+    await Promise.resolve() // resize frames run in a microtask, after all onResize subscribers
     expect(calculates).toBe(1)
     expect(loop.root.props.width).toBe(320)
     expect(loop.root.props.height).toBe(160)

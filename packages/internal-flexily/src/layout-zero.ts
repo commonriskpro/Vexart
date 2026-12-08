@@ -94,6 +94,15 @@ function nestedGridFailure(node: Node): GridCalculateResult | null {
 }
 
 /**
+ * Id of the current `computeLayout` pass. `layoutNode` copies it into
+ * `node._calcGen` whenever it recomputes a node (full pass, incremental pass or
+ * display:none), and NOT on a fingerprint hit or when a parent merely shifts
+ * the node, so a consumer can tell "recomputed in pass N" from "moved rigidly".
+ * Strictly increasing, also across re-entrant (measure callback) passes.
+ */
+let calcGenCounter = 0
+
+/**
  * Compute layout for a node tree.
  */
 export function computeLayout(
@@ -104,6 +113,7 @@ export function computeLayout(
 ): GridCalculateResult | undefined {
   // Save line state if re-entrant (nested calculateLayout from measureFunc)
   const saved = enterLayout()
+  calcGenCounter++
   try {
     resetLayoutStats()
     getTrace()?.resetCounter()
@@ -513,6 +523,7 @@ export function layoutNode(
     layout.width = 0
     layout.height = 0
     node._hasNewLayout = true
+    node._calcGen = calcGenCounter
     node.flex.intSafe = true
     return
   }
@@ -551,6 +562,7 @@ export function layoutNode(
   }
   // Recomputed (or first computed) in this pass: flag it for consumers.
   node._hasNewLayout = true
+  node._calcGen = calcGenCounter
   _t?.fingerprintMiss(_tn, availableWidth, availableHeight, {
     layoutValid: flex.layoutValid,
     isDirty: node.isDirty(),

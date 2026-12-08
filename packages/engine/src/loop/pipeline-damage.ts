@@ -1,80 +1,15 @@
 /**
- * pipeline-damage.ts — Damage rect accumulation, scroll-aware AABB culling, and subtree evaluation.
+ * pipeline-damage.ts — Scroll-aware AABB culling and subtree registration helpers.
+ *
+ * Layout-transition damage is deliberately not computed here: a layout change
+ * rebuilds the ops of the affected layer, and a layer whose ops changed is
+ * repainted from its own damage (see composite-schedule / paint-layer), so a
+ * per-node transition rect queued during the traversal had no consumer.
  */
 
 import { type TGENode, type TGEProps } from "../ffi/node"
-import { type DamageRect, unionRect } from "../ffi/damage"
 import type { WalkTreeState } from "./types"
 import { type PipelineContext, getCurrentClipBounds } from "./pipeline-types"
-
-/**
- * Checks whether a layout rect has non-zero positive dimensions.
- */
-export function isNonEmptyLayoutRect(rect: { width: number; height: number }): boolean {
-  return rect.width > 0 && rect.height > 0
-}
-
-/**
- * Computes bounding damage rect transitioning from previous to next layout rect.
- */
-export function damageRectForLayoutTransition(
-  prev: { x: number; y: number; width: number; height: number },
-  next: { x: number; y: number; width: number; height: number },
-): DamageRect | null {
-  if (prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height) return null
-  const prevRect = isNonEmptyLayoutRect(prev)
-    ? { x: prev.x, y: prev.y, width: prev.width, height: prev.height }
-    : null
-  const nextRect = isNonEmptyLayoutRect(next)
-    ? { x: next.x, y: next.y, width: next.width, height: next.height }
-    : null
-  if (!prevRect && !nextRect) return null
-  if (!prevRect) return nextRect
-  if (!nextRect) return prevRect
-  return unionRect(prevRect, nextRect)
-}
-
-/**
- * Evaluates and records layout transition damage for a node using scalar layout coordinates.
- * Avoids any object allocations when geometry has not changed.
- */
-export function accumulateNodeDamageScalars(
-  node: TGENode,
-  prevX: number,
-  prevY: number,
-  prevW: number,
-  prevH: number,
-  state: WalkTreeState,
-): DamageRect | null {
-  if (prevX === node.layout.x && prevY === node.layout.y && prevW === node.layout.width && prevH === node.layout.height) {
-    return null
-  }
-  const prevEmpty = prevW <= 0 || prevH <= 0
-  const nextEmpty = node.layout.width <= 0 || node.layout.height <= 0
-  if (prevEmpty && nextEmpty) return null
-  const prevRect = prevEmpty ? null : { x: prevX, y: prevY, width: prevW, height: prevH }
-  const nextRect = nextEmpty ? null : { x: node.layout.x, y: node.layout.y, width: node.layout.width, height: node.layout.height }
-  const damage = !prevRect ? nextRect : (!nextRect ? prevRect : unionRect(prevRect, nextRect))
-  if (damage && (state as any).pendingNodeDamageRects) {
-    (state as any).pendingNodeDamageRects.push({ nodeId: node.id, rect: damage })
-  }
-  return damage
-}
-
-/**
- * Evaluates and records layout transition damage for a node.
- */
-export function accumulateNodeDamage(
-  node: TGENode,
-  prevLayout: { x: number; y: number; width: number; height: number },
-  state: WalkTreeState,
-): DamageRect | null {
-  const damage = damageRectForLayoutTransition(prevLayout, node.layout)
-  if (damage && (state as any).pendingNodeDamageRects) {
-    (state as any).pendingNodeDamageRects.push({ nodeId: node.id, rect: damage })
-  }
-  return damage
-}
 
 /**
  * Collects all nodes in a subtree recursively.

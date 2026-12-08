@@ -278,6 +278,15 @@ siblings by the change in main-axis extent (`shiftSiblings`). See `UPSTREAM.md` 
   (like Phase 8 measure with `mainAxisSize - mainPos`) must clear `shiftSafe`.
 - Test: `src/fast-path.test.ts` (differential, random). Mutation-test it after touching the gate.
 
+### Pass stamp (`_calcGen`, vexart patch)
+
+`layoutNode` writes `node._calcGen = calcGenCounter` (id of the current `computeLayout` pass) whenever it recomputes a
+node: after the fingerprint check (a fingerprint HIT does not stamp) and on the `display: none` exit. A sibling shifted
+rigidly by the one-dirty-child pass keeps its stamp. The vexart engine (`pipeline-traverse.ts`, "Retained children under a
+layout change") relies on: same stamp as when it was recorded => not recomputed => its subtree is unchanged relative to it,
+only its own placement (read from `getComputedLeft/Top/Width/Height`) may differ. Rules: a new path that recomputes a node
+without going through `layoutNode` must stamp it; never stamp on a hit or on a shift; `resetNode` zeroes it.
+
 ## Caching and Dirty Tracking
 
 ### Dirty Propagation

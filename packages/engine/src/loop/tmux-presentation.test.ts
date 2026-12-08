@@ -219,11 +219,21 @@ async function runFixture(tmux: boolean): Promise<{ output: ParsedOutput; report
   const stdoutChunks: Uint8Array[] = []
   const stdoutReader = child.stdout.getReader()
   const stderrPromise = new Response(child.stderr).text()
-  while (true) {
-    const next = await stdoutReader.read()
-    if (next.done) break
-    stdoutChunks.push(next.value)
-    decoder?.feed(next.value)
+  try {
+    while (true) {
+      const next = await stdoutReader.read()
+      if (next.done) break
+      stdoutChunks.push(next.value)
+      decoder?.feed(next.value)
+    }
+  } catch (error) {
+    // The SHM receiver only sees a vanished segment (shm_open failed); the
+    // child's stderr holds the cause (e.g. the 1s tmux consumption timeout when
+    // this reader was starved), so surface it instead of masking it.
+    clearTimeout(timeout)
+    child.kill()
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`${reason}\nfixture stderr:\n${await stderrPromise}`)
   }
   stdoutReader.releaseLock()
   const stdout = Buffer.concat(stdoutChunks.map((chunk) => Buffer.from(chunk))).toString("utf8")

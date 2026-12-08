@@ -19,11 +19,70 @@ fn unpremultiply(pixels: &mut [u8]) {
     }
 }
 
+/// How the packed straight-alpha bytes of a full-target readback reach the CPU.
+///
+/// Decided once, when the device is created (`WgpuContext::new`), and carried by
+/// `WgpuContext::readback_path`; every target that allocates readback buffers does
+/// so for that path and never switches.
+///
+/// * `Staged`: the compute pass writes a `STORAGE | COPY_SRC` buffer, a
+///   `copy_buffer_to_buffer` moves it into a ping-pong `MAP_READ | COPY_DST`
+///   staging buffer, and that staging buffer is mapped. Works on every adapter.
+/// * `Mappable`: needs `Features::MAPPABLE_PRIMARY_BUFFERS`. The compute pass
+///   writes a `STORAGE | MAP_READ` buffer that is mapped directly; no staging
+///   buffers exist and the copy is skipped. The shader is identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadbackPath {
+    Staged,
+    Mappable,
+}
+
+impl ReadbackPath {
+    /// The path to use on an adapter exposing `adapter_features`.
+    pub fn for_features(adapter_features: wgpu::Features) -> Self {
+        if adapter_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+            Self::Mappable
+        } else {
+            Self::Staged
+        }
+    }
+
+    /// Device features this path needs at device creation.
+    pub fn required_features(self) -> wgpu::Features {
+        match self {
+            Self::Staged => wgpu::Features::empty(),
+            Self::Mappable => wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
+        }
+    }
+
+    /// Usage of the buffer the compute pass writes into.
+    pub fn storage_usage(self) -> wgpu::BufferUsages {
+        match self {
+            Self::Staged => wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            Self::Mappable => wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ,
+        }
+    }
+
+    /// The buffer that gets mapped: the staging buffer when staged, the storage
+    /// buffer itself when mappable (`staging` is unused then and may be absent).
+    pub fn mapped_buffer<'a>(
+        self,
+        storage: &'a wgpu::Buffer,
+        staging: Option<&'a wgpu::Buffer>,
+    ) -> Option<&'a wgpu::Buffer> {
+        match self {
+            Self::Staged => staging,
+            Self::Mappable => Some(storage),
+        }
+    }
+}
+
 /// Full-target GPU→CPU readback.
 ///
 /// Dispatches the compute unpremultiply+pack shader, copies the tightly packed
-/// storage buffer to `readback_buffer` via copy_buffer_to_buffer, maps it, and
-/// copies straight-alpha RGBA bytes directly into `dst`.
+/// storage buffer to `mapped_buffer` via copy_buffer_to_buffer (`Staged`) or writes
+/// into it directly (`Mappable`, where `mapped_buffer` is the storage buffer), maps
+/// it, and copies straight-alpha RGBA bytes directly into `dst`.
 ///
 /// Returns the number of bytes written to `dst`, or 0 on failure.
 ///
@@ -35,7 +94,8 @@ pub fn readback_full(
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     storage_buffer: &wgpu::Buffer,
-    readback_buffer: &wgpu::Buffer,
+    mapped_buffer: &wgpu::Buffer,
+    path: ReadbackPath,
     width: u32,
     height: u32,
     dst: *mut u8,
@@ -59,7 +119,8 @@ pub fn readback_full(
         pipeline,
         bind_group,
         storage_buffer,
-        readback_buffer,
+        mapped_buffer,
+        path,
         width,
         height,
         |mapped| {
@@ -89,7 +150,8 @@ pub(crate) fn readback_full_with<R, F>(
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     storage_buffer: &wgpu::Buffer,
-    readback_buffer: &wgpu::Buffer,
+    mapped_buffer: &wgpu::Buffer,
+    path: ReadbackPath,
     width: u32,
     height: u32,
     callback: F,
@@ -103,22 +165,26 @@ where
         pipeline,
         bind_group,
         storage_buffer,
-        readback_buffer,
+        mapped_buffer,
+        path,
         width,
         height,
         callback,
     )
 }
 
-/// Submit compute unpremultiply+pack pass and copy storage buffer to staging buffer.
-/// Calls map_async and returns a channel receiver for the completion result.
+/// Submit compute unpremultiply+pack pass and, on the `Staged` path, copy the storage
+/// buffer into the staging buffer. `mapped_buffer` is the buffer `path` maps (see
+/// `ReadbackPath::mapped_buffer`). Calls map_async on it and returns a channel
+/// receiver for the completion result.
 pub fn submit_readback_gpu_pass(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     storage_buffer: &wgpu::Buffer,
-    staging_buffer: &wgpu::Buffer,
+    mapped_buffer: &wgpu::Buffer,
+    path: ReadbackPath,
     width: u32,
     height: u32,
 ) -> Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>> {
@@ -144,17 +210,24 @@ pub fn submit_readback_gpu_pass(
         cpass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     }
 
-    encoder.copy_buffer_to_buffer(
-        storage_buffer,
-        0,
-        staging_buffer,
-        0,
-        needed_u64,
-    );
+    match path {
+        ReadbackPath::Staged => encoder.copy_buffer_to_buffer(
+            storage_buffer,
+            0,
+            mapped_buffer,
+            0,
+            needed_u64,
+        ),
+        // The pass already wrote the buffer that gets mapped.
+        ReadbackPath::Mappable => debug_assert!(
+            std::ptr::eq(storage_buffer, mapped_buffer),
+            "mappable readback maps the storage buffer itself"
+        ),
+    }
 
     queue.submit(std::iter::once(encoder.finish()));
 
-    let slice = staging_buffer.slice(..);
+    let slice = mapped_buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
@@ -254,7 +327,8 @@ fn readback_full_mapped<R, F>(
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     storage_buffer: &wgpu::Buffer,
-    readback_buffer: &wgpu::Buffer,
+    mapped_buffer: &wgpu::Buffer,
+    path: ReadbackPath,
     width: u32,
     height: u32,
     callback: F,
@@ -269,11 +343,12 @@ where
         pipeline,
         bind_group,
         storage_buffer,
-        readback_buffer,
+        mapped_buffer,
+        path,
         width,
         height,
     )?;
-    consume_staging_slot(device, readback_buffer, rx, needed, callback)
+    consume_staging_slot(device, mapped_buffer, rx, needed, callback)
 }
 
 pub(crate) trait BufferUnmap {

@@ -137,7 +137,7 @@ pub fn composite_render_image_layer(
                 multiview_mask: None,
             });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -190,7 +190,7 @@ pub fn composite_render_image_layer(
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -305,7 +305,7 @@ pub fn composite_render_image_transform_layer(
                 multiview_mask: None,
             });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -354,7 +354,7 @@ pub fn composite_render_image_transform_layer(
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -475,7 +475,7 @@ pub fn composite_update_uniform(
         // The source is another render target, whose RGB is already
         // premultiplied by alpha. Use the matching blend factors so this
         // retained-compositor path does not premultiply it twice.
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -518,7 +518,7 @@ pub fn composite_update_uniform(
         });
 
         // See the active-layer path above: source targets are premultiplied.
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -636,7 +636,7 @@ pub fn composite_layers_batch(
                 multiview_mask: None,
             });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -687,7 +687,7 @@ pub fn composite_layers_batch(
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -822,7 +822,7 @@ pub fn composite_render_clipped_region(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&pctx.wgpu.pipelines.clip_fuse);
+        pass.set_pipeline(&pctx.wgpu.pipelines.clip_fuse());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64),

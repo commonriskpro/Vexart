@@ -1,10 +1,4 @@
-type BabelTransform = {
-  transformSync: (source: string, options: {
-    filename: string
-    presets: unknown[]
-    sourceMaps: "inline"
-  }) => { code?: string | null } | null
-}
+import { createJsxTransform } from "./jsx-transform"
 
 /**
  * Transform consumer JSX to Solid's universal renderer for `vexart build`.
@@ -16,18 +10,7 @@ export const solidJsxPlugin: Bun.BunPlugin = {
   name: "vexart-solid-jsx",
   target: "bun",
   setup(build) {
-    build.onLoad({ filter: /\.[jt]sx$/ }, async ({ path }) => {
-      const { transformSync } = require("@babel/core") as BabelTransform
-      const source = await Bun.file(path).text()
-      const result = transformSync(source, {
-        filename: path,
-        presets: [
-          ["babel-preset-solid", { generate: "universal", moduleName: "vexart/jsx-runtime" }],
-          ["@babel/preset-typescript", { onlyRemoveTypeImports: true }],
-        ],
-        sourceMaps: "inline",
-      })
-      return { contents: result?.code ?? source, loader: "js" }
-    })
+    const transform = createJsxTransform({ moduleName: "vexart/jsx-runtime", sourceMaps: "inline" })
+    build.onLoad({ filter: /\.[jt]sx$/ }, ({ path }) => ({ contents: transform(path).code, loader: "js" }))
   },
 }

@@ -134,7 +134,7 @@ pub fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
     let exact = (|| {
         // Legacy chain input: every pair painted through the plain pipeline onto transparent.
         let src_view = &pctx.targets.get(src)?.view;
-        draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect, &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect(), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
         let (mut i1, mut i2) = (0u64, 0u64);
         if copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE, &mut i1) != OK { return None; }
         if target_begin_layer(pctx, crop, 0, 0) != OK { return None; }
@@ -155,7 +155,7 @@ pub fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
             if composite_render_image_transform_layer(pctx, dest_ref, i2, bytemuck::bytes_of(&quad), 0) != OK { return None; }
             if target_end_layer(pctx, dest_ref) != OK { return None; }
             let emul_view = &pctx.targets.get(dest_emul)?.view;
-            draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul, &buffer, wgpu::LoadOp::Load);
+            draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul(), &buffer, wgpu::LoadOp::Load);
             let a = read_texture(pctx, &pctx.targets.get(dest_ref)?.texture)?;
             let b = read_texture(pctx, &pctx.targets.get(dest_emul)?.texture)?;
             all_equal &= a == b;

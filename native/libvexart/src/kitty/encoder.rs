@@ -14,6 +14,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use crate::kitty::band_zlib::{compress_banded, BandHashes};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::Write;
@@ -40,6 +41,16 @@ impl<'a> PixelPayload<'a> {
             return Self::Raw(rgba);
         }
         match compress_rgba(rgba) {
+            Ok(bytes) => Self::Zlib(bytes),
+            // Compression is optional; the raw representation remains valid.
+            Err(_) => Self::Raw(rgba),
+        }
+    }
+
+    /// Compress with the banded, cached, parallel zlib stream of `band_zlib`.
+    /// `hashes` must be the band hashes of `rgba` (`BandHashes::scan`).
+    pub(crate) fn encode_banded(rgba: &'a [u8], hashes: &BandHashes) -> Self {
+        match compress_banded(rgba, hashes) {
             Ok(bytes) => Self::Zlib(bytes),
             // Compression is optional; the raw representation remains valid.
             Err(_) => Self::Raw(rgba),
@@ -77,21 +88,28 @@ impl<'a> PixelPayload<'a> {
 /// * `image_id` — Kitty image ID (must be > 0)
 pub fn encode_frame_direct(rgba: &[u8], width: u32, height: u32, image_id: u32) -> Vec<u8> {
     let payload = PixelPayload::encode(rgba, true);
+    let mut out = Vec::with_capacity(escape_capacity(&payload, 32));
+    append_frame_direct(&mut out, &payload, width, height, image_id);
+    out
+}
+
+/// Upper bound of the escape bytes `payload` expands to (base64 plus per-chunk
+/// framing of `framing` bytes), so a caller can reserve once.
+pub(crate) fn escape_capacity(payload: &PixelPayload, framing: usize) -> usize {
+    let raw_len = payload.bytes().len();
+    raw_len.div_ceil(3) * 4 + raw_len.div_ceil(RAW_CHUNK_SIZE).max(1) * framing + 64
+}
+
+/// Append the full-frame transmit escapes for `payload` to `out`.
+pub(crate) fn append_frame_direct(
+    out: &mut Vec<u8>,
+    payload: &PixelPayload,
+    width: u32,
+    height: u32,
+    image_id: u32,
+) {
     let compression = payload.parameter();
     let raw = payload.bytes();
-    let raw_len = raw.len();
-    let b64_len = if raw_len == 0 {
-        0
-    } else {
-        raw_len.div_ceil(3) * 4
-    };
-    let num_chunks = if raw_len == 0 {
-        0
-    } else {
-        raw_len.div_ceil(RAW_CHUNK_SIZE)
-    };
-
-    let mut out = Vec::with_capacity(b64_len + num_chunks.max(1) * 32 + 64);
     let mut b64_buf = [0u8; CHUNK_SIZE];
     let mut raw_chunks = raw.chunks(RAW_CHUNK_SIZE);
 
@@ -124,8 +142,6 @@ pub fn encode_frame_direct(rgba: &[u8], width: u32, height: u32, image_id: u32) 
             "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},p=1,C=1{compression},m=0;\x1b\\"
         );
     }
-
-    out
 }
 
 /// Encode a complete update as a Kitty animation frame using ping-pong double
@@ -143,21 +159,34 @@ pub fn encode_animation_frame_direct(
     is_replacement: bool,
 ) -> Vec<u8> {
     let payload = PixelPayload::encode(rgba, true);
+    let mut out = Vec::with_capacity(escape_capacity(&payload, 48));
+    append_animation_frame_direct(
+        &mut out,
+        &payload,
+        width,
+        height,
+        image_id,
+        target_frame,
+        compose_frame,
+        is_replacement,
+    );
+    out
+}
+
+/// Append the animation-frame escapes for `payload` (plus the trailing display
+/// command) to `out`.
+pub(crate) fn append_animation_frame_direct(
+    out: &mut Vec<u8>,
+    payload: &PixelPayload,
+    width: u32,
+    height: u32,
+    image_id: u32,
+    target_frame: u32,
+    compose_frame: u32,
+    is_replacement: bool,
+) {
     let compression = payload.parameter();
     let raw = payload.bytes();
-    let raw_len = raw.len();
-    let b64_len = if raw_len == 0 {
-        0
-    } else {
-        raw_len.div_ceil(3) * 4
-    };
-    let num_chunks = if raw_len == 0 {
-        0
-    } else {
-        raw_len.div_ceil(RAW_CHUNK_SIZE)
-    };
-
-    let mut out = Vec::with_capacity(b64_len + num_chunks.max(1) * 48 + 64);
     let mut b64_buf = [0u8; CHUNK_SIZE];
     let mut raw_chunks = raw.chunks(RAW_CHUNK_SIZE);
 
@@ -203,7 +232,6 @@ pub fn encode_animation_frame_direct(
         );
     }
     let _ = write!(out, "\x1b_Ga=a,i={image_id},c={target_frame},q=2;\x1b\\");
-    out
 }
 
 // ─── Unit tests ────────────────────────────────────────────────────────────

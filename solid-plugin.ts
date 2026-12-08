@@ -13,6 +13,7 @@
  */
 
 import { plugin } from "bun"
+import { createJsxTransform } from "./packages/app/src/cli/jsx-transform"
 
 // ── Guard: detect SolidJS server mode (zero reactivity) ──
 // Bun resolves solid-js to dist/server.js under the "node" export condition.
@@ -38,33 +39,16 @@ if (entryFile.endsWith(".tsx")) {
   }
 }
 
+const transform = createJsxTransform({ moduleName: "@vexart/engine/jsx-runtime", sourceMaps: "inline" })
+
 plugin({
   name: "solid-jsx",
   setup(build) {
-    const { transformSync } = require("@babel/core")
-
-    build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => {
-      const source = await Bun.file(args.path).text()
-
-      const result = transformSync(source, {
-        filename: args.path,
-        presets: [
-          [
-            "babel-preset-solid",
-            {
-              generate: "universal",
-              moduleName: "@vexart/engine/jsx-runtime",
-            },
-          ],
-          ["@babel/preset-typescript", { onlyRemoveTypeImports: true }],
-        ],
-        sourceMaps: "inline",
-      })
-
-      return {
-        contents: result?.code ?? source,
-        loader: "js",
-      }
-    })
+    // Babel is loaded lazily, only for files missing from the on-disk cache
+    // (see packages/app/src/cli/jsx-transform.ts).
+    build.onLoad({ filter: /\.[jt]sx$/ }, (args) => ({
+      contents: transform(args.path).code,
+      loader: "js",
+    }))
   },
 })

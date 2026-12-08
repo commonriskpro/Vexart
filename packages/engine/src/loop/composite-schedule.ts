@@ -37,7 +37,7 @@ import type { FrameProfile, LayerBoundary, LayerSlot, DirtyTrackingHandle, Compo
 export type { WalkCounters } from "./types"
 import { summarizeRendererResourceStats } from "./resource-stats"
 import { hasCompositorAnimations, isCompositorOnlyFrame, resetFrameTracking } from "../animation/compositor-path"
-import type { LayerOpBucket, ClipEntry } from "./pipeline-types"
+import { nodeRegistryEpoch, type LayerOpBucket, type ClipEntry } from "./pipeline-types"
 import { buildRetainedCompositorLayers } from "./composite-retained"
 import { markLayerDirtyByKey } from "./composite-damage"
 import { createClipStateId, getTransformStateId, getEffectStateId } from "./effect-hash"
@@ -951,6 +951,7 @@ export function resetWalkAccumulators(s: CompositeFrameState): void {
   s.scrollContainers.length = 0
   s.nodeCountValue.value = 0
   s.nodeRefById.clear()
+  nodeRegistryEpoch.value++
 }
 
 export function tryCompositorOnlyFrame(

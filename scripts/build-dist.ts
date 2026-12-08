@@ -6,6 +6,7 @@
  *   engine.js           ← public @vexart/engine bundle
  *   jsx-runtime.js      ← reserved universal JSX compiler runtime
  *   solid-plugin.ts     ← babel preload for JSX transform
+ *   jsx-transform.ts    ← on-disk transform cache imported by solid-plugin.ts
  *   jsx-runtime.d.ts    ← JSX intrinsic elements
  *   package.json        ← optionalDependencies for all supported platforms
  *   platform/
@@ -21,6 +22,7 @@ import { build } from "esbuild"
 import { cpSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync } from "fs"
 import { resolve } from "path"
 import { resolveReleaseChannel } from "./release-verification.mjs"
+import { createJsxTransform } from "../packages/app/src/cli/jsx-transform"
 
 const ROOT = resolve(import.meta.dir, "..")
 // Set VEXART_OUTPUT_DIR for isolated verification builds. The default remains
@@ -49,23 +51,13 @@ if (outputDir === undefined) {
 
 // ── 1. Solid JSX plugin for esbuild ──
 
-// esbuild plugin that transforms .tsx through babel-preset-solid before bundling
+// esbuild plugin that transforms .tsx through babel-preset-solid before bundling.
+// Uses the same on-disk cache as the runtime plugins (VEXART_JSX_CACHE=0 disables).
+const transformJsx = createJsxTransform({ moduleName: "@vexart/engine/jsx-runtime", sourceMaps: false })
 const solidPlugin = {
   name: "solid-jsx-transform",
   setup(b: any) {
-    const { transformSync } = require("@babel/core")
-
-    b.onLoad({ filter: /\.tsx$/ }, async (args: any) => {
-      const source = await Bun.file(args.path).text()
-      const result = transformSync(source, {
-        filename: args.path,
-        presets: [
-          ["babel-preset-solid", { generate: "universal", moduleName: "@vexart/engine/jsx-runtime" }],
-          ["@babel/preset-typescript", { onlyRemoveTypeImports: true }],
-        ],
-      })
-      return { contents: result?.code ?? source, loader: "js" }
-    })
+    b.onLoad({ filter: /\.tsx$/ }, (args: any) => ({ contents: transformJsx(args.path).code, loader: "js" }))
   },
 }
 
@@ -188,7 +180,8 @@ console.log(`  ✅ ${platformPkgName} package.json`)
 // ── 7. Copy solid plugin (dist version with moduleName: "vexart/jsx-runtime") ──
 console.log("🔌 Copying solid plugin...")
 cpSync(resolve(ROOT, "scripts/solid-plugin-dist.ts"), resolve(DIST, "solid-plugin.ts"))
-console.log(`  ✅ solid-plugin.ts (moduleName: "vexart/jsx-runtime")`)
+cpSync(resolve(ROOT, "packages/app/src/cli/jsx-transform.ts"), resolve(DIST, "jsx-transform.ts"))
+console.log(`  ✅ solid-plugin.ts + jsx-transform.ts (moduleName: "vexart/jsx-runtime")`)
 
 // ── 8. Copy type declarations ──
 if (process.env.VEXART_SKIP_GEN_TYPES !== "1" && process.env.VEXART_SKIP_GEN_TYPES !== "true") {
@@ -260,6 +253,7 @@ const pkg = {
     "jsx-runtime.d.ts",
     "chunk-*.js",
     "solid-plugin.ts",
+    "jsx-transform.ts",
   ],
   optionalDependencies: {
     "@vexart-native/darwin-arm64": VERSION,

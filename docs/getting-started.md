@@ -65,6 +65,16 @@ bun --conditions=browser run my-app.tsx
 
 > **Why `--conditions=browser`?** SolidJS exposes its reactive runtime under the `browser` condition. Vexart needs that runtime for live updates.
 
+### JSX transform cache
+
+`.tsx`/`.jsx` files are compiled by the `vexart/solid-plugin` preload (Babel with `babel-preset-solid`). Results are cached on disk, so only new or edited files are compiled and Babel itself is loaded lazily; a warm start is roughly 120 ms faster for a small app and several hundred ms faster for a large one.
+
+- Location: `node_modules/.cache/vexart-jsx/` of the project (the OS cache directory when there is no `node_modules`).
+- `VEXART_JSX_CACHE=0` disables the cache; `VEXART_JSX_CACHE=/some/dir` relocates it.
+- Entries are keyed by file content and path, the transform options and the installed Babel/preset versions, so an edit or a dependency upgrade never serves stale output. Unused entries are pruned after 30 days and the directory is capped at 64 MiB.
+- Projects that define a Babel config (`babel.config.*`, `.babelrc*`, `package.json#babel`) bypass the cache.
+- It is safe to delete the directory at any time.
+
 ## Runtime pipeline
 
 When you call `createApp(() => <App />)`, Vexart:

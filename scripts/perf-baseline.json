@@ -1,16 +1,16 @@
 {
   "version": "0.9.0-preview",
-  "date": "2026-12-07T18:42:57.770Z",
+  "date": "2026-12-08T01:52:55.894Z",
   "scene": "dashboard-800x600",
   "frameCount": 5,
   "samples": 15,
-  "avgFrameMs": 8.528383200000007,
+  "avgFrameMs": 7.590041599999995,
   "roundMedianMs": [
-    8.808066599999984,
-    8.528383200000007,
-    8.445266600000014
+    7.863991600000008,
+    7.590041599999995,
+    7.569150000000081
   ],
-  "thresholdMs": 13.212099899999977,
+  "thresholdMs": 11.795987400000012,
   "rule": "threshold = 1.5 x the slowest of 3 baseline rounds; each round is the median of 15 samples of 5 frames",
   "machine": {
     "cpu": "Apple M1",

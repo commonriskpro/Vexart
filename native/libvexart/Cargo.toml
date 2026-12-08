@@ -19,6 +19,7 @@ nix    = { version = "0.29", default-features = false, features = ["mman", "fs"]
 
 base64 = "0.22"       # Kitty protocol encoding — Phase 2b Tier 1 / DEC-010
 flate2 = "1.1"        # zlib deflate for Kitty o=z — Phase 2b Tier 1 / DEC-010
+adler2 = "2"          # adler32 of each band of the banded direct-transport zlib stream
 xxhash-rust = { version = "0.8", features = ["xxh3"] } # XXH3-64 frame digest for direct-transport dedup
 
 # ── MSDF text pipeline (Phase 2b / DEC-008) ──────────────────────────────

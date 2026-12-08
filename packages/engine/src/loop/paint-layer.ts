@@ -35,6 +35,31 @@ import {
   selectLayerDirtyRect,
 } from "./paint-regional"
 import type { PaintFrameState } from "./paint"
+import { nodeRegistryEpoch } from "./pipeline-types"
+
+/**
+ * Nodes the background-layer stability pass can ever count: not text / root, a
+ * layer key of "bg" / "root" / "" / null (undefined excluded) and outside any
+ * scroll container. Those fields change only while the node registry does (see
+ * `nodeRegistryEpoch`), so the filtered list is rebuilt once per traversal
+ * instead of testing every registered node on every painted frame. `destroyed`
+ * and layout are still read live by the caller.
+ */
+const stabilityCandidates = new WeakMap<Map<number, TGENode>, { epoch: number; list: TGENode[] }>()
+function backgroundStabilityCandidates(nodeRefById: Map<number, TGENode>): TGENode[] {
+  const hit = stabilityCandidates.get(nodeRefById)
+  if (hit !== undefined && hit.epoch === nodeRegistryEpoch.value) return hit.list
+  const list: TGENode[] = []
+  for (const node of nodeRefById.values()) {
+    const kind = node.kind
+    if (kind === "text" || kind === "root") continue
+    const layerKey = node._layerKey
+    if (layerKey === undefined || node._scrollContainerId !== 0 || (layerKey && layerKey !== "bg" && layerKey !== "root")) continue
+    list.push(node)
+  }
+  stabilityCandidates.set(nodeRefById, { epoch: nodeRegistryEpoch.value, list })
+  return list
+}
 
 /** Per-slot metadata computed during the layer prep pass. */
 export type PreparedLayerSlot = {
@@ -176,12 +201,8 @@ export function updateLayerStabilityCounters(
       const dirtyY = dirty !== null ? dirty.y : 0
       const dirtyRight = dirty !== null ? rectRight(dirty) : 0
       const dirtyBottom = dirty !== null ? rectBottom(dirty) : 0
-      for (const node of nodeRefById.values()) {
+      for (const node of backgroundStabilityCandidates(nodeRefById)) {
         if (node.destroyed) continue
-        const kind = node.kind
-        if (kind === "text" || kind === "root") continue
-        const layerKey = node._layerKey
-        if (layerKey === undefined || node._scrollContainerId !== 0 || (layerKey && layerKey !== "bg" && layerKey !== "root")) continue
         let nodeDirty = false
         if (dirty !== null) {
           const layout = node.layout

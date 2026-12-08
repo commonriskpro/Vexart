@@ -46,6 +46,26 @@ pub extern "C" fn vexart_composite_target_destroy(_ctx: u64, target: u64) -> i32
     })
 }
 
+/// Drop every texture held by the texture pool.
+///
+/// Pooled textures are keyed by size, so after the viewport changes the ones sized for the
+/// superseded viewport can never be reused; the pool's frame TTL only advances on present, so
+/// without this call they stay resident while the app is idle. The caller (the target manager)
+/// invokes it once the frame that replaced the viewport-sized targets has released everything
+/// it is going to release.
+#[no_mangle]
+pub extern "C" fn vexart_composite_pool_clear(_ctx: u64) -> i32 {
+    ffi_guard!({
+        let mut guard = crate::get_or_init_paint();
+        let pctx = match guard.as_mut() {
+            Some(c) => c,
+            None => return ERR_GPU_DEVICE_LOST,
+        };
+        pctx.texture_pool.clear();
+        crate::ffi::panic::OK
+    })
+}
+
 /// Begin a render layer on the target. `load_mode=0` clears to `clear_rgba`.
 /// (REQ-2B-002)
 #[no_mangle]

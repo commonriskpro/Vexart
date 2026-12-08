@@ -4,7 +4,7 @@ import { syncAllLayoutProps, syncLayoutProp } from "../ffi/flex-sync"
 import { resetFocus, focusedId, getNodeFocusId } from "../reconciler/focus"
 import { setProp } from "../reconciler/reconciler"
 import { buildNodeMouseEvent, isFullyOutsideScrollViewport, setActiveScrollOffsets } from "../reconciler/hit-test"
-import { damageRectForLayoutTransition, traverseFrame } from "./pipeline-traverse"
+import { traverseFrame } from "./pipeline-traverse"
 import { createVexartLayoutCtx } from "./layout-adapter"
 import { updateInteractiveStates, type InteractiveStatesBag } from "./layout"
 import type { WalkTreeState } from "./types"
@@ -60,6 +60,23 @@ function frame(root: TGENode, width: number, height: number) {
   }
 
   return { layout, state, result, damage }
+}
+
+type Rect = { x: number; y: number; width: number; height: number }
+
+/** Bounding rect of a node's previous and next layout (empty rects do not count); null when unchanged. */
+function damageRectForLayoutTransition(prev: Rect, next: Rect): Rect | null {
+  if (prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height) return null
+  const rects = [prev, next].filter((rect) => rect.width > 0 && rect.height > 0)
+  if (rects.length === 0) return null
+  const x = Math.min(...rects.map((rect) => rect.x))
+  const y = Math.min(...rects.map((rect) => rect.y))
+  return {
+    x,
+    y,
+    width: Math.max(...rects.map((rect) => rect.x + rect.width)) - x,
+    height: Math.max(...rects.map((rect) => rect.y + rect.height)) - y,
+  }
 }
 
 function interactionBag(state: WalkTreeState, pointerX: number, pointerY: number, pointerDown = false): InteractiveStatesBag {

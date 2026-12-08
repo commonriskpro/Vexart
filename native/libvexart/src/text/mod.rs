@@ -154,7 +154,7 @@ pub(crate) fn dispatch_glyph_instances(
             }
             let pass = layer.pass.as_mut().unwrap();
 
-            pass.set_pipeline(&pctx.wgpu.pipelines.glyph);
+            pass.set_pipeline(&pctx.wgpu.pipelines.glyph());
 
             let should_draw = match target_scissor {
                 Some(s) => {
@@ -214,7 +214,7 @@ pub(crate) fn dispatch_glyph_instances(
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&pctx.wgpu.pipelines.glyph);
+            pass.set_pipeline(&pctx.wgpu.pipelines.glyph());
 
             let should_draw = match target_scissor {
                 Some(s) => {
