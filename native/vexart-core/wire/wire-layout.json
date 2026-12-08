@@ -1,0 +1,28 @@
+{
+  "magic": 1448624466,
+  "version": 131072,
+  "headerBytes": 16,
+  "commandPrefixBytes": 8,
+  "kinds": [
+    { "kind": 0, "name": "rect", "stride": 32 },
+    { "kind": 1, "name": "shape_rect", "stride": 80 },
+    { "kind": 2, "name": "shape_rect_corners", "stride": 96 },
+    { "kind": 3, "name": "circle", "stride": 64 },
+    { "kind": 4, "name": "polygon", "stride": 80 },
+    { "kind": 5, "name": "bezier", "stride": 80 },
+    { "kind": 6, "name": "glow", "stride": 48 },
+    { "kind": 9, "name": "image", "stride": 32 },
+    { "kind": 10, "name": "image_transform", "stride": 48 },
+    { "kind": 12, "name": "gradient_linear", "stride": 80 },
+    { "kind": 13, "name": "gradient_radial", "stride": 80 },
+    { "kind": 14, "name": "gradient_conic", "stride": 80 },
+    { "kind": 15, "name": "backdrop_blur", "stride": 32 },
+    { "kind": 16, "name": "backdrop_filter", "stride": 48 },
+    { "kind": 17, "name": "image_mask", "stride": 64 },
+    { "kind": 18, "name": "glyph", "stride": 64 },
+    { "kind": 19, "name": "self_filter", "stride": 48 },
+    { "kind": 20, "name": "shadow", "stride": 80 },
+    { "kind": 21, "name": "scissor", "stride": 16 },
+    { "kind": 22, "name": "shape_rect_emulated", "stride": 80 }
+  ]
+}

@@ -77,6 +77,11 @@ pub(crate) const fn stride_of(kind: u16) -> usize {
 pub const GRAPH_MAGIC: u32 = 0x56584152; // "VXAR" — cheap corruption check
 pub const GRAPH_VERSION: u32 = 0x00020000; // Phase 2.0
 
+/// Bytes of the graph header (`GraphHeader`) and of each command prefix
+/// (u16 kind, u16 flags, u32 payload bytes).
+pub const HEADER_BYTES: usize = 16;
+pub const COMMAND_PREFIX_BYTES: usize = 8;
+
 /// Header of every paint/composite call buffer (first 16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +113,10 @@ pub fn parse_header(bytes: &[u8]) -> Result<GraphHeader, &'static str> {
         payload_bytes: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
     })
 }
+
+#[cfg(test)]
+#[path = "wire_layout_tests.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {

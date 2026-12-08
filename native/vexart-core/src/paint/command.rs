@@ -31,8 +31,19 @@ pub struct DecodeInfo {
     pub truncated: bool,
 }
 
+/// One batch of a `CommandBuffer`, as `CommandBuffer::commands` yields it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command<'a> {
+    /// The wire kind number (see `wire::KINDS`).
+    pub kind: u16,
+    /// Number of instances in `instances`.
+    pub count: u32,
+    /// `count` consecutive wire instances, little-endian.
+    pub instances: &'a [u8],
+}
+
 /// A frame's worth of paint commands, already laid out for upload.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandBuffer {
     staging: Vec<u8>,
     batches: Vec<Batch>,
@@ -77,11 +88,57 @@ impl CommandBuffer {
     }
 
     /// Append `payload` as a new batch of `count` instances of `kind`, aligned.
-    fn push_batch(&mut self, kind: u16, count: u32, payload: &[u8]) {
+    pub(super) fn push_batch(&mut self, kind: u16, count: u32, payload: &[u8]) {
         let aligned = (self.staging.len() + (BATCH_ALIGNMENT - 1)) & !(BATCH_ALIGNMENT - 1);
         self.staging.resize(aligned, 0);
         self.staging.extend_from_slice(payload);
         self.batches.push(Batch { kind, count, offset: aligned, len: payload.len() });
+    }
+
+    /// Append one instance of `kind`. Consecutive instances of the same kind extend the
+    /// open batch (one draw call), exactly as the TypeScript `GeometryStream` coalesces
+    /// them; an in-stream scissor (kind 21) never coalesces.
+    pub(super) fn push_instance<T: bytemuck::Pod>(&mut self, kind: u16, instance: &T) {
+        let bytes = bytemuck::bytes_of(instance);
+        debug_assert_eq!(bytes.len(), wire::stride_of(kind));
+        if kind != crate::paint::CMD_SCISSOR_SET {
+            if let Some(last) = self.batches.last_mut().filter(|last| last.kind == kind) {
+                self.staging.extend_from_slice(bytes);
+                last.count += 1;
+                last.len += bytes.len();
+                return;
+            }
+        }
+        self.push_batch(kind, 1, bytes);
+    }
+
+    /// The batches in draw order: kind, instance count and the instance bytes.
+    pub fn commands(&self) -> impl Iterator<Item = Command<'_>> {
+        self.batches.iter().map(|b| Command {
+            kind: b.kind,
+            count: b.count,
+            instances: &self.staging[b.offset..b.offset + b.len],
+        })
+    }
+
+    /// Write the packed paint graph (`wire` format) for this buffer into `out`, replacing
+    /// its contents: the 16-byte header, then each batch as an 8-byte prefix and its
+    /// instances. This is the single Rust definition of the format that `decode` reads
+    /// and the TypeScript `GeometryStream` writes.
+    pub fn encode_wire(&self, out: &mut Vec<u8>) {
+        out.clear();
+        let body: usize = self.batches.iter().map(|b| 8 + b.len).sum();
+        out.reserve(16 + body);
+        out.extend_from_slice(&wire::GRAPH_MAGIC.to_le_bytes());
+        out.extend_from_slice(&wire::GRAPH_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.batches.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(body as u32).to_le_bytes());
+        for b in &self.batches {
+            out.extend_from_slice(&b.kind.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(b.len as u32).to_le_bytes());
+            out.extend_from_slice(&self.staging[b.offset..b.offset + b.len]);
+        }
     }
 
     /// Replace the contents with the commands of a packed paint graph (`wire` format).
@@ -154,3 +211,13 @@ impl CommandBuffer {
 #[cfg(test)]
 #[path = "command_tests.rs"]
 mod tests;
+
+// Coalesced typed pushes append right after the previous instance, which only keeps every
+// batch start 16-byte aligned if every instance stride is a multiple of 16.
+const _: () = {
+    let mut i = 0;
+    while i < wire::KINDS.len() {
+        assert!(wire::KINDS[i].stride % BATCH_ALIGNMENT == 0);
+        i += 1;
+    }
+};
