@@ -15,7 +15,7 @@ import { releaseSubtreeImages } from "../ffi/native-image-assets"
 // 60fps causes measurable I/O overhead.
 
 import type { Terminal } from "../terminal/index"
-import { type TGENode, createNode, parseSizing, resolveProps } from "../ffi/node"
+import { type TGENode, createNode, parseSizing } from "../ffi/node"
 import { syncAllLayoutProps, syncLayoutProp } from "../ffi/flex-sync"
 import { createVexartLayoutCtx } from "./layout-adapter"
 import {
@@ -31,6 +31,9 @@ import {
   type DirtyScope,
 } from "../reconciler/dirty"
 import { unbindLoop } from "../reconciler/pointer"
+import { setActiveScrollOffsets } from "../reconciler/hit-test"
+import { pointerMotionIsObservable, toPointerObserver, type PointerObserver } from "./layout"
+import { pointerWakePolicy } from "./pointer-wake"
 import {
   hasActiveAnimations,
   resetActiveAnimations,
@@ -64,14 +67,6 @@ let frameProfileSink: FrameProfileSink | null = null
 
 export function setFrameProfileSink(sink: FrameProfileSink | null) {
   frameProfileSink = sink
-}
-
-function hasPointerReactiveNodes(node: TGENode): boolean {
-  if (node.kind === "text") return false
-  const props = resolveProps(node)
-  if (props.onMouseDown || props.onMouseUp || props.onMouseMove || props.onMouseOver || props.onMouseOut) return true
-  if (props.hoverStyle || props.activeStyle || props.onPress || props.onClick) return true
-  return node.children.some((child) => hasPointerReactiveNodes(child))
 }
 
 function freeFlexTree(node: TGENode): void {
@@ -121,7 +116,11 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
   const layoutAdapter = createVexartLayoutCtx()
   const dirtyTracker = createDirtyTracker()
   setLoopAnimationDriver(true)
-  let cachedHasPointerNodes: boolean | null = null
+  // Interactive nodes whose state pointer motion can change, snapshotted from
+  // the last frame's walk. Rebuilt lazily on the first pointer event after a
+  // frame, so per-move cost is independent of tree size.
+  let pointerObservers: PointerObserver[] | null = null
+  let hasRetainedFrame = false
   const isDirty = () => dirtyTracker.isDirty() || globalIsDirty()
   const clearDirty = (expectedVersion?: number) => {
     dirtyTracker.clearDirty(expectedVersion)
@@ -130,9 +129,6 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     }
   }
   const markDirty = (scope?: DirtyScope) => {
-    if (!scope || scope.kind !== DIRTY_KIND.INTERACTION) {
-      cachedHasPointerNodes = null
-    }
     dirtyTracker.markDirty()
     globalMarkDirty(scope, dirtyTracker)
   }
@@ -325,9 +321,6 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
   }
 
   const unsubGlobalDirty = onGlobalDirty((scope) => {
-    if (scope.kind !== DIRTY_KIND.INTERACTION) {
-      cachedHasPointerNodes = null
-    }
     dirtyTracker.markDirty()
     if (scope.kind === DIRTY_KIND.FULL) {
       markAllDirty()
@@ -354,11 +347,37 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     markDirty({ kind: DIRTY_KIND.INTERACTION })
   }
 
+  function currentPointerObservers(): PointerObserver[] {
+    if (pointerObservers) return pointerObservers
+    const list: PointerObserver[] = []
+    for (const node of rectNodes) {
+      const observer = toPointerObserver(node)
+      if (observer) list.push(observer)
+    }
+    pointerObservers = list
+    return list
+  }
+
+  /** True when pointer motion could change something (capture, or any hover/active/move observer). */
   function needsPointerRepaint(): boolean {
     if (pointer.capturedNodeId !== 0) return true
-    if (cachedHasPointerNodes !== null) return cachedHasPointerNodes
-    cachedHasPointerNodes = hasPointerReactiveNodes(root)
-    return cachedHasPointerNodes
+    return currentPointerObservers().length > 0
+  }
+
+  /**
+   * Can a plain move (no button edge) change anything observable? Only answerable
+   * against retained state: when a frame is pending, running, animating or has
+   * never run, the retained layout may be stale, so the caller wakes as before.
+   */
+  function pointerMoveIsObservable(): boolean {
+    if (pointerWakePolicy.legacy) return true
+    if (pointer.down || pointer.capturedNodeId !== 0) return true
+    if (!hasRetainedFrame || isRenderingFrame || isDirty() || hasActiveAnimations() || pendingInteractionFrameKind !== null) return true
+    if (dirtyTracker.isLayoutDirty()) return true
+    const observers = currentPointerObservers()
+    if (observers.length === 0) return false
+    setActiveScrollOffsets(scrollOffsets)
+    return pointerMotionIsObservable(observers, pointer.x, pointer.y, pointer.down, scrollOffsets)
   }
 
   function feedPointer(x: number, y: number, down: boolean) {
@@ -369,11 +388,14 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     if (!down && pointer.down) pointer.pendingRelease = true
     pointer.down = down
     pointer.dirty = true
-    const shouldWake = changedDown || (moved && (down || needsPointerRepaint()))
-    if (shouldWake) {
+    const wakeForMove = !changedDown && moved && pointerMoveIsObservable()
+    if (changedDown || wakeForMove) {
       markInteractionActive("pointer")
       markDirty({ kind: DIRTY_KIND.INTERACTION })
     }
+    // Presses/releases are nudged by the input layer; moves nudge here so a
+    // move that cannot change anything never schedules a frame at all.
+    if (wakeForMove) requestInteractionFrame("pointer")
   }
 
   // ── Stable CompositeFrameState (built once, mutated each frame) ──
@@ -458,6 +480,8 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     } finally {
       if (root._engineContext) setActiveEngineContext(prevEngineCtx)
       isRenderingFrame = false
+      hasRetainedFrame = true
+      pointerObservers = null
       if (pendingInteractionFrameKind && !isSuspended && isDirty()) {
         const kind = pendingInteractionFrameKind
         pendingInteractionFrameKind = null
@@ -468,26 +492,75 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     }
   }
 
-  const unsubResize = term.onResize((size) => {
-    const newW = size.pixelWidth || size.cols * (size.cellWidth || 8)
-    const newH = size.pixelHeight || size.rows * (size.cellHeight || 16)
-    viewportWidth = newW; viewportHeight = newH
-    layoutAdapter.setDimensions(newW, newH)
-    root.props.width = newW; root.props.height = newH
-    root._widthSizing = parseSizing(newW); root._heightSizing = parseSizing(newH)
-    syncLayoutProp(root, "width", newW); syncLayoutProp(root, "height", newH)
+  // Resize coalescing: at most one resize+frame in flight. The first event
+  // while idle renders immediately; events that arrive while a resize frame is
+  // running (or queued behind it in the same turn) only record the latest size
+  // and are rendered by a single drain that runs right after the in-flight
+  // turn yields (setTimeout 0, no debounce). Superseded sizes never render.
+  type PendingResize = { width: number; height: number }
+  let resizePending: PendingResize | null = null
+  let resizeDrainTimer: ReturnType<typeof setTimeout> | null = null
+
+  function applyResizeState(next: PendingResize) {
+    viewportWidth = next.width; viewportHeight = next.height
+    layoutAdapter.setDimensions(next.width, next.height)
+    root.props.width = next.width; root.props.height = next.height
+    root._widthSizing = parseSizing(next.width); root._heightSizing = parseSizing(next.height)
+    syncLayoutProp(root, "width", next.width); syncLayoutProp(root, "height", next.height)
     markGridTreeDirty(root)
     resetLayers(); layerCache.clear()
-    cachedHasPointerNodes = null
+    pointerObservers = null
     globalMarkLayoutDirty(dirtyTracker)
     markDirty(); markAllDirty(); markInteractionActive()
-    if (isSuspended) { return }
+  }
+
+  function drainResize() {
+    const next = resizePending
+    if (!next) return
+    resizePending = null
+    // The drain timer both marks the resize as in flight and, once it fires,
+    // renders whatever size arrived meanwhile.
+    resizeDrainTimer = setTimeout(() => {
+      resizeDrainTimer = null
+      if (resizePending) drainResize()
+    }, 0)
+    applyResizeState(next)
     if (timer !== null) { clearTimeout(timer); timer = null }
     scheduledDelayMs = 0; nextFrameDeadlineMs = 0
-    if (!isRenderingFrame) {
-      frame()
+    // Render in a microtask: still the same turn (no delay), but after every
+    // other onResize subscriber (app-level dimension signals) has updated, so
+    // the frame already contains size-dependent content instead of needing a
+    // second frame for it.
+    queueMicrotask(() => {
+      if (isSuspended) return
+      if (!isRenderingFrame) frame()
+      if (timer === null) scheduleNextFrame()
+    })
+  }
+
+  const unsubResize = term.onResize((size) => {
+    const next = {
+      width: size.pixelWidth || size.cols * (size.cellWidth || 8),
+      height: size.pixelHeight || size.rows * (size.cellHeight || 16),
     }
-    if (timer === null) scheduleNextFrame()
+    if (isSuspended) {
+      resizePending = null
+      applyResizeState(next)
+      return
+    }
+    resizePending = next
+    if (resizeDrainTimer !== null || isRenderingFrame) {
+      // Busy: the in-flight drain timer (or the frame's own follow-up) picks up
+      // the latest size. Guarantee a drain exists even when only a frame runs.
+      if (resizeDrainTimer === null) {
+        resizeDrainTimer = setTimeout(() => {
+          resizeDrainTimer = null
+          if (resizePending) drainResize()
+        }, 0)
+      }
+      return
+    }
+    drainResize()
   })
 
   const renderLoop: RenderLoop = {
@@ -551,6 +624,8 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
       unsubGlobalDirty()
       unsubGlobalLayoutDirty()
       unsubResize()
+      if (resizeDrainTimer !== null) { clearTimeout(resizeDrainTimer); resizeDrainTimer = null }
+      resizePending = null
       unbindLoop(renderLoop)
 
       unbindLayerDirtyStore(layerCache)
@@ -579,7 +654,7 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
       root._dirtyTracker = null
       dirtyTracker.clearDirty()
       dirtyTracker.clearLayoutDirty()
-      cachedHasPointerNodes = null
+      pointerObservers = null
     },
   }
 

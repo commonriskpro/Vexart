@@ -538,3 +538,202 @@ fn test_animation_supported_detection() {
     assert!(!animation_supported_from_env(Some("ghostty")));
     assert!(!animation_supported_from_env(Some("xterm-kitty")));
 }
+
+// ─── Direct stream: what the terminal decodes ──────────────────────────────
+
+fn capture_writes<R>(run: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    CAPTURED_WRITES.with(|writes| *writes.borrow_mut() = Some(Vec::new()));
+    let result = run();
+    let writes = CAPTURED_WRITES.with(|writes| writes.borrow_mut().take()).unwrap();
+    (result, writes)
+}
+
+/// Decode every image transmitted in `stream` the way a terminal does: join the
+/// base64 chunks of each image, decode, and (for `o=z`) inflate as zlib.
+fn decode_transmitted_images(stream: &[u8]) -> Vec<Vec<u8>> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use std::io::Read;
+    let text = std::str::from_utf8(stream).expect("escape stream is ASCII");
+    let mut images = Vec::new();
+    let mut joined = String::new();
+    let mut compressed = false;
+    for apc in text.split("\x1b_G").skip(1) {
+        let apc = apc.split("\x1b\\").next().unwrap();
+        let (control, payload) = apc.split_once(';').unwrap_or((apc, ""));
+        if control.starts_with("a=d") || control.starts_with("a=a") {
+            continue;
+        }
+        compressed |= control.contains("o=z");
+        joined.push_str(payload);
+        if control.contains("m=0") {
+            let bytes = B64.decode(&joined).expect("valid base64");
+            images.push(if compressed {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut out).expect("valid zlib");
+                out
+            } else {
+                bytes
+            });
+            joined.clear();
+            compressed = false;
+        }
+    }
+    images
+}
+
+fn ui_like_frame(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 4) as usize;
+            let panel = ((x / 40 + y / 30 + seed) % 5) as u8 * 20;
+            rgba[at..at + 4].copy_from_slice(&[panel, 30, 46 + (x % 3) as u8 * (seed as u8 % 2), 255]);
+        }
+    }
+    rgba
+}
+
+#[test]
+fn direct_stream_decodes_to_the_input_across_hits_misses_and_resizes() {
+    for animation in [false, true] {
+        force_animation_support(Some(animation));
+        let image_id = 40_100 + animation as u32;
+        let (width, height) = (300u32, 450u32); // 1200-byte rows, 109 rows per band: partial last band
+        let mut frames = vec![ui_like_frame(width, height, 0)];
+        // A change confined to a few rows, then back to an earlier frame (band cache hit).
+        let mut touched = frames[0].clone();
+        for byte in touched[1200 * 200..1200 * 203].iter_mut() {
+            *byte = byte.wrapping_add(9);
+        }
+        frames.push(touched);
+        frames.push(frames[0].clone());
+        frames.push(ui_like_frame(width, height, 3));
+        let (rcs, writes) = capture_writes(|| {
+            frames
+                .iter()
+                .map(|frame| emit_direct_rgba_at(frame, width, height, image_id, 2, 3, 1))
+                .collect::<Vec<_>>()
+        });
+        assert!(rcs.iter().all(|&rc| rc == OK));
+        let images = decode_transmitted_images(&writes.concat());
+        assert_eq!(images.len(), frames.len());
+        for (decoded, frame) in images.iter().zip(&frames) {
+            assert!(decoded == frame, "animation={animation}: decoded image differs from input");
+        }
+        // The same frame at the same placement is skipped (dedup unchanged)...
+        let (rc, writes) = capture_writes(|| emit_direct_rgba_at(&frames[3], width, height, image_id, 2, 3, 1));
+        assert_eq!(rc, OK);
+        assert!(writes.is_empty());
+        // ...but not at another placement.
+        let (_, writes) = capture_writes(|| emit_direct_rgba_at(&frames[3], width, height, image_id, 4, 3, 1));
+        assert_eq!(writes.len(), 1);
+        // A resized target retransmits in full.
+        let small = ui_like_frame(37, 11, 1);
+        let (_, writes) = capture_writes(|| emit_direct_rgba_at(&small, 37, 11, image_id, 0, 0, 0));
+        assert_eq!(decode_transmitted_images(&writes.concat()), vec![small]);
+        forget_image_frame(image_id);
+    }
+    force_animation_support(None);
+}
+
+#[test]
+fn direct_emit_reports_compression_stats_and_zeroes_for_skipped_frames() {
+    let image_id = 40_110;
+    let (width, height) = (200u32, 120u32);
+    let frame = ui_like_frame(width, height, 2);
+    let ((rc, stats), writes) =
+        capture_writes(|| emit_direct_rgba_at_with_stats(&frame, width, height, image_id, 0, 0, 0));
+    assert_eq!(rc, OK);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(stats.raw_bytes, frame.len() as u64);
+    assert!(stats.compressed);
+    assert!(stats.payload_bytes > 0 && stats.payload_bytes < stats.raw_bytes);
+    // The payload is exactly the zlib stream that was base64-transmitted.
+    let ((rc, again), writes) =
+        capture_writes(|| emit_direct_rgba_at_with_stats(&frame, width, height, image_id, 0, 0, 0));
+    assert_eq!(rc, OK);
+    assert!(writes.is_empty());
+    assert_eq!((again.raw_bytes, again.payload_bytes, again.compress_us, again.write_us), (0, 0, 0, 0));
+    assert!(!again.compressed);
+    forget_image_frame(image_id);
+}
+
+#[test]
+fn dedup_digest_is_unchanged_by_how_the_pixels_are_banded() {
+    // Same pixels and placement: equal digest. Any pixel or placement difference: different.
+    let frame = ui_like_frame(300, 450, 0);
+    let digest = payload_hash(&frame, 300, 450, 2, 3, 1);
+    assert_eq!(digest, payload_hash(&frame.clone(), 300, 450, 2, 3, 1));
+    for (col, row, z) in [(3, 3, 1), (2, 4, 1), (2, 3, 2)] {
+        assert_ne!(digest, payload_hash(&frame, 300, 450, col, row, z));
+    }
+    assert_ne!(digest, payload_hash(&frame, 300, 449, 2, 3, 1));
+    let mut last_pixel = frame.clone();
+    *last_pixel.last_mut().unwrap() ^= 1;
+    assert_ne!(digest, payload_hash(&last_pixel, 300, 450, 2, 3, 1));
+    // The emit path records exactly this digest, so it is what dedup compares.
+    let image_id = 40_120;
+    let (rc, _) = capture_writes(|| emit_direct_rgba_at(&frame, 300, 450, image_id, 2, 3, 1));
+    assert_eq!(rc, OK);
+    assert!(payload_unchanged(image_id, digest));
+    forget_image_frame(image_id);
+}
+
+/// Full pipeline on the real GPU: texture -> readback (both paths) -> direct
+/// emit -> captured escape stream -> decoded image == the readback bytes.
+#[test]
+fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() {
+    use crate::composite::readback::ReadbackPath;
+    use crate::composite::{readback_rgba, target_create, target_destroy};
+    use crate::paint::PaintContext;
+    force_animation_support(Some(true));
+    let mut pctx = PaintContext::new();
+    let paths = if pctx.wgpu.readback_path == ReadbackPath::Mappable {
+        vec![ReadbackPath::Staged, ReadbackPath::Mappable]
+    } else {
+        vec![ReadbackPath::Staged]
+    };
+    let (width, height) = (333u32, 211u32);
+    for (index, path) in paths.into_iter().enumerate() {
+        pctx.wgpu.force_readback_path(path);
+        let mut target = 0u64;
+        assert_eq!(target_create(&mut pctx, width, height, &mut target), OK);
+        let mut state = 0x5151_u64 + index as u64;
+        let mut upload = |pctx: &PaintContext, seed: u32| {
+            let mut pixels = ui_like_frame(width, height, seed);
+            for pixel in pixels.chunks_exact_mut(4) {
+                // Premultiplied-valid translucency exercises the unpremultiply pass.
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                let alpha = 128 + (state >> 40) as u8 % 128;
+                pixel[3] = alpha;
+                for channel in &mut pixel[..3] { *channel = (*channel as u32 * alpha as u32 / 255) as u8; }
+            }
+            let rec = pctx.targets.get(target).unwrap();
+            pctx.wgpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &rec.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        };
+        let image_id = 40_130 + index as u32;
+        set_transport_mode(0);
+        for seed in [0u32, 1, 1, 0, 2] {
+            upload(&pctx, seed);
+            let mut expected = vec![0u8; (width * height * 4) as usize];
+            assert_eq!(readback_rgba(&mut pctx, target, expected.as_mut_ptr(), expected.len() as u32, std::ptr::null_mut()), OK);
+            let (rc, writes) = capture_writes(|| emit_frame(&mut pctx, target, image_id));
+            assert_eq!(rc, OK);
+            let images = decode_transmitted_images(&writes.concat());
+            // Identical consecutive content is skipped, otherwise one image per emit.
+            assert!(images.len() <= 1);
+            if let Some(image) = images.first() {
+                assert!(image == &expected, "{path:?} seed {seed}: decoded stream differs from readback");
+            }
+        }
+        forget_image_frame(image_id);
+        target_destroy(&mut pctx, target);
+    }
+    force_animation_support(None);
+}

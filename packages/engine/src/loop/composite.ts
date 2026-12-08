@@ -304,14 +304,19 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     // Retention epoch: anything but a pure scroll since the traversal that
     // recorded retained data starts a new generation (and a full walk).
     const themeEpoch = getThemeEpoch()
-    const invalidated = layoutDirty
-      || needsGraphRebuild
+    const invalidatedByOther = needsGraphRebuild
       || mutationSeq !== book.mutationSeq
       || book.pendingInvalidate
       || themeEpoch !== book.themeEpoch
       || s.viewportWidth !== book.viewportWidth
       || s.viewportHeight !== book.viewportHeight
       || book.recordedEpoch !== book.epoch
+    // A frame whose only news is a layout change keeps the retained epoch: the
+    // traversal revalidates each retained child against Flexily instead (see
+    // pipeline-traverse, "Retained children under a layout change").
+    // `forceLayerRepaint` is already part of `layoutDirty`; it stays a full walk.
+    const layoutOnly = layoutDirty && !invalidatedByOther && !s.forceLayerRepaint
+    const invalidated = invalidatedByOther || (layoutDirty && !layoutOnly)
     if (invalidated) book.epoch++
     const reuseRetained = !invalidated && !book.elementAttach
     book.mutationSeq = mutationSeq
@@ -354,7 +359,7 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
       s.viewportWidth,
       s.viewportHeight,
       s.scrollOffsets,
-      { epoch: book.epoch, seq: book.seq, reuse: reuseRetained },
+      { epoch: book.epoch, seq: book.seq, reuse: reuseRetained, layoutChanged: layoutOnly },
     )
     if (!traversalResult.success) {
       book.recordedEpoch = -1

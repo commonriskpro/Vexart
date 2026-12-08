@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+use crate::kitty::band_zlib::BandHashes;
 
 thread_local! {
     // Next animation frame number for each live Kitty image id. A missing
@@ -98,13 +100,20 @@ pub fn animation_supported_from_env(vexart_kitty_animation: Option<&str>) -> boo
     vexart_kitty_animation == Some("1")
 }
 
-pub fn rgba_hash(rgba: &[u8]) -> u64 {
-    #[cfg(test)]
-    RGBA_HASH_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
-    xxh3_64(rgba)
+pub fn payload_hash(rgba: &[u8], width: u32, height: u32, col: i32, row: i32, z: i32) -> u64 {
+    payload_hash_banded(&BandHashes::scan(rgba, width), width, height, col, row, z)
 }
 
-pub fn payload_hash(rgba: &[u8], width: u32, height: u32, col: i32, row: i32, z: i32) -> u64 {
+/// The payload digest from already-computed band hashes: the one pixel scan a
+/// direct emit needs serves both this dedup digest and the band cache.
+pub fn payload_hash_banded(
+    bands: &BandHashes,
+    width: u32,
+    height: u32,
+    col: i32,
+    row: i32,
+    z: i32,
+) -> u64 {
     // Placement fields are hashed as one fixed-width record, seeded with the
     // pixel digest, so pixels and geometry both feed the full XXH3 avalanche.
     let mut placement = [0u8; 20];
@@ -113,7 +122,7 @@ pub fn payload_hash(rgba: &[u8], width: u32, height: u32, col: i32, row: i32, z:
     placement[8..12].copy_from_slice(&col.to_le_bytes());
     placement[12..16].copy_from_slice(&row.to_le_bytes());
     placement[16..20].copy_from_slice(&z.to_le_bytes());
-    xxh3_64_with_seed(&placement, rgba_hash(rgba))
+    xxh3_64_with_seed(&placement, bands.pixels_digest())
 }
 
 pub fn payload_unchanged(image_id: u32, digest: u64) -> bool {

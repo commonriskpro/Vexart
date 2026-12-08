@@ -28,7 +28,7 @@ import { resetActiveAnimations } from "./animation"
 import * as traverseModule from "./pipeline-traverse"
 
 // Namespace access so the file still loads against an engine without retention stats.
-const retentionStats = (traverseModule as unknown as { retentionStats: { skippedChildren: number } }).retentionStats
+const retentionStats = (traverseModule as unknown as { retentionStats: { skippedChildren: number; shiftedChildren: number } }).retentionStats
 
 const W = 400
 const H = 300
@@ -460,7 +460,7 @@ describe("scroll-only frames", () => {
     h.dispose()
   })
 
-  test("do not re-walk rows that stay culled, and walk everything again after a layout change", () => {
+  test("do not re-walk rows that stay culled, also across a layout change; walk everything again after a structural or prop change", () => {
     const rows = 120
     const h = scene(rows)
     const list = createScrollHandle("list")
@@ -472,7 +472,20 @@ describe("scroll-only frames", () => {
     // ~8 rows are visible (200px / ~30px); everything else is skipped untouched.
     expect(retentionStats.skippedChildren).toBeGreaterThan(rows - 20)
 
+    // A layout-only frame (a visible row grows): Flexily shifts the rows below
+    // without recomputing them, so they are still skipped, translated.
     setProp(h.env.rows[3], "height", 60, undefined)
+    h.env.loop.frame()
+    expect(retentionStats.skippedChildren).toBeGreaterThan(rows - 20)
+    expect(retentionStats.shiftedChildren).toBeGreaterThan(rows - 20)
+    list.scrollBy(-10)
+    h.env.loop.frame()
+    list.scrollBy(-10)
+    h.env.loop.frame()
+    expect(retentionStats.skippedChildren).toBeGreaterThan(rows - 20)
+
+    // A structural change starts a new generation.
+    addRow(h.env, h.env.list, rows, false)
     h.env.loop.frame()
     expect(retentionStats.skippedChildren).toBe(0)
     list.scrollBy(-10)

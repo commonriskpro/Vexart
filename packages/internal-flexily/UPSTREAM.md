@@ -102,4 +102,12 @@ esta tarea.
     porcentajes, min/max, basis, margenes auto, hijos absolutos/ocultos, fracciones, RTL; cubre tambien el caso
     "contenedor raiz de tamano auto". Probado por mutacion (ver abajo en el informe): romper el desplazamiento, el
     gate de flex, el de align-content, la integridad o la suma `usedMain` hace fallar el test.
+- `src/layout-zero.ts` (`computeLayout`, `layoutNode`) + `src/node-zero.ts` + `src/node-zero-tree.ts`: **sello de pase de
+  layout** `Node._calcGen` (lectura `getCalcGen()`; `types/node-zero.d.ts` a mano). `computeLayout` incrementa un contador de
+  modulo (`calcGenCounter`, estrictamente creciente, tambien en pases reentrantes desde `measureFunc`) y `layoutNode` copia su
+  valor en el nodo cada vez que lo RECALCULA: despues del golpe de huella (no en el golpe) y en la salida `display:none`.
+  Un desplazamiento rigido por un padre (`shiftSiblings` del pase incremental) no lo toca. Invariante que consume el motor:
+  un nodo con el mismo sello que cuando se registro no se recalculo, asi que su subarbol es identico en relativo a el, y solo
+  puede haber cambiado su colocacion propia. `resetNode` lo pone a 0. Todo sitio nuevo que recalcule un nodo fuera de
+  `layoutNode` debe sellarlo tambien. Sin cambio de resultados de layout (solo escribe un campo).
 Estos son los puntos a re-aplicar tras actualizar upstream.

@@ -24,15 +24,17 @@ pub mod frame_cache;
 #[path = "direct_transport.rs"]
 pub mod direct_transport;
 
-pub use direct_transport::{emit_direct_inner, emit_direct_rgba_at, write_transport};
+pub use direct_transport::{
+    emit_direct_inner, emit_direct_rgba_at, emit_direct_rgba_at_with_stats, write_transport,
+};
 pub use frame_cache::{
     animation_supported, animation_supported_from_env, clear_frame_caches, forget_image_frame,
     forget_payload, image_frame, image_geometry, needs_full_transmit, next_animation_frame, payload_hash,
-    payload_unchanged, record_image_frame, record_image_geometry, record_payload, rgba_hash,
+    payload_unchanged, record_image_frame, record_image_geometry, record_payload,
 };
 
 #[cfg(test)]
-pub use direct_transport::FORCE_WRITE_FAILURE;
+pub use direct_transport::{CAPTURED_WRITES, FORCE_WRITE_FAILURE};
 #[cfg(test)]
 pub use frame_cache::{FORCE_ANIMATION_SUPPORT, RGBA_HASH_SCANS};
 
@@ -48,6 +50,19 @@ struct ShmTransferStats {
     raw_bytes: u64,
     payload_bytes: u64,
     compressed: bool,
+}
+
+impl From<direct_transport::DirectEmitStats> for ShmTransferStats {
+    fn from(direct: direct_transport::DirectEmitStats) -> Self {
+        Self {
+            compress_us: direct.compress_us,
+            shm_prepare_us: 0,
+            write_us: direct.write_us,
+            raw_bytes: direct.raw_bytes,
+            payload_bytes: direct.payload_bytes,
+            compressed: direct.compressed,
+        }
+    }
 }
 
 fn shm_compression_enabled() -> bool {
@@ -128,6 +143,7 @@ pub fn set_transport_mode(mode: u32) -> i32 {
 pub fn cleanup_shm_on_shutdown() {
     crate::kitty::shm::cleanup_all_shm_handles();
     clear_frame_caches();
+    crate::kitty::band_zlib::shutdown();
 }
 
 /// Emit a complete frame to the terminal using the active transport mode.
@@ -260,13 +276,14 @@ where
 
     let device_ptr: *const wgpu::Device = &pctx.wgpu.device;
     let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue;
-    let pipeline_ptr: *const wgpu::ComputePipeline = &pctx.wgpu.pipelines.unpremultiply_pack;
-    let bgl_ptr: *const wgpu::BindGroupLayout = &pctx.wgpu.pipelines.unpremultiply_bgl;
+    let pipeline_ptr: *const wgpu::ComputePipeline = pctx.wgpu.pipelines.unpremultiply_pack();
+    let bgl_ptr: *const wgpu::BindGroupLayout = pctx.wgpu.pipelines.unpremultiply_bgl();
 
+    let path = pctx.wgpu.readback_path;
     let rec = pctx.targets.get_mut(target)?;
     let slot = rec.advance_staging_slot();
     let (storage_buf, staging_buf, bind_group) =
-        rec.ensure_readback_buffers(unsafe { &*device_ptr }, unsafe { &*bgl_ptr })?;
+        rec.ensure_readback_buffers(unsafe { &*device_ptr }, unsafe { &*bgl_ptr }, path)?;
     let storage_ptr: *const wgpu::Buffer = storage_buf;
     let staging_ptr: *const wgpu::Buffer = staging_buf;
     let bg_ptr: *const wgpu::BindGroup = bind_group;
@@ -281,6 +298,7 @@ where
             &*bg_ptr,
             &*storage_ptr,
             &*staging_ptr,
+            path,
             width,
             height,
         )?
@@ -415,10 +433,10 @@ unsafe fn emit_frame_with_owner(
         let t_enc = Instant::now();
         let result = match mode {
             2 => emit_shm_rgba_with_owner(rgba, width, height, image_id, 0, 0, 0, owner),
-            _ => (
-                emit_direct_inner(rgba, width, height, image_id),
-                ShmTransferStats::default(),
-            ),
+            _ => {
+                let (rc, direct) = emit_direct_rgba_at_with_stats(rgba, width, height, image_id, 0, 0, 0);
+                (rc, ShmTransferStats::from(direct))
+            }
         };
         encode_us = t_enc.elapsed().as_micros() as u64;
         result
@@ -430,7 +448,9 @@ unsafe fn emit_frame_with_owner(
             return ERR_KITTY_TRANSPORT;
         }
     };
-    let write_us = 0u64; // write is included in encode_us for now
+    // The direct path reports its own write time (inside `encode_us`, which spans
+    // hash, compress and write); SHM fills it through `write_transfer_stats`.
+    let write_us = transfer.write_us;
     let total_us = t0.elapsed().as_micros() as u64;
     let kitty_bytes = pixel_count as u64; // approximation
 

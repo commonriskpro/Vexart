@@ -760,29 +760,29 @@ fn pipeline_for_kind<'a>(
 ) -> &'a wgpu::RenderPipeline {
     match kind {
         // Slice 5a — ported pipelines
-        0 => &reg.shape_rect,
-        1 => &reg.shape_rect,
-        2 => &reg.shape_rect_corners,
-        3 => &reg.circle,
-        4 => &reg.polygon,
-        5 => &reg.bezier,
-        6 => &reg.glow,
-        9 => &reg.image,
-        10 => &reg.image_transform,
-        12 => &reg.gradient_linear,
-        13 => &reg.gradient_radial,
+        0 => &reg.shape_rect(),
+        1 => &reg.shape_rect(),
+        2 => &reg.shape_rect_corners(),
+        3 => &reg.circle(),
+        4 => &reg.polygon(),
+        5 => &reg.bezier(),
+        6 => &reg.glow(),
+        9 => &reg.image(),
+        10 => &reg.image_transform(),
+        12 => &reg.gradient_linear(),
+        13 => &reg.gradient_radial(),
         // Slice 5b — NEW GPU pipelines (DEC-012)
-        14 => &reg.gradient_conic,
-        15 => &reg.backdrop_blur,
-        16 => &reg.backdrop_filter,
-        17 => &reg.image_mask,
+        14 => &reg.gradient_conic(),
+        15 => &reg.backdrop_blur(),
+        16 => &reg.backdrop_filter(),
+        17 => &reg.image_mask(),
         // Phase 2b Slice 4 — MSDF glyph pipeline
-        18 => &reg.glyph,
+        18 => &reg.glyph(),
         // Phase 4+ — analytic box-shadow pipeline
-        20 => &reg.shadow,
-        21 => &reg.shape_rect,
-        22 => &reg.shape_rect_emul,
-        _ => &reg.shape_rect,
+        20 => &reg.shadow(),
+        21 => &reg.shape_rect(),
+        22 => &reg.shape_rect_emul(),
+        _ => &reg.shape_rect(),
     }
 }
 

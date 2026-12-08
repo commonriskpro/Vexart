@@ -114,7 +114,7 @@ pub fn copy_region_to_image(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_unpremultiply);
+        pass.set_pipeline(&pctx.wgpu.pipelines.image_unpremultiply());
         pass.set_vertex_buffer(
             0,
             pctx.vertex_buffer
@@ -181,6 +181,7 @@ pub fn readback_rgba(
         return ERR_INVALID_ARG;
     }
 
+    let path = pctx.wgpu.readback_path;
     let rec = match pctx.targets.get_mut(target) {
         Some(r) => r,
         None => return ERR_INVALID_HANDLE,
@@ -204,7 +205,7 @@ pub fn readback_rgba(
     let h = rec.height;
     rec.advance_staging_slot();
     let (storage_buf, staging_buf, bind_group) = match rec
-        .ensure_readback_buffers(&pctx.wgpu.device, &pctx.wgpu.pipelines.unpremultiply_bgl)
+        .ensure_readback_buffers(&pctx.wgpu.device, &pctx.wgpu.pipelines.unpremultiply_bgl(), path)
     {
         Some(bufs) => bufs,
         None => return ERR_INVALID_ARG,
@@ -212,7 +213,7 @@ pub fn readback_rgba(
     let storage_ptr: *const wgpu::Buffer = storage_buf;
     let readback_ptr: *const wgpu::Buffer = staging_buf;
     let bg_ptr: *const wgpu::BindGroup = bind_group;
-    let pipeline_ptr: *const wgpu::ComputePipeline = &pctx.wgpu.pipelines.unpremultiply_pack;
+    let pipeline_ptr: *const wgpu::ComputePipeline = pctx.wgpu.pipelines.unpremultiply_pack();
 
     // SAFETY: storage_ptr, readback_ptr, bg_ptr point into the TargetRecord in pctx.targets,
     // which is a stable heap allocation. pipeline_ptr points into pctx.wgpu.pipelines.
@@ -224,6 +225,7 @@ pub fn readback_rgba(
         unsafe { &*bg_ptr },
         unsafe { &*storage_ptr },
         unsafe { &*readback_ptr },
+        path,
         w,
         h,
         dst,
@@ -311,8 +313,8 @@ pub fn readback_region_rgba(
         unsafe { &mut *pool },
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         // SAFETY: view_ptr points to rec.view in pctx.targets; device/queue/pool are disjoint fields.
         unsafe { &*view_ptr },
         tw,

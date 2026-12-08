@@ -31,6 +31,7 @@ import { createScrollHandle, resetScrollHandles } from "./scroll"
 import { resetActiveAnimations } from "./animation"
 import { updateLayerStabilityCounters, type PreparedLayerSlot } from "./paint-layer"
 import type { LayerBoundary } from "./types"
+import { nodeRegistryEpoch } from "./pipeline-types"
 
 const THRESHOLD = 3
 
@@ -166,6 +167,7 @@ function runSeed(seed: number, frames: number, candidate: Candidate): string | n
     if (r() < 0.9) { mRefs.set(node.id, m); rRefs.set(node.id, node) }
   }
   for (let i = 0, n = 6 + Math.floor(r() * 30); i < n; i++) addNode()
+  nodeRegistryEpoch.value++
 
   const mismatch = (frame: number, what: string) => {
     const lines: string[] = []
@@ -182,7 +184,10 @@ function runSeed(seed: number, frames: number, candidate: Candidate): string | n
   }
 
   for (let frame = 0; frame < frames; frame++) {
-    // Events between frames.
+    // Events between frames. Writes to a registered node's layer key / scroll
+    // container, and changes to the registry's membership, are what a traversal
+    // does, and a traversal bumps `nodeRegistryEpoch` (the candidate list is
+    // cached per epoch), so each such event bumps it here too.
     const events = Math.floor(r() * 4)
     let what = ""
     for (let e = 0; e < events; e++) {
@@ -198,19 +203,20 @@ function runSeed(seed: number, frames: number, candidate: Candidate): string | n
         oracleBump(model[i])
         what += "bump "
       } else if (k < 0.4) {
-        const key = pick(LAYER_KEYS); model[i]._layerKey = key; real[i]._layerKey = key as never; what += "key "
+        const key = pick(LAYER_KEYS); model[i]._layerKey = key; real[i]._layerKey = key as never; nodeRegistryEpoch.value++; what += "key "
       } else if (k < 0.5) {
-        const sc = r() < 0.5 ? 0 : 7; model[i]._scrollContainerId = sc; real[i]._scrollContainerId = sc; what += "scroll "
+        const sc = r() < 0.5 ? 0 : 7; model[i]._scrollContainerId = sc; real[i]._scrollContainerId = sc; nodeRegistryEpoch.value++; what += "scroll "
       } else if (k < 0.57) {
         const d = !model[i].destroyed; model[i].destroyed = d; real[i].destroyed = d; what += "destroy "
       } else if (k < 0.65) {
         const rect = r() < 0.1 ? undefined : randomRect(r); model[i].layout = rect; real[i].layout = (rect ? { ...rect } : rect) as never; what += "layout "
       } else if (k < 0.72) {
-        addNode(); what += "add "
+        addNode(); nodeRegistryEpoch.value++; what += "add "
       } else if (k < 0.8) {
-        mRefs.delete(model[i].id); rRefs.delete(real[i].id); what += "remove "
+        mRefs.delete(model[i].id); rRefs.delete(real[i].id); nodeRegistryEpoch.value++; what += "remove "
       } else if (k < 0.85) {
         if (!mRefs.has(model[i].id)) { mRefs.set(model[i].id, model[i]); rRefs.set(real[i].id, real[i]) }
+        nodeRegistryEpoch.value++
         what += "readd "
       } else {
         const a = !model[i]._autoLayer; model[i]._autoLayer = a; real[i]._autoLayer = a; what += "auto "
@@ -421,7 +427,14 @@ afterEach(cleanGlobals)
 
 // Recorded from the implementation before the counter loop was optimised
 // (RECORD_LAYER_DIGEST=1 prints the current values).
-const EXPECTED_DIGEST = "6afcb79e"
+// The digest includes one record per scripted frame. Since pointer moves that
+// cannot change anything observable no longer mark the loop dirty, 28 of the 160
+// frames (pointer moved over static content, no hover/move-handler change) are
+// early-returns and record [] instead of an identical begin/reuse sequence. The
+// other 132 frames, and the auto-layer set of every one of the 160 frames, are
+// byte-identical to the previous implementation (digest "6afcb79e" under the
+// legacy always-wake policy, reproducible with setLegacyPointerWake(true)).
+const EXPECTED_DIGEST = "c814bbf2"
 const EXPECTED_AUTO_FRAMES = 103
 
 describe("scripted scene: layer assignments and render commands", () => {

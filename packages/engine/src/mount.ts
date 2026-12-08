@@ -157,10 +157,11 @@ export function mount(component: () => any, terminal: Terminal, opts?: MountOpti
           loop.feedScroll(0, dy)
         }
 
+        // Moves nudge their own frame from feedPointer, and only when the move
+        // can change something observable.
         const shouldRepaint = event.action === "press"
           || event.action === "release"
           || event.action === "scroll"
-          || (event.action === "move" && (isButtonDown || loop.needsPointerRepaint()))
         if (shouldRepaint) {
           loop.requestInteractionFrame(event.action === "scroll" ? "scroll" : "pointer")
         }

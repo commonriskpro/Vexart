@@ -203,6 +203,32 @@ fn test_target_scissor_lifecycle() {
     assert_eq!(rc, OK);
 }
 
+/// Destroyed targets return their texture to the pool keyed by size; once the viewport changes
+/// those sizes are dead, and `vexart_composite_pool_clear` must release them all.
+#[test]
+fn test_pool_clear_releases_textures_of_superseded_viewport() {
+    let _lock = lock_or_recover(&TEST_LOCK);
+    let mut targets = [0u64; 3];
+    for (i, target) in targets.iter_mut().enumerate() {
+        let rc = unsafe { vexart_composite_target_create(1, 800 + i as u32, 600, target) };
+        assert_eq!(rc, OK);
+    }
+    for target in targets {
+        assert_eq!(vexart_composite_target_destroy(1, target), OK);
+    }
+    {
+        let guard = lock_or_recover(&SHARED_PAINT);
+        let pool = &guard.as_ref().unwrap().texture_pool;
+        assert!(pool.available_count() >= 3);
+        assert!(pool.total_bytes >= 3 * 800 * 600 * 4);
+    }
+    assert_eq!(vexart_composite_pool_clear(1), OK);
+    let guard = lock_or_recover(&SHARED_PAINT);
+    let pool = &guard.as_ref().unwrap().texture_pool;
+    assert_eq!(pool.available_count(), 0);
+    assert_eq!(pool.total_bytes, 0);
+}
+
 #[test]
 fn test_allocation_exceeding_budget_warns_and_succeeds() {
     let _lock = lock_or_recover(&TEST_LOCK);

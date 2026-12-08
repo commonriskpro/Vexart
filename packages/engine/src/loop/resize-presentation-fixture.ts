@@ -102,14 +102,19 @@ async function main() {
 
   fixture.emitResize(320, 180)
   recordRoot("grow")
+  await Promise.resolve() // the resize frame runs in a microtask, after all subscribers
 
   setProp(box, "backgroundColor", 0x669933ff)
   markDirty()
   loop.frame()
   recordRoot("grow-update")
 
+  // Resize events reach the loop one per turn in production; the loop coalesces
+  // events delivered inside the same turn, so yield before the next one.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
   fixture.emitResize(120, 80)
   recordRoot("shrink")
+  await Promise.resolve()
 
   setProp(box, "backgroundColor", 0x993366ff)
   markDirty()

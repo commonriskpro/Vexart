@@ -53,7 +53,7 @@ fn full_callback_and_region_readback_should_return_straight_alpha() {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("test-bg"),
-        layout: &ctx.pipelines.unpremultiply_bgl,
+        layout: &ctx.pipelines.unpremultiply_bgl(),
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 1, resource: storage.as_entire_binding() },
@@ -61,17 +61,17 @@ fn full_callback_and_region_readback_should_return_straight_alpha() {
         ],
     });
     let mut full = vec![0; 256];
-    assert_eq!(readback_full(&ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack,
-        &bind_group, &storage, &readback, 64, 1, full.as_mut_ptr(), 256), 256);
+    assert_eq!(readback_full(&ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
+        &bind_group, &storage, &readback, ReadbackPath::Staged, 64, 1, full.as_mut_ptr(), 256), 256);
     assert_eq!(full, [255, 128, 0, 128].repeat(64));
-    let callback = readback_full_with(&ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack,
-        &bind_group, &storage, &readback, 64, 1, |bytes| bytes.to_vec());
+    let callback = readback_full_with(&ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
+        &bind_group, &storage, &readback, ReadbackPath::Staged, 64, 1, |bytes| bytes.to_vec());
     assert_eq!(callback, Some(full));
     let mut pool = RegionalReadbackPool::new(&ctx.device, 1024 * 1024);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut region = [0; 4];
-    assert_eq!(readback_region(&mut pool, &ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack,
-        &ctx.pipelines.unpremultiply_bgl, &view, 64, 1, 3, 0, 1, 1,
+    assert_eq!(readback_region(&mut pool, &ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
+        &ctx.pipelines.unpremultiply_bgl(), &view, 64, 1, 3, 0, 1, 1,
         region.as_mut_ptr(), 4), 4);
     assert_eq!(region, [255, 128, 0, 128]);
 }
@@ -255,8 +255,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &pctx.target_view,
         u32::MAX,
         u32::MAX,
@@ -274,8 +274,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &pctx.target_view,
         1 << 30,
         1,
@@ -294,8 +294,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &pctx.target_view,
         w_padded_overflow,
         1,
@@ -323,8 +323,8 @@ fn readback_region_should_return_zero_when_buffer_too_small_or_null() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &pctx.target_view,
         64,
         64,
@@ -342,8 +342,8 @@ fn readback_region_should_return_zero_when_buffer_too_small_or_null() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &pctx.target_view,
         64,
         64,
@@ -389,8 +389,8 @@ fn readback_region_gpu_unpremultiply_accurate() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
-        &pctx.wgpu.pipelines.unpremultiply_bgl,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
+        &pctx.wgpu.pipelines.unpremultiply_bgl(),
         &view,
         width,
         height,
@@ -491,7 +491,7 @@ fn test_async_double_buffered_submit_and_consume() {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = pctx.wgpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("test-async-bg"),
-        layout: &pctx.wgpu.pipelines.unpremultiply_bgl,
+        layout: &pctx.wgpu.pipelines.unpremultiply_bgl(),
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 1, resource: storage.as_entire_binding() },
@@ -502,10 +502,11 @@ fn test_async_double_buffered_submit_and_consume() {
     let rx = submit_readback_gpu_pass(
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack,
+        &pctx.wgpu.pipelines.unpremultiply_pack(),
         &bind_group,
         &storage,
         &staging,
+        ReadbackPath::Staged,
         width,
         height,
     )
@@ -600,7 +601,7 @@ fn gpu_fixture(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("readback-test-bind-group"),
-        layout: &ctx.pipelines.unpremultiply_bgl,
+        layout: &ctx.pipelines.unpremultiply_bgl(),
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -630,10 +631,11 @@ fn test_callback_matches_reference_for_aligned_rows() {
         readback_full(
             &ctx.device,
             &ctx.queue,
-            &ctx.pipelines.unpremultiply_pack,
+            &ctx.pipelines.unpremultiply_pack(),
             &bind_group,
             &storage,
             &readback,
+            ReadbackPath::Staged,
             width,
             height,
             expected.as_mut_ptr(),
@@ -646,10 +648,11 @@ fn test_callback_matches_reference_for_aligned_rows() {
     let result = readback_full_with(
         &ctx.device,
         &ctx.queue,
-        &ctx.pipelines.unpremultiply_pack,
+        &ctx.pipelines.unpremultiply_pack(),
         &bind_group,
         &storage,
         &readback,
+        ReadbackPath::Staged,
         width,
         height,
         |bytes| {
@@ -673,10 +676,11 @@ fn test_callback_matches_reference_for_padded_rows() {
         readback_full(
             &ctx.device,
             &ctx.queue,
-            &ctx.pipelines.unpremultiply_pack,
+            &ctx.pipelines.unpremultiply_pack(),
             &bind_group,
             &storage,
             &readback,
+            ReadbackPath::Staged,
             width,
             height,
             expected.as_mut_ptr(),
@@ -689,10 +693,11 @@ fn test_callback_matches_reference_for_padded_rows() {
     let result = readback_full_with(
         &ctx.device,
         &ctx.queue,
-        &ctx.pipelines.unpremultiply_pack,
+        &ctx.pipelines.unpremultiply_pack(),
         &bind_group,
         &storage,
         &readback,
+        ReadbackPath::Staged,
         width,
         height,
         |bytes| {
@@ -714,10 +719,11 @@ fn test_callback_error_and_panic_release_mapping() {
     let callback_error = readback_full_with(
         &ctx.device,
         &ctx.queue,
-        &ctx.pipelines.unpremultiply_pack,
+        &ctx.pipelines.unpremultiply_pack(),
         &bind_group,
         &storage,
         &readback,
+        ReadbackPath::Staged,
         width,
         height,
         |_| Err::<(), _>("callback failed"),
@@ -728,10 +734,11 @@ fn test_callback_error_and_panic_release_mapping() {
         readback_full_with(
             &ctx.device,
             &ctx.queue,
-            &ctx.pipelines.unpremultiply_pack,
+            &ctx.pipelines.unpremultiply_pack(),
             &bind_group,
             &storage,
             &readback,
+            ReadbackPath::Staged,
             width,
             height,
             |_| -> () { panic!("callback panicked") },
@@ -744,10 +751,11 @@ fn test_callback_error_and_panic_release_mapping() {
         readback_full(
             &ctx.device,
             &ctx.queue,
-            &ctx.pipelines.unpremultiply_pack,
+            &ctx.pipelines.unpremultiply_pack(),
             &bind_group,
             &storage,
             &readback,
+            ReadbackPath::Staged,
             width,
             height,
             output.as_mut_ptr(),
@@ -756,4 +764,132 @@ fn test_callback_error_and_panic_release_mapping() {
         output.len() as u32
     );
     assert_eq!(output, source);
+}
+
+// ─── Readback path selection and equivalence ───────────────────────────────
+
+#[test]
+fn readback_path_follows_adapter_feature() {
+    assert_eq!(ReadbackPath::for_features(wgpu::Features::empty()), ReadbackPath::Staged);
+    assert_eq!(
+        ReadbackPath::for_features(wgpu::Features::PIPELINE_CACHE),
+        ReadbackPath::Staged
+    );
+    assert_eq!(
+        ReadbackPath::for_features(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::PIPELINE_CACHE),
+        ReadbackPath::Mappable
+    );
+    assert!(ReadbackPath::Staged.required_features().is_empty());
+    assert_eq!(
+        ReadbackPath::Mappable.required_features(),
+        wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+    );
+    assert!(ReadbackPath::Staged.storage_usage().contains(wgpu::BufferUsages::COPY_SRC));
+    assert!(!ReadbackPath::Staged.storage_usage().contains(wgpu::BufferUsages::MAP_READ));
+    assert!(ReadbackPath::Mappable.storage_usage().contains(wgpu::BufferUsages::MAP_READ));
+    assert!(!ReadbackPath::Mappable.storage_usage().contains(wgpu::BufferUsages::COPY_SRC));
+}
+
+fn noise(state: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 24) as u8
+        })
+        .collect()
+}
+
+/// Read `pixels` back from a fresh target through `readback_rgba` on `path`.
+/// Each readback path owns its own targets (a target's path never changes).
+fn read_back_on(
+    pctx: &mut crate::paint::PaintContext,
+    path: ReadbackPath,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    repeats: usize,
+) -> Vec<Vec<u8>> {
+    use crate::composite::{readback_rgba, target_create, target_destroy};
+    pctx.wgpu.force_readback_path(path);
+    let mut handle = 0u64;
+    assert_eq!(target_create(pctx, width, height, &mut handle), crate::ffi::panic::OK);
+    {
+        let rec = pctx.targets.get(handle).unwrap();
+        pctx.wgpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &rec.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
+    let outputs = (0..repeats)
+        .map(|_| {
+            let mut dst = vec![0xA5u8; pixels.len()];
+            let rc = readback_rgba(pctx, handle, dst.as_mut_ptr(), dst.len() as u32, std::ptr::null_mut());
+            assert_eq!(rc, crate::ffi::panic::OK);
+            dst
+        })
+        .collect::<Vec<_>>();
+    let rec = pctx.targets.get(handle).unwrap();
+    assert_eq!(rec.readback_path, Some(path));
+    match path {
+        ReadbackPath::Staged => assert!(rec.staging_buffers.iter().all(Option::is_some)),
+        ReadbackPath::Mappable => {
+            assert!(rec.staging_buffers.iter().all(Option::is_none), "mappable path allocates no staging buffers");
+            let usage = rec.storage_buffer.as_ref().unwrap().usage();
+            assert!(usage.contains(wgpu::BufferUsages::MAP_READ));
+        }
+    }
+    assert!(!rec.staging_mapped[0] && !rec.staging_mapped[1]);
+    target_destroy(pctx, handle);
+    outputs
+}
+
+#[test]
+fn mappable_and_staged_readback_return_identical_bytes() {
+    let mut pctx = crate::paint::PaintContext::new();
+    let supported = pctx.wgpu.readback_path == ReadbackPath::Mappable;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut compared = 0;
+    // Sizes cover 1x1, rows not multiple of 64 bytes / 16 px workgroups, and wide/short frames.
+    for (width, height) in [(1u32, 1u32), (7, 5), (64, 33), (257, 129), (1000, 3), (3, 300)] {
+        let pixels = noise(&mut state, (width * height * 4) as usize);
+        let staged = read_back_on(&mut pctx, ReadbackPath::Staged, &pixels, width, height, 3);
+        // Ping-pong slots: repeated readbacks of one target agree.
+        assert!(staged.iter().all(|frame| frame == &staged[0]));
+        if !supported {
+            continue;
+        }
+        let mappable = read_back_on(&mut pctx, ReadbackPath::Mappable, &pixels, width, height, 3);
+        assert_eq!(mappable, staged, "{width}x{height}: mappable readback differs from staged");
+        compared += 1;
+    }
+    if supported {
+        assert_eq!(compared, 6);
+    } else {
+        eprintln!("adapter lacks MAPPABLE_PRIMARY_BUFFERS: only the staged path was exercised");
+    }
+}
+
+#[test]
+fn readback_path_defaults_to_the_adapter_capability() {
+    let pctx = crate::paint::PaintContext::new();
+    let features = pctx.wgpu.device.features();
+    // The device was created with exactly the features its path requires.
+    assert!(features.contains(pctx.wgpu.readback_path.required_features()));
+    assert_eq!(
+        pctx.wgpu.readback_path == ReadbackPath::Mappable,
+        features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+    );
 }

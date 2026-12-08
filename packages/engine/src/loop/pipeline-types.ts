@@ -12,6 +12,17 @@ import type { RenderGraphOp } from "../ffi/render-graph"
 export type { TGENode } from "../ffi/node-types"
 export type { RenderGraphOp } from "../ffi/render-graph"
 
+// ── 0. Node registry epoch ─────────────────────────────────────────────────
+
+/**
+ * Generation of the traversal-owned node registry. `nodeRefById` membership and
+ * the per-node `_layerKey` / `_scrollContainerId` stamps are written only by
+ * `traverseFrame` (and cleared by `resetWalkAccumulators` just before it), and
+ * every such writer bumps this counter first. A consumer may therefore cache
+ * anything derived from those fields for as long as the value is unchanged.
+ */
+export const nodeRegistryEpoch = { value: 0 }
+
 // ── 1. Frame Snapshot (Atomicity) ──────────────────────────────────────────
 
 /**

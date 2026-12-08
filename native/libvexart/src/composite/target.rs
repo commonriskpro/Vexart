@@ -3,6 +3,8 @@
 // Phase 2b Slice 1, task 1.1. Per design decision: "Target registry lives inside SHARED_PAINT".
 
 use std::collections::HashMap;
+
+use super::readback::ReadbackPath;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Holds one offscreen GPU target: texture + view + MAP_READ readback buffer.
@@ -17,6 +19,9 @@ pub struct TargetRecord {
     pub staging_index: usize,
     /// State tracking whether each staging slot is currently in the Mapped state.
     pub staging_mapped: [bool; 2],
+    /// Readback path the readback buffers were allocated for; `None` until
+    /// `ensure_readback_buffers` runs. Fixed for the record's lifetime.
+    pub readback_path: Option<ReadbackPath>,
     /// Pending async mapping receivers for double-buffered readback slots.
     pub staging_rx: [Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>; 2],
     /// Whether pipelined presentation is active for this target.
@@ -73,6 +78,7 @@ impl TargetRecord {
             staging_buffers: [readback_buffer, None],
             staging_index: 0,
             staging_mapped: [false; 2],
+            readback_path: None,
             staging_rx: [None, None],
             is_pipelined: false,
             uniform_buffer: None,
@@ -134,7 +140,12 @@ impl TargetRecord {
         if slot < 2 {
             self.staging_rx[slot] = None;
             if self.staging_mapped[slot] {
-                if let Some(buf) = &self.staging_buffers[slot] {
+                // Mappable path: no staging buffers exist, the mapped one is storage.
+                let mapped = match self.readback_path {
+                    Some(ReadbackPath::Mappable) => self.storage_buffer.as_ref(),
+                    _ => self.staging_buffers[slot].as_ref(),
+                };
+                if let Some(buf) = mapped {
                     buf.unmap();
                 }
                 self.staging_mapped[slot] = false;
@@ -207,13 +218,22 @@ impl TargetRecord {
         self.sample_bind_group.as_ref().unwrap()
     }
 
-    /// Lazily allocate the storage buffer, double-buffered MAP_READ staging buffers,
-    /// uniform buffer, and compute bind group on first readback call.
+    /// Lazily allocate the storage buffer, uniform buffer and compute bind group on
+    /// first readback call, plus the double-buffered MAP_READ staging buffers on the
+    /// `Staged` path. Returns `(storage, mapped, bind_group)`: `mapped` is the buffer
+    /// to map for this readback (`ReadbackPath::mapped_buffer`): the current staging
+    /// slot when staged, the storage buffer itself when mappable.
     pub fn ensure_readback_buffers(
         &mut self,
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
+        path: ReadbackPath,
     ) -> Option<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::BindGroup)> {
+        debug_assert!(
+            self.readback_path.is_none_or(|existing| existing == path),
+            "a target's readback path never changes"
+        );
+        self.readback_path = Some(path);
         let size = (self.width as u64)
             .checked_mul(self.height as u64)?
             .checked_mul(4)?;
@@ -222,25 +242,27 @@ impl TargetRecord {
             let storage_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vexart-unpremultiply-storage-buffer"),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: path.storage_usage(),
                 mapped_at_creation: false,
             });
             self.storage_buffer = Some(storage_buffer);
         }
 
-        for i in 0..2 {
-            if self.staging_buffers[i].is_none() {
-                let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(if i == 0 {
-                        "vexart-readback-staging-buffer-0"
-                    } else {
-                        "vexart-readback-staging-buffer-1"
-                    }),
-                    size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.staging_buffers[i] = Some(staging_buffer);
+        if path == ReadbackPath::Staged {
+            for i in 0..2 {
+                if self.staging_buffers[i].is_none() {
+                    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(if i == 0 {
+                            "vexart-readback-staging-buffer-0"
+                        } else {
+                            "vexart-readback-staging-buffer-1"
+                        }),
+                        size,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.staging_buffers[i] = Some(staging_buffer);
+                }
             }
         }
 
@@ -280,11 +302,9 @@ impl TargetRecord {
         }
 
         self.unmap_staging(self.staging_index);
-        Some((
-            self.storage_buffer.as_ref().unwrap(),
-            self.staging_buffers[self.staging_index].as_ref().unwrap(),
-            self.compute_bind_group.as_ref().unwrap(),
-        ))
+        let storage = self.storage_buffer.as_ref().unwrap();
+        let mapped = path.mapped_buffer(storage, self.staging_buffers[self.staging_index].as_ref())?;
+        Some((storage, mapped, self.compute_bind_group.as_ref().unwrap()))
     }
 
     pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {

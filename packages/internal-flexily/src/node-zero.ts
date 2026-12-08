@@ -175,6 +175,8 @@ export class Node extends NodeStyle {
   // Dirty flags
   _isDirty = true
   _hasNewLayout = false
+  /** Id of the last layout pass that recomputed this node (0: never). Not touched by sibling shifts. */
+  _calcGen = 0
   /**
    * True while a change was made to THIS node (style, measure, structure) since
    * its last layout pass, as opposed to being dirty only because a descendant
@@ -583,6 +585,11 @@ export class Node extends NodeStyle {
   /** Get the computed left position after layout. */
   getComputedLeft(): number {
     return this._layout.left
+  }
+
+  /** Id of the layout pass that last recomputed this node (a rigid shift by a parent does not change it). */
+  getCalcGen(): number {
+    return this._calcGen
   }
 
   /** Get the computed top position after layout. */

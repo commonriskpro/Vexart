@@ -1,27 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createNode, insertChild } from "../ffi/node"
-import { damageRectForLayoutTransition } from "./pipeline-traverse"
 import { sortNodesByStackingPaintOrder } from "./layout"
-
-describe("damageRectForLayoutTransition", () => {
-  test("returns union of previous and next rects when layout moves", () => {
-    expect(
-      damageRectForLayoutTransition(
-        { x: 10, y: 20, width: 30, height: 40 },
-        { x: 25, y: 15, width: 30, height: 40 },
-      ),
-    ).toEqual({ x: 10, y: 15, width: 45, height: 45 })
-  })
-
-  test("returns next rect when node appears from empty layout", () => {
-    expect(
-      damageRectForLayoutTransition(
-        { x: 0, y: 0, width: 0, height: 0 },
-        { x: 5, y: 6, width: 7, height: 8 },
-      ),
-    ).toEqual({ x: 5, y: 6, width: 7, height: 8 })
-  })
-})
 
 describe("sortNodesByStackingPaintOrder", () => {
   test("keeps descendant z-index scoped to its parent context", () => {

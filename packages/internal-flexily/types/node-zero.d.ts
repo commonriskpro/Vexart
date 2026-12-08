@@ -57,6 +57,8 @@ export declare class Node extends NodeStyle {
     _flex: FlexInfo;
     _isDirty: boolean;
     _hasNewLayout: boolean;
+    /** Id of the last layout pass that recomputed this node (0: never). Not touched by sibling shifts. */
+    _calcGen: number;
     _selfDirty: boolean;
     _dirtyKids: Node[];
     _dirtyKidCount: number;
@@ -131,6 +133,8 @@ export declare class Node extends NodeStyle {
     calculateLayout(width?: number, height?: number, direction?: number): void | GridCalculateResult;
     /** Get the computed left position after layout. */
     getComputedLeft(): number;
+    /** Id of the layout pass that last recomputed this node (a rigid shift by a parent does not change it). */
+    getCalcGen(): number;
     /** Get the computed top position after layout. */
     getComputedTop(): number;
     /** Get the computed width after layout. */

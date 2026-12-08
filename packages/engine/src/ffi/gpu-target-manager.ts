@@ -21,6 +21,7 @@ import {
   type GpuRasterImage,
   vexartCompositeTargetCreate,
   vexartCompositeTargetDestroy,
+  vexartCompositePoolClear,
   vexartCompositeTargetBeginLayer,
   vexartCompositeTargetEndLayer,
   vexartCompositeRenderImageLayer,
@@ -166,6 +167,8 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
   let finalFrameTarget: TargetRecord | null = null
   const layerTargets = new Map<string, TargetRecord>()
   const activeLayerKeys = new Set<string>()
+  /** The viewport-sized target was replaced: textures pooled at the old size are dead weight. */
+  let poolStale = false
 
   const canvasSpriteCache = new Map<string, CanvasSpriteRecord>()
   const transformSpriteCache = new Map<string, TransformSpriteRecord>()
@@ -304,6 +307,7 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
     }
     const handle = vexartCompositeTargetCreate(vctx, width, height)
     if (!handle) return null
+    if (finalFrameTarget) poolStale = true
     destroyTargetRecord(finalFrameTarget)
     finalFrameTarget = { key: "final-frame", width, height, handle }
     return handle
@@ -335,6 +339,12 @@ export function createGpuTargetManager(options: GpuTargetManagerOptions): GpuTar
       deactivateJournal(record.handle)
       vexartCompositeTargetDestroy(vctx, record.handle)
       layerTargetSlot.delete(key)
+    }
+    // End of the frame that replaced the viewport-sized targets: everything it superseded
+    // has been destroyed above, so drop what the pool kept of it (it can never be reused).
+    if (poolStale) {
+      poolStale = false
+      vexartCompositePoolClear(vctx)
     }
   }
 
