@@ -14,7 +14,6 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use crate::kitty::band_zlib::{BandHashes, BandZlib};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::Write;
@@ -41,17 +40,6 @@ impl<'a> PixelPayload<'a> {
             return Self::Raw(rgba);
         }
         match compress_rgba(rgba) {
-            Ok(bytes) => Self::Zlib(bytes),
-            // Compression is optional; the raw representation remains valid.
-            Err(_) => Self::Raw(rgba),
-        }
-    }
-
-    /// Compress with the banded, cached, parallel zlib stream of `band_zlib`.
-    /// `hashes` must be the band hashes of `rgba` (`BandHashes::scan`); `zlib` is
-    /// the caller's compressor (its workers and band cache).
-    pub(crate) fn encode_banded(rgba: &'a [u8], hashes: &BandHashes, zlib: &mut BandZlib) -> Self {
-        match zlib.compress(rgba, hashes) {
             Ok(bytes) => Self::Zlib(bytes),
             // Compression is optional; the raw representation remains valid.
             Err(_) => Self::Raw(rgba),
@@ -95,6 +83,7 @@ pub fn encode_frame_direct(rgba: &[u8], width: u32, height: u32, image_id: u32) 
     out
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 /// Upper bound of the escape bytes `payload` expands to (base64 plus per-chunk
 /// framing of `framing` bytes), so a caller can reserve once.
 pub(crate) fn escape_capacity(payload: &PixelPayload, framing: usize) -> usize {
@@ -102,6 +91,137 @@ pub(crate) fn escape_capacity(payload: &PixelPayload, framing: usize) -> usize {
     raw_len.div_ceil(3) * 4 + raw_len.div_ceil(RAW_CHUNK_SIZE).max(1) * framing + 64
 }
 
+/// Which Kitty command a chunk stream transmits, and what its first chunk's header says.
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    /// A whole image: `a=T`, placed at once (`p=1`).
+    Transmit { width: u32, height: u32, image_id: u32 },
+    /// An animation frame uploaded under the visible one, then shown by a closing `a=a`.
+    Animation {
+        width: u32,
+        height: u32,
+        image_id: u32,
+        target_frame: u32,
+        compose_frame: u32,
+        is_replacement: bool,
+    },
+}
+
+/// Kitty chunking of a payload that arrives in pieces: 3072 raw bytes become one 4096-character
+/// base64 chunk, the first chunk carries the command header and the last says `m=0`.
+///
+/// A full chunk is held back until more bytes arrive, because only then is it known not to be
+/// the last one; the held chunk is the only buffering, so a payload of any size passes through
+/// in constant memory. Escapes are appended to a caller-owned `Vec`, which the caller may drain
+/// whenever it grows (see `push`).
+pub(crate) struct ChunkStream {
+    framing: Framing,
+    compression: &'static str,
+    carry: [u8; RAW_CHUNK_SIZE],
+    carry_len: usize,
+    started: bool,
+}
+
+impl ChunkStream {
+    pub(crate) fn new(framing: Framing, compression: &'static str) -> Self {
+        Self {
+            framing,
+            compression,
+            carry: [0; RAW_CHUNK_SIZE],
+            carry_len: 0,
+            started: false,
+        }
+    }
+
+    /// Append the escapes of every chunk that `data` completes (and is followed by more
+    /// bytes) to `out`. After each chunk `drain` runs when `out` holds at least `drain_at`
+    /// bytes, so the caller can write them out and clear the buffer.
+    pub(crate) fn push<E>(
+        &mut self,
+        mut data: &[u8],
+        out: &mut Vec<u8>,
+        drain_at: usize,
+        drain: &mut impl FnMut(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while !data.is_empty() {
+            if self.carry_len == RAW_CHUNK_SIZE {
+                // More data follows, so the held chunk is not the last.
+                self.emit(out, false);
+                self.carry_len = 0;
+                if out.len() >= drain_at {
+                    drain(out)?;
+                }
+            }
+            let take = (RAW_CHUNK_SIZE - self.carry_len).min(data.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&data[..take]);
+            self.carry_len += take;
+            data = &data[take..];
+        }
+        Ok(())
+    }
+
+    /// Append the final chunk (`m=0`; an empty payload still gets its header) and, for an
+    /// animation frame, the command that displays it.
+    pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
+        self.emit(out, true);
+        if let Framing::Animation { image_id, target_frame, .. } = self.framing {
+            let _ = write!(out, "\x1b_Ga=a,i={image_id},c={target_frame},q=2;\x1b\\");
+        }
+    }
+
+    fn emit(&mut self, out: &mut Vec<u8>, last: bool) {
+        let m = if last { "0" } else { "1" };
+        let compression = self.compression;
+        if !self.started {
+            match self.framing {
+                Framing::Transmit { width, height, image_id } => {
+                    let _ = write!(
+                        out,
+                        "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},p=1,C=1{compression},m={m};"
+                    );
+                }
+                Framing::Animation { width, height, image_id, target_frame, compose_frame, is_replacement } => {
+                    if is_replacement {
+                        let _ = write!(
+                            out,
+                            "\x1b_Ga=f,i={image_id},r={target_frame},c={compose_frame},f=32,s={width},v={height},C=1{compression},m={m};"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "\x1b_Ga=f,i={image_id},c={compose_frame},f=32,s={width},v={height},C=1{compression},m={m};"
+                        );
+                    }
+                }
+            }
+            self.started = true;
+        } else {
+            match self.framing {
+                Framing::Transmit { .. } => {
+                    let _ = write!(out, "\x1b_Gm={m};");
+                }
+                Framing::Animation { .. } => {
+                    let _ = write!(out, "\x1b_Ga=f,m={m};");
+                }
+            }
+        }
+        let mut b64_buf = [0u8; CHUNK_SIZE];
+        let written = B64.encode_slice(&self.carry[..self.carry_len], &mut b64_buf).expect("encode slice");
+        out.extend_from_slice(&b64_buf[..written]);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+#[cfg(any(test, feature = "bench-internals"))]
+/// Append the whole of `payload` as `framing` chunks to `out`.
+fn append_payload(out: &mut Vec<u8>, payload: &PixelPayload, framing: Framing) {
+    let mut stream = ChunkStream::new(framing, payload.parameter());
+    // Draining never happens (`usize::MAX`), so the closure cannot fail.
+    let _ = stream.push::<()>(payload.bytes(), out, usize::MAX, &mut |_| Ok(()));
+    stream.finish(out);
+}
+
+#[cfg(any(test, feature = "bench-internals"))]
 /// Append the full-frame transmit escapes for `payload` to `out`.
 pub(crate) fn append_frame_direct(
     out: &mut Vec<u8>,
@@ -110,40 +230,7 @@ pub(crate) fn append_frame_direct(
     height: u32,
     image_id: u32,
 ) {
-    let compression = payload.parameter();
-    let raw = payload.bytes();
-    let mut b64_buf = [0u8; CHUNK_SIZE];
-    let mut raw_chunks = raw.chunks(RAW_CHUNK_SIZE);
-
-    if let Some(first) = raw_chunks.next() {
-        let is_single = raw_chunks.len() == 0;
-        let m = if is_single { "0" } else { "1" };
-        let _ = write!(
-            out,
-            "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},p=1,C=1{compression},m={m};"
-        );
-        let written = B64.encode_slice(first, &mut b64_buf).expect("encode slice");
-        out.extend_from_slice(&b64_buf[..written]);
-        out.extend_from_slice(b"\x1b\\");
-
-        while let Some(chunk) = raw_chunks.next() {
-            let is_last = raw_chunks.len() == 0;
-            let prefix = if is_last {
-                b"\x1b_Gm=0;"
-            } else {
-                b"\x1b_Gm=1;"
-            };
-            out.extend_from_slice(prefix);
-            let written = B64.encode_slice(chunk, &mut b64_buf).expect("encode slice");
-            out.extend_from_slice(&b64_buf[..written]);
-            out.extend_from_slice(b"\x1b\\");
-        }
-    } else {
-        let _ = write!(
-            out,
-            "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},p=1,C=1{compression},m=0;\x1b\\"
-        );
-    }
+    append_payload(out, payload, Framing::Transmit { width, height, image_id });
 }
 
 /// Encode a complete update as a Kitty animation frame using ping-pong double
@@ -176,6 +263,7 @@ pub(crate) fn encode_animation_frame_direct(
     out
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 /// Append the animation-frame escapes for `payload` (plus the trailing display
 /// command) to `out`.
 pub(crate) fn append_animation_frame_direct(
@@ -188,53 +276,8 @@ pub(crate) fn append_animation_frame_direct(
     compose_frame: u32,
     is_replacement: bool,
 ) {
-    let compression = payload.parameter();
-    let raw = payload.bytes();
-    let mut b64_buf = [0u8; CHUNK_SIZE];
-    let mut raw_chunks = raw.chunks(RAW_CHUNK_SIZE);
-
-    if let Some(first) = raw_chunks.next() {
-        let is_single = raw_chunks.len() == 0;
-        let m = if is_single { "0" } else { "1" };
-        if is_replacement {
-            let _ = write!(
-                out,
-                "\x1b_Ga=f,i={image_id},r={target_frame},c={compose_frame},f=32,s={width},v={height},C=1{compression},m={m};"
-            );
-        } else {
-            let _ = write!(
-                out,
-                "\x1b_Ga=f,i={image_id},c={compose_frame},f=32,s={width},v={height},C=1{compression},m={m};"
-            );
-        }
-        let written = B64.encode_slice(first, &mut b64_buf).expect("encode slice");
-        out.extend_from_slice(&b64_buf[..written]);
-        out.extend_from_slice(b"\x1b\\");
-
-        while let Some(chunk) = raw_chunks.next() {
-            let is_last = raw_chunks.len() == 0;
-            let prefix = if is_last {
-                b"\x1b_Ga=f,m=0;"
-            } else {
-                b"\x1b_Ga=f,m=1;"
-            };
-            out.extend_from_slice(prefix);
-            let written = B64.encode_slice(chunk, &mut b64_buf).expect("encode slice");
-            out.extend_from_slice(&b64_buf[..written]);
-            out.extend_from_slice(b"\x1b\\");
-        }
-    } else if is_replacement {
-        let _ = write!(
-            out,
-            "\x1b_Ga=f,i={image_id},r={target_frame},c={compose_frame},f=32,s={width},v={height},C=1{compression},m=0;\x1b\\"
-        );
-    } else {
-        let _ = write!(
-            out,
-            "\x1b_Ga=f,i={image_id},c={compose_frame},f=32,s={width},v={height},C=1{compression},m=0;\x1b\\"
-        );
-    }
-    let _ = write!(out, "\x1b_Ga=a,i={image_id},c={target_frame},q=2;\x1b\\");
+    let framing = Framing::Animation { width, height, image_id, target_frame, compose_frame, is_replacement };
+    append_payload(out, payload, framing);
 }
 
 // ─── Unit tests ────────────────────────────────────────────────────────────

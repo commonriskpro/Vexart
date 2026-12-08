@@ -88,6 +88,11 @@ impl TransportMode {
     }
 }
 
+/// How much escape text a direct emit buffers before writing it out. A typical frame
+/// (a few hundred KB compressed) goes out in one write; a frame that compresses poorly goes
+/// out in pieces of about this size, so its escape memory does not grow with the frame.
+pub(crate) const DIRECT_FLUSH_BYTES: usize = 512 * 1024;
+
 pub(crate) struct Transport {
     /// Active transport mode (direct by default).
     mode: TransportMode,
@@ -99,6 +104,8 @@ pub(crate) struct Transport {
     shm: Option<SharedShm>,
     pub(crate) zlib: BandZlib,
     writer: Sink,
+    /// Escape buffer of the direct emitter, reused from frame to frame.
+    direct_buf: Vec<u8>,
 }
 
 impl Default for Transport {
@@ -210,6 +217,7 @@ impl Transport {
             shm: None,
             zlib: BandZlib::new(),
             writer,
+            direct_buf: Vec::new(),
         }
     }
 
@@ -254,6 +262,7 @@ impl Transport {
         }
         self.frames.clear();
         self.zlib.shutdown();
+        self.direct_buf = Vec::new();
     }
 
 

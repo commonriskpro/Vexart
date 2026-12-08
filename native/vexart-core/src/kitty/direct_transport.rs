@@ -5,11 +5,9 @@ use std::io::Write;
 use std::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::kitty::encoder::{
-    append_animation_frame_direct, append_frame_direct, escape_capacity, PixelPayload,
-};
+use crate::kitty::encoder::{ChunkStream, Framing};
 use super::frame_cache::{next_animation_frame, payload_hash_banded};
-use super::{Frame, Placement, Transport};
+use super::{Frame, Placement, Transport, DIRECT_FLUSH_BYTES};
 
 /// What a direct emit measured. All zero when the frame was skipped as identical
 /// to the one the terminal already shows.
@@ -55,41 +53,69 @@ impl Transport {
             ..DirectEmitStats::default()
         };
         let t_compress = Instant::now();
-        let payload = PixelPayload::encode_banded(rgba, &bands, &mut self.zlib);
+        // Compress the bands that changed (this is the cache lookup and the parallel zlib).
+        // The stream stays in pieces: nothing below ever holds the whole compressed frame,
+        // or its base64, in one buffer.
+        let compressed = self.zlib.resolve(rgba, &bands);
         stats.compress_us = t_compress.elapsed().as_micros() as u64;
-        stats.payload_bytes = payload.bytes().len() as u64;
-        stats.compressed = payload.compressed();
+        // Compression is optional: when it fails the raw pixels are a valid payload.
+        let (compression, payload_bytes) = match &compressed {
+            Ok(stream) => (",o=z", stream.len()),
+            Err(_) => ("", rgba.len()),
+        };
+        stats.payload_bytes = payload_bytes as u64;
+        stats.compressed = compressed.is_ok();
 
         let row = row.max(0) + 1;
         let col = col.max(0) + 1;
-        let mut escaped = Vec::with_capacity(escape_capacity(&payload, 48) + 96);
+        // Escapes are built in one reusable buffer and written when it fills (a typical frame
+        // is a single write), so a frame costs at most `DIRECT_FLUSH_BYTES` of escape memory.
+        let mut escaped = std::mem::take(&mut self.direct_buf);
+        escaped.clear();
         let _ = write!(escaped, "\x1b7\x1b[{row};{col}H");
         if full_transmit {
             let _ = write!(escaped, "\x1b_Ga=d,d=i,i={image_id},q=2;\x1b\\");
         }
-        let target_frame = if let Some(existing) = animation_frame {
-            let (target_frame, compose_frame, is_replacement) =
-                next_animation_frame(Some(existing));
-            append_animation_frame_direct(
-                &mut escaped,
-                &payload,
-                width,
-                height,
-                image_id,
-                target_frame,
-                compose_frame,
-                is_replacement,
-            );
-            Some(target_frame)
-        } else {
-            append_frame_direct(&mut escaped, &payload, width, height, image_id);
-            None
+        let (framing, target_frame) = match animation_frame {
+            Some(existing) => {
+                let (target_frame, compose_frame, is_replacement) =
+                    next_animation_frame(Some(existing));
+                let framing = Framing::Animation {
+                    width,
+                    height,
+                    image_id,
+                    target_frame,
+                    compose_frame,
+                    is_replacement,
+                };
+                (framing, Some(target_frame))
+            }
+            None => (Framing::Transmit { width, height, image_id }, None),
         };
+        let mut write_us = 0u64;
+        let mut drain = |buf: &mut Vec<u8>| -> std::io::Result<()> {
+            let t_write = Instant::now();
+            let written = self.writer.write_all(buf);
+            write_us += t_write.elapsed().as_micros() as u64;
+            buf.clear();
+            written
+        };
+        let mut chunks = ChunkStream::new(framing, compression);
+        let streamed = match &compressed {
+            Ok(stream) => stream
+                .pieces()
+                .try_for_each(|piece| chunks.push(piece, &mut escaped, DIRECT_FLUSH_BYTES, &mut drain)),
+            Err(_) => rgba
+                .chunks(DIRECT_FLUSH_BYTES)
+                .try_for_each(|piece| chunks.push(piece, &mut escaped, DIRECT_FLUSH_BYTES, &mut drain)),
+        };
+        chunks.finish(&mut escaped);
         escaped.extend_from_slice(b"\x1b8");
-
-        let t_write = Instant::now();
-        let written = self.write(&escaped);
-        stats.write_us = t_write.elapsed().as_micros() as u64;
+        let written = streamed.and_then(|()| drain(&mut escaped));
+        stats.write_us = write_us;
+        // Keep the buffer for the next frame, but not the high-water mark of a huge one.
+        escaped.shrink_to(DIRECT_FLUSH_BYTES * 2);
+        self.direct_buf = escaped;
         match written {
             Ok(()) => {
                 self.frames.record_image_frame(image_id, target_frame);

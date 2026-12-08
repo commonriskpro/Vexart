@@ -1,5 +1,6 @@
 use super::*;
 use flate2::read::ZlibDecoder;
+use std::collections::HashSet;
 use std::io::Read;
 
 fn rng(state: &mut u64) -> u64 {
@@ -189,19 +190,56 @@ fn cache_memory_stays_within_two_generations() {
     let mut compressor = BandCompressor::with_workers(2);
     let width = 1024u32;
     // Noise does not compress: every frame adds ~its full size to the cache.
-    let len = width as usize * 4 * 512; // 2 MiB
+    let len = width as usize * 4 * 768; // 3 MiB
     let mut peak = 0;
     for _ in 0..40 {
         let rgba = noise(&mut state, len);
         assert_eq!(inflate(&encode(&mut compressor, &rgba, width)), rgba);
         peak = peak.max(compressor.cache.total_bytes());
     }
+    // The generation budget follows the frame (twice its compressed size, 6 MiB here).
+    let generation = compressor.cache.generation_bytes;
+    assert!(generation > 2 * CACHE_MIN_GENERATION_BYTES && generation <= CACHE_GENERATION_BYTES);
     let band_cost = BAND_TARGET_BYTES + BAND_TARGET_BYTES / 8;
     assert!(
-        peak <= 2 * (CACHE_GENERATION_BYTES + band_cost),
-        "cache grew to {peak} bytes"
+        peak <= 2 * (generation + band_cost),
+        "cache grew to {peak} bytes (generation budget {generation})"
     );
-    assert!(peak > CACHE_GENERATION_BYTES, "the bound was actually reached");
+    assert!(peak > generation, "the bound was actually reached");
+}
+
+#[test]
+fn cache_of_ui_sized_frames_stays_small_and_still_hits_across_frames() {
+    // Frames that compress to a few hundred KB must not grow the cache toward its ceiling,
+    // however many different frames pass through.
+    let mut state = 0x5EED_0001u64;
+    let mut compressor = BandCompressor::with_workers(2);
+    let width = 1920u32;
+    let len = width as usize * 4 * 1080;
+    let base = flat(&mut state, len);
+    let mut peak = 0;
+    for frame in 0..60u32 {
+        // A band-sized stripe (straddling two bands) changes every frame; the rest repeats.
+        let mut rgba = base.clone();
+        let at = (frame as usize * 31 % 60) * BAND_TARGET_BYTES;
+        let stripe = noise(&mut state, BAND_TARGET_BYTES.min(len - at));
+        rgba[at..at + stripe.len()].copy_from_slice(&stripe);
+        assert_eq!(inflate(&encode(&mut compressor, &rgba, width)), rgba);
+        if frame > 0 {
+            assert!(
+                compressor.last_compressed_bands <= 6,
+                "frame {frame}: {} bands recompressed",
+                compressor.last_compressed_bands
+            );
+        }
+        peak = peak.max(compressor.cache.total_bytes());
+    }
+    let band_cost = BAND_TARGET_BYTES + BAND_TARGET_BYTES / 8;
+    assert!(
+        peak <= 2 * (CACHE_MIN_GENERATION_BYTES + band_cost) + 2 * CACHE_MIN_GENERATION_BYTES,
+        "cache of UI-sized frames grew to {peak} bytes"
+    );
+    assert!(peak < CACHE_GENERATION_BYTES, "far below the {CACHE_GENERATION_BYTES} byte ceiling");
 }
 
 #[test]
@@ -330,4 +368,33 @@ fn for_each_runs_every_item_once_and_surfaces_a_panicking_item() {
         done.fetch_add(1, Ordering::Relaxed);
     });
     assert_eq!(done.load(Ordering::Relaxed), 16);
+}
+
+#[test]
+fn a_band_mixing_flat_and_incompressible_data_keeps_its_sync_flush() {
+    // Regression: a band whose compressed size outgrew the first output buffer, after the
+    // compressor had consumed all its input, used to come back without the sync marker, which
+    // corrupts the stream from that band on. Every band must decode on its own and end in it.
+    let mut state = 0x5EED_0001u64;
+    let width = 1920u32;
+    let len = width as usize * 4 * 1080;
+    let base = flat(&mut state, len);
+    let layout = BandLayout::new(len, width);
+    let mut deflater = LazyDeflater::default();
+    for frame in 0..60u32 {
+        let mut rgba = base.clone();
+        let at = (frame as usize * 31 % 60) * BAND_TARGET_BYTES;
+        let stripe = noise(&mut state, BAND_TARGET_BYTES.min(len - at));
+        rgba[at..at + stripe.len()].copy_from_slice(&stripe);
+        for index in 0..layout.count() {
+            let band = &rgba[layout.range(index)];
+            let compressed = compress_band(&mut deflater, band).expect("band compresses");
+            assert!(compressed.deflate.ends_with(&SYNC_MARKER), "frame {frame} band {index}");
+            let mut decoded = Vec::new();
+            flate2::read::DeflateDecoder::new(&compressed.deflate[..])
+                .read_to_end(&mut decoded)
+                .expect("band is valid raw deflate");
+            assert!(decoded == band, "frame {frame} band {index}: decoded {} of {} bytes", decoded.len(), band.len());
+        }
+    }
 }

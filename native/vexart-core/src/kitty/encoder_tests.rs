@@ -298,3 +298,89 @@ fn test_encode_animation_frame_direct_streamed_chunks_reassemble_to_original() {
     assert_eq!(decompressed, original);
     assert!(text.contains("\x1b_Ga=a,i=101,c=2,q=2;\x1b\\"));
 }
+
+/// The whole-payload encoder `ChunkStream` replaced, kept as the byte-for-byte reference.
+fn reference_chunks(raw: &[u8], first_header: &dyn Fn(&str) -> String, continuation: &dyn Fn(&str) -> String) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut b64_buf = [0u8; CHUNK_SIZE];
+    let mut raw_chunks = raw.chunks(RAW_CHUNK_SIZE);
+    let mut encode = |chunk: &[u8], out: &mut Vec<u8>| {
+        let written = B64.encode_slice(chunk, &mut b64_buf).unwrap();
+        out.extend_from_slice(&b64_buf[..written]);
+        out.extend_from_slice(b"\x1b\\");
+    };
+    if let Some(first) = raw_chunks.next() {
+        let m = if raw_chunks.len() == 0 { "0" } else { "1" };
+        out.extend_from_slice(first_header(m).as_bytes());
+        encode(first, &mut out);
+        while let Some(chunk) = raw_chunks.next() {
+            let m = if raw_chunks.len() == 0 { "0" } else { "1" };
+            out.extend_from_slice(continuation(m).as_bytes());
+            encode(chunk, &mut out);
+        }
+    } else {
+        out.extend_from_slice(first_header("0").as_bytes());
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
+}
+
+#[test]
+fn chunk_stream_is_byte_identical_to_the_whole_payload_encoder_for_any_piece_split() {
+    let mut seed = 99u32;
+    let mut bytes = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    };
+    let frames: [(Framing, Box<dyn Fn(&str, &str) -> String>, Box<dyn Fn(&str) -> String>, &str); 3] = [
+        (
+            Framing::Transmit { width: 5, height: 7, image_id: 9 },
+            Box::new(|c, m| format!("\x1b_Ga=T,f=32,s=5,v=7,i=9,p=1,C=1{c},m={m};")),
+            Box::new(|m| format!("\x1b_Gm={m};")),
+            "",
+        ),
+        (
+            Framing::Animation { width: 5, height: 7, image_id: 9, target_frame: 2, compose_frame: 1, is_replacement: false },
+            Box::new(|c, m| format!("\x1b_Ga=f,i=9,c=1,f=32,s=5,v=7,C=1{c},m={m};")),
+            Box::new(|m| format!("\x1b_Ga=f,m={m};")),
+            "\x1b_Ga=a,i=9,c=2,q=2;\x1b\\",
+        ),
+        (
+            Framing::Animation { width: 5, height: 7, image_id: 9, target_frame: 1, compose_frame: 2, is_replacement: true },
+            Box::new(|c, m| format!("\x1b_Ga=f,i=9,r=1,c=2,f=32,s=5,v=7,C=1{c},m={m};")),
+            Box::new(|m| format!("\x1b_Ga=f,m={m};")),
+            "\x1b_Ga=a,i=9,c=1,q=2;\x1b\\",
+        ),
+    ];
+    for (framing, header, cont, trailer) in &frames {
+        for compression in ["", ",o=z"] {
+            for len in [0usize, 1, 3071, 3072, 3073, 6144, 6145, 9216, 100_003] {
+                let payload = bytes(len);
+                let mut expected = reference_chunks(&payload, &|m| header(compression, m), &|m| cont(m));
+                expected.extend_from_slice(trailer.as_bytes());
+                for piece in [1usize, 7, 3071, 3072, 3073, 50_000, usize::MAX] {
+                    let mut out = Vec::new();
+                    let mut drained = Vec::new();
+                    let mut stream = ChunkStream::new(*framing, compression);
+                    for part in payload.chunks(piece.min(payload.len().max(1))) {
+                        // Drain aggressively so the drain path is part of what is compared.
+                        stream
+                            .push::<()>(part, &mut out, 8192, &mut |buf| {
+                                drained.extend_from_slice(buf);
+                                buf.clear();
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    stream.finish(&mut out);
+                    drained.extend_from_slice(&out);
+                    assert!(drained == expected, "len {len} piece {piece} compression {compression:?}");
+                }
+            }
+        }
+    }
+}
