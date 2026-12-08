@@ -9,7 +9,6 @@ use crate::composite::{
     composite_render_image_layer, composite_render_image_transform_layer, copy_region_to_image,
     target_begin_layer, target_create, target_destroy, target_end_layer,
 };
-use crate::status::OK;
 use crate::paint::instances::{BridgeImageTransformInstance, BridgeShapeRectInstance};
 use crate::paint::PaintContext;
 
@@ -123,24 +122,23 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
         contents: bytemuck::cast_slice(&instances),
         usage: wgpu::BufferUsages::VERTEX,
     });
-    let (mut src, mut crop, mut dest_ref, mut dest_emul) = (0u64, 0u64, 0u64, 0u64);
-    if target_create(pctx, SIDE, SIDE, &mut src) != OK
-        || target_create(pctx, SIDE, SIDE, &mut crop) != OK
-        || target_create(pctx, SIDE, SIDE, &mut dest_ref) != OK
-        || target_create(pctx, SIDE, SIDE, &mut dest_emul) != OK
-    {
+    let (Ok(src), Ok(crop), Ok(dest_ref), Ok(dest_emul)) = (
+        target_create(pctx, SIDE, SIDE),
+        target_create(pctx, SIDE, SIDE),
+        target_create(pctx, SIDE, SIDE),
+        target_create(pctx, SIDE, SIDE),
+    ) else {
         return false;
-    }
+    };
     let exact = (|| {
         // Legacy chain input: every pair painted through the plain pipeline onto transparent.
         let src_view = &pctx.targets.get(src)?.view;
         draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect(), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-        let (mut i1, mut i2) = (0u64, 0u64);
-        if copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE, &mut i1) != OK { return None; }
-        if target_begin_layer(pctx, crop, 0, 0) != OK { return None; }
-        if composite_render_image_layer(pctx, crop, i1, 0.0, 0.0, SIDE as f32, SIDE as f32, 0, 0) != OK { return None; }
-        if target_end_layer(pctx, crop) != OK { return None; }
-        if copy_region_to_image(pctx, crop, 0, 0, SIDE, SIDE, &mut i2) != OK { return None; }
+        let i1 = copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE).ok()?;
+        target_begin_layer(pctx, crop, 0, 0).ok()?;
+        composite_render_image_layer(pctx, crop, i1, 0.0, 0.0, SIDE as f32, SIDE as f32, 0, 0).ok()?;
+        target_end_layer(pctx, crop).ok()?;
+        let i2 = copy_region_to_image(pctx, crop, 0, 0, SIDE, SIDE).ok()?;
         let quad = BridgeImageTransformInstance {
             p0x: -1.0, p0y: 1.0, p1x: 1.0, p1y: 1.0, p2x: -1.0, p2y: -1.0, p3x: 1.0, p3y: -1.0,
             opacity: 1.0, ..Default::default()
@@ -151,9 +149,9 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
             let dst: Vec<u8> = (0..SIDE * SIDE * 4).map(|_| next(&mut seed) as u8).collect();
             write_texture(pctx, &pctx.targets.get(dest_ref)?.texture, &dst);
             write_texture(pctx, &pctx.targets.get(dest_emul)?.texture, &dst);
-            if target_begin_layer(pctx, dest_ref, 1, 0) != OK { return None; }
-            if composite_render_image_transform_layer(pctx, dest_ref, i2, bytemuck::bytes_of(&quad), 0) != OK { return None; }
-            if target_end_layer(pctx, dest_ref) != OK { return None; }
+            target_begin_layer(pctx, dest_ref, 1, 0).ok()?;
+            composite_render_image_transform_layer(pctx, dest_ref, i2, &quad, 0).ok()?;
+            target_end_layer(pctx, dest_ref).ok()?;
             let emul_view = &pctx.targets.get(dest_emul)?.view;
             draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul(), &buffer, wgpu::LoadOp::Load);
             let a = read_texture(pctx, &pctx.targets.get(dest_ref)?.texture)?;
@@ -166,7 +164,7 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
     })()
     .unwrap_or(false);
     for t in [src, crop, dest_ref, dest_emul] {
-        target_destroy(pctx, t);
+        let _ = target_destroy(pctx, t);
     }
     exact
 }

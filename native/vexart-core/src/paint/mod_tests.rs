@@ -1,7 +1,5 @@
 use super::*;
 use crate::wire::{GRAPH_MAGIC, GRAPH_VERSION};
-use crate::error::code_of;
-use crate::status::{ERR_INVALID_ARG, OK};
 
 /// Helper: build a minimal graph buffer for a single command.
 fn make_graph_buf(cmd_kind: u16, payload: &[u8]) -> Vec<u8> {
@@ -31,7 +29,7 @@ fn test_dispatch_prohibits_image_cmd_kinds_9_and_10() {
     let payload9 = vec![0u8; std::mem::size_of::<instances::BridgeImageInstance>()];
     let buf9 = make_graph_buf(9, &payload9);
     let err = ctx.dispatch(0, &buf9).expect_err("image commands are rejected");
-    assert_eq!(err.code(), ERR_INVALID_ARG);
+    assert!(matches!(err, Error::InvalidArg(_)));
     assert_eq!(
         err.to_string(),
         "paint_dispatch: image commands (kinds 9, 10) are prohibited in geometry paint graph; use composite image layers (vexart_composite_render_image_layer)"
@@ -40,7 +38,7 @@ fn test_dispatch_prohibits_image_cmd_kinds_9_and_10() {
     // cmd_kind 10 (image_transform)
     let payload10 = vec![0u8; std::mem::size_of::<instances::BridgeImageTransformInstance>()];
     let buf10 = make_graph_buf(10, &payload10);
-    assert_eq!(code_of(ctx.dispatch(0, &buf10)), ERR_INVALID_ARG);
+    assert!(matches!(ctx.dispatch(0, &buf10), Err(Error::InvalidArg(_))));
 }
 
 #[test]
@@ -68,8 +66,8 @@ fn test_dispatch_prohibits_image_command_in_multi_command_graph() {
     buf[off..off + 2].copy_from_slice(&9u16.to_le_bytes());
     buf[off + 4..off + 8].copy_from_slice(&(img_size as u32).to_le_bytes());
 
-    let result = code_of(ctx.dispatch(0, &buf));
-    assert_eq!(result, ERR_INVALID_ARG);
+    let result = ctx.dispatch(0, &buf);
+    assert!(matches!(result, Err(Error::InvalidArg(_))));
 }
 
 // ─── Slice 5a test ──────────────────────────────────────────────────────
@@ -91,8 +89,8 @@ fn test_dispatch_single_rect_returns_ok() {
     let buf = make_graph_buf(1, bytemuck::bytes_of(&instance));
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(result, OK);
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok());
 }
 
 // ─── Slice 5b tests ─────────────────────────────────────────────────────
@@ -135,8 +133,8 @@ fn test_dispatch_gradient_conic_returns_ok() {
     let buf = make_graph_buf(14, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(result, OK, "gradient_conic dispatch should return OK");
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "gradient_conic dispatch should return OK");
 }
 
 /// 5b.7: backdrop_blur — uniform-color preservation.
@@ -159,8 +157,8 @@ fn test_dispatch_backdrop_blur_returns_ok() {
     let buf = make_graph_buf(15, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(result, OK, "backdrop_blur dispatch should return OK");
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "backdrop_blur dispatch should return OK");
 }
 
 /// 5b.8: backdrop_filter brightness and invert correctness.
@@ -186,11 +184,8 @@ fn test_dispatch_backdrop_filter_brightness_returns_ok() {
     let buf = make_graph_buf(16, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(
-        result, OK,
-        "backdrop_filter brightness dispatch should return OK"
-    );
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "backdrop_filter brightness dispatch should return OK");
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -214,11 +209,8 @@ fn test_dispatch_backdrop_filter_invert_returns_ok() {
     let buf = make_graph_buf(16, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(
-        result, OK,
-        "backdrop_filter invert dispatch should return OK"
-    );
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "backdrop_filter invert dispatch should return OK");
 }
 
 /// 5b.9: image_mask corner alpha cut.
@@ -251,8 +243,8 @@ fn test_dispatch_image_mask_returns_ok() {
     let buf = make_graph_buf(17, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(result, OK, "image_mask dispatch should return OK");
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "image_mask dispatch should return OK");
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -284,8 +276,8 @@ fn test_dispatch_shadow_returns_ok() {
     let buf = make_graph_buf(20, &payload);
 
     let mut ctx = PaintContext::new();
-    let result = code_of(ctx.dispatch(1, &buf));
-    assert_eq!(result, OK, "shadow dispatch should return OK");
+    let result = ctx.dispatch(1, &buf);
+    assert!(result.is_ok(), "shadow dispatch should return OK");
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -378,11 +370,9 @@ fn test_vertex_buffer_hysteresis_resets_on_spike() {
 #[test]
 fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
     let mut ctx = PaintContext::new();
-    let mut outer = 0;
-    let mut inner = 0;
-    assert_eq!(crate::composite::target_create(&mut ctx, 64, 64, &mut outer), OK);
-    assert_eq!(crate::composite::target_create(&mut ctx, 64, 64, &mut inner), OK);
-    assert_eq!(crate::composite::target_begin_layer(&mut ctx, outer, 0, 0), OK);
+    let outer = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
+    let inner = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, outer, 0, 0).unwrap();
     let red = instances::BridgeShapeRectInstance {
         x: -1.0,
         y: 1.0,
@@ -394,10 +384,10 @@ fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
         ..Default::default()
     };
     let graph = make_graph_buf(1, bytemuck::bytes_of(&red));
-    assert_eq!(code_of(ctx.dispatch(outer, &graph)), OK);
-    assert_eq!(crate::composite::target_begin_layer(&mut ctx, inner, 0, 0), OK);
-    assert_eq!(code_of(ctx.dispatch(inner, &graph)), OK);
-    assert_eq!(crate::composite::target_end_layer(&mut ctx, inner), OK);
+    ctx.dispatch(outer, &graph).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, inner, 0, 0).unwrap();
+    ctx.dispatch(inner, &graph).unwrap();
+    crate::composite::target_end_layer(&mut ctx, inner).unwrap();
     // A later upload must not overwrite the unsubmitted red background.
     let blue = instances::BridgeShapeRectInstance {
         x: 0.0,
@@ -408,21 +398,12 @@ fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
     };
     let graph = make_graph_buf(1, bytemuck::bytes_of(&blue));
     // Standalone submissions also must preserve the pending parent ranges.
-    assert_eq!(code_of(ctx.dispatch(inner, &graph)), OK);
-    assert_eq!(code_of(ctx.dispatch(outer, &graph)), OK);
-    assert_eq!(crate::composite::target_end_layer(&mut ctx, outer), OK);
+    ctx.dispatch(inner, &graph).unwrap();
+    ctx.dispatch(outer, &graph).unwrap();
+    crate::composite::target_end_layer(&mut ctx, outer).unwrap();
     assert_eq!(ctx.vertex_buffer_offset, 0);
     let mut pixels = vec![0; 64 * 64 * 4];
-    assert_eq!(
-        crate::composite::readback_rgba(
-            &mut ctx,
-            outer,
-            pixels.as_mut_ptr(),
-            pixels.len() as u32,
-            std::ptr::null_mut()
-        ),
-        OK
-    );
+    crate::composite::readback_rgba(&mut ctx, outer, &mut pixels).unwrap();
     let left = (32 * 64 + 16) * 4;
     let right = (32 * 64 + 48) * 4;
     assert_eq!(&pixels[left..left + 4], &[255, 0, 0, 255]);
@@ -473,11 +454,10 @@ fn test_dispatch_multi_batch_pipeline_switching_and_ring_reset() {
 #[test]
 fn test_persistent_render_pass_across_layer_dispatches() {
     let mut ctx = PaintContext::new();
-    let mut target = 0u64;
-    assert_eq!(crate::composite::target_create(&mut ctx, 64, 64, &mut target), OK);
+    let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
 
     // 1. Begin layer: encoder is created, pass starts as None
-    assert_eq!(crate::composite::target_begin_layer(&mut ctx, target, 0, 0x00000000), OK);
+    crate::composite::target_begin_layer(&mut ctx, target, 0, 0x00000000).unwrap();
     {
         let rec = ctx.targets.get(target).unwrap();
         let layer = rec.active_layer.as_ref().unwrap();
@@ -512,10 +492,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     }
 
     // 3. Dynamic scissor update on active layer
-    assert_eq!(
-        crate::composite::target_set_scissor(&mut ctx, target, 32, 0, 32, 64),
-        OK
-    );
+    crate::composite::target_set_scissor(&mut ctx, target, 32, 0, 32, 64).unwrap();
 
     // 4. Dispatch 2: Green rect covering full NDC (-1.0, 1.0, 2.0, -2.0)
     // With scissor (32..64, 0..64), only the right half will receive green!
@@ -544,10 +521,10 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     }
 
     // 5. Reset scissor
-    assert_eq!(crate::composite::target_reset_scissor(&mut ctx, target), OK);
+    crate::composite::target_reset_scissor(&mut ctx, target).unwrap();
 
     // 6. End layer: explicitly drops pass, finishes encoder, submits to queue
-    assert_eq!(crate::composite::target_end_layer(&mut ctx, target), OK);
+    crate::composite::target_end_layer(&mut ctx, target).unwrap();
 
     // Verify active layer is cleared
     {
@@ -559,16 +536,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     // Left half (16, 32) must be pure red (255, 0, 0, 255)
     // Right half (48, 32) must be pure green (0, 255, 0, 255)
     let mut pixels = vec![0u8; 64 * 64 * 4];
-    assert_eq!(
-        crate::composite::readback_rgba(
-            &mut ctx,
-            target,
-            pixels.as_mut_ptr(),
-            pixels.len() as u32,
-            std::ptr::null_mut()
-        ),
-        OK
-    );
+    crate::composite::readback_rgba(&mut ctx, target, &mut pixels).unwrap();
     let left_pixel_idx = (32 * 64 + 16) * 4;
     let right_pixel_idx = (32 * 64 + 48) * 4;
     assert_eq!(&pixels[left_pixel_idx..left_pixel_idx + 4], &[255, 0, 0, 255]);
@@ -590,9 +558,8 @@ fn test_instream_scissor_stride() {
 #[test]
 fn test_instream_scissor_dispatch_lifecycle() {
     let mut ctx = PaintContext::new();
-    let mut target = 0u64;
-    assert_eq!(crate::composite::target_create(&mut ctx, 64, 64, &mut target), OK);
-    assert_eq!(crate::composite::target_begin_layer(&mut ctx, target, 0, 0), OK);
+    let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, target, 0, 0).unwrap();
 
     // Build a multi-command graph:
     // 1. Rect: full red
@@ -668,19 +635,10 @@ fn test_instream_scissor_dispatch_lifecycle() {
     assert_eq!(stats.draw_calls, 2);
     assert_eq!(stats.primitives, 2);
 
-    assert_eq!(crate::composite::target_end_layer(&mut ctx, target), OK);
+    crate::composite::target_end_layer(&mut ctx, target).unwrap();
 
     let mut pixels = vec![0u8; 64 * 64 * 4];
-    assert_eq!(
-        crate::composite::readback_rgba(
-            &mut ctx,
-            target,
-            pixels.as_mut_ptr(),
-            pixels.len() as u32,
-            std::ptr::null_mut()
-        ),
-        OK
-    );
+    crate::composite::readback_rgba(&mut ctx, target, &mut pixels).unwrap();
 
     // Left half (16, 32) must be red (255, 0, 0, 255)
     let left_pixel_idx = (32 * 64 + 16) * 4;
@@ -690,5 +648,5 @@ fn test_instream_scissor_dispatch_lifecycle() {
     let right_pixel_idx = (32 * 64 + 48) * 4;
     assert_eq!(&pixels[right_pixel_idx..right_pixel_idx + 4], &[0, 255, 0, 255]);
 
-    assert_eq!(crate::composite::target_destroy(&mut ctx, target), OK);
+    crate::composite::target_destroy(&mut ctx, target).unwrap();
 }

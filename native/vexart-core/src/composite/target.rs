@@ -498,11 +498,11 @@ impl TargetRegistry {
         handle: u64,
         load_mode: u32,
         clear_rgba: u32,
-    ) -> Result<(), i32> {
-        use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE};
-        let rec = self.targets.get_mut(&handle).ok_or(ERR_INVALID_HANDLE)?;
+    ) -> crate::error::Result<()> {
+        use crate::error::Error;
+        let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
         if rec.active_layer.is_some() {
-            return Err(ERR_INVALID_ARG); // layer already active
+            return Err(Error::invalid("target already has an active layer"));
         }
         let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("vexart-layer-encoder"),
@@ -521,10 +521,13 @@ impl TargetRegistry {
     ///
     /// Returns the source targets the layer retained; the caller releases them
     /// to the texture pool now that the encoder that samples them was submitted.
-    pub(crate) fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> Result<Vec<TargetRecord>, i32> {
-        use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE};
-        let rec = self.targets.get_mut(&handle).ok_or(ERR_INVALID_HANDLE)?;
-        let mut layer = rec.active_layer.take().ok_or(ERR_INVALID_ARG)?; // no active layer
+    pub(crate) fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> crate::error::Result<Vec<TargetRecord>> {
+        use crate::error::Error;
+        let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
+        let mut layer = rec
+            .active_layer
+            .take()
+            .ok_or_else(|| Error::invalid("target has no active layer"))?;
         // Explicitly drop the render pass BEFORE finishing the encoder!
         layer.finish_pass();
         let cmd = layer.encoder.finish();

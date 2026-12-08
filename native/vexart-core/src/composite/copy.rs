@@ -2,10 +2,9 @@
 // Region copy and GPU-to-CPU readback operations.
 
 use crate::composite::readback;
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::error::{Error, Result};
 use crate::paint::instances::ImageCopyInstance;
 use crate::paint::PaintContext;
-use crate::types::FrameStats;
 use bytemuck::bytes_of;
 
 /// Copy a region from a target texture into a new image handle.
@@ -17,20 +16,13 @@ pub(crate) fn copy_region_to_image(
     y: u32,
     w: u32,
     h: u32,
-    out_image: *mut u64,
-) -> i32 {
-    if out_image.is_null() {
-        return ERR_INVALID_ARG;
-    }
+) -> Result<u64> {
     if target == 0 || w == 0 || h == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region copy needs a non-zero target and size"));
     }
 
     let (tw, th) = {
-        let rec = match pctx.targets.get(target) {
-            Some(r) => r,
-            None => return ERR_INVALID_HANDLE,
-        };
+        let rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
         (rec.width, rec.height)
     };
 
@@ -41,12 +33,12 @@ pub(crate) fn copy_region_to_image(
     let ch = h.min(th.saturating_sub(cy));
 
     if cw == 0 || ch == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region lies outside the target"));
     }
 
     let max_dim = pctx.wgpu.device.limits().max_texture_dimension_2d;
     if cw > max_dim || ch > max_dim {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region exceeds the maximum texture dimension"));
     }
 
     // Destination texture comes from the shared pool (exact-size key). The pass
@@ -65,10 +57,7 @@ pub(crate) fn copy_region_to_image(
     // The target's cached sample bind group (default view + cached sampler,
     // same layout) is reused instead of building a view and bind group per call.
     let source_bg_ptr: *const wgpu::BindGroup = {
-        let rec = match pctx.targets.get_mut(target) {
-            Some(r) => r,
-            None => return ERR_INVALID_HANDLE,
-        };
+        let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
         rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
@@ -161,55 +150,37 @@ pub(crate) fn copy_region_to_image(
         },
     );
 
-    // SAFETY: out_image is non-null (checked above).
-    unsafe { *out_image = handle };
-    OK
+    Ok(handle)
 }
 
 /// Real full-target GPU→CPU readback.
-pub(crate) fn readback_rgba(
-    pctx: &mut PaintContext,
-    target: u64,
-    dst: *mut u8,
-    dst_cap: u32,
-    stats_out: *mut FrameStats,
-) -> i32 {
+pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("readback needs a non-zero target"));
     }
-    if dst.is_null() {
-        return ERR_INVALID_ARG;
-    }
+    let dst_cap = u32::try_from(dst.len()).unwrap_or(u32::MAX);
+    let dst = dst.as_mut_ptr();
 
     let path = pctx.wgpu.readback_path;
-    let rec = match pctx.targets.get_mut(target) {
-        Some(r) => r,
-        None => return ERR_INVALID_HANDLE,
-    };
+    let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
 
-    let needed = match rec
+    let needed = rec
         .width
         .checked_mul(rec.height)
         .and_then(|px| px.checked_mul(4))
-    {
-        Some(bytes) => bytes,
-        None => return ERR_INVALID_ARG,
-    };
+        .ok_or_else(|| Error::invalid("readback size overflows"))?;
 
     if dst_cap < needed {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("readback buffer is smaller than width*height*4"));
     }
 
     // Extract fields needed before the mutable borrow of pctx (for device/queue).
     let w = rec.width;
     let h = rec.height;
     rec.advance_staging_slot();
-    let (storage_buf, staging_buf, bind_group) = match rec
+    let (storage_buf, staging_buf, bind_group) = rec
         .ensure_readback_buffers(&pctx.wgpu.device, &pctx.wgpu.pipelines.unpremultiply_bgl(), path)
-    {
-        Some(bufs) => bufs,
-        None => return ERR_INVALID_ARG,
-    };
+        .ok_or_else(|| Error::invalid("readback buffers could not be allocated"))?;
     let storage_ptr: *const wgpu::Buffer = storage_buf;
     let readback_ptr: *const wgpu::Buffer = staging_buf;
     let bg_ptr: *const wgpu::BindGroup = bind_group;
@@ -232,17 +203,10 @@ pub(crate) fn readback_rgba(
         dst_cap,
     );
 
-    if !stats_out.is_null() {
-        // SAFETY: caller guarantees valid pointer.
-        unsafe {
-            *stats_out = FrameStats::default();
-        }
-    }
-
     if written == 0 {
-        ERR_INVALID_ARG
+        Err(Error::invalid("readback produced no pixels"))
     } else {
-        OK
+        Ok(())
     }
 }
 
@@ -253,19 +217,16 @@ pub(crate) fn readback_region_rgba(
     pctx: &mut PaintContext,
     target: u64,
     rect: &[u8],
-    dst: *mut u8,
-    dst_cap: u32,
-    stats_out: *mut FrameStats,
-) -> i32 {
+    dst: &mut [u8],
+) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
-    }
-    if dst.is_null() {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("readback needs a non-zero target"));
     }
     if rect.len() < 16 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region rect needs 16 bytes"));
     }
+    let dst_cap = u32::try_from(dst.len()).unwrap_or(u32::MAX);
+    let dst = dst.as_mut_ptr();
 
     // Parse 4×u32 rect (x,y,w,h) from rect bytes.
     let rx = u32::from_le_bytes([rect[0], rect[1], rect[2], rect[3]]);
@@ -274,38 +235,26 @@ pub(crate) fn readback_region_rgba(
     let rh = u32::from_le_bytes([rect[12], rect[13], rect[14], rect[15]]);
 
     if rw == 0 || rh == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region has no area"));
     }
 
-    let rec = match pctx.targets.get(target) {
-        Some(r) => r,
-        None => return ERR_INVALID_HANDLE,
-    };
+    let rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
 
     let tw = rec.width;
     let th = rec.height;
 
-    let right = match rx.checked_add(rw) {
-        Some(val) => val,
-        None => return ERR_INVALID_ARG,
-    };
-    let bottom = match ry.checked_add(rh) {
-        Some(val) => val,
-        None => return ERR_INVALID_ARG,
-    };
+    let right = rx.checked_add(rw).ok_or_else(|| Error::invalid("region overflows"))?;
+    let bottom = ry.checked_add(rh).ok_or_else(|| Error::invalid("region overflows"))?;
     if right > tw || bottom > th {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("region lies outside the target"));
     }
 
-    let needed = match rw
+    let needed = rw
         .checked_mul(rh)
         .and_then(|px| px.checked_mul(4))
-    {
-        Some(bytes) => bytes,
-        None => return ERR_INVALID_ARG,
-    };
+        .ok_or_else(|| Error::invalid("readback size overflows"))?;
     if dst_cap < needed {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("readback buffer is smaller than the region"));
     }
 
     let view_ptr: *const wgpu::TextureView = &rec.view;
@@ -329,17 +278,10 @@ pub(crate) fn readback_region_rgba(
         dst_cap,
     );
 
-    if !stats_out.is_null() {
-        // SAFETY: caller guarantees valid pointer.
-        unsafe {
-            *stats_out = FrameStats::default();
-        }
-    }
-
     if written == 0 {
-        ERR_INVALID_ARG
+        Err(Error::invalid("readback produced no pixels"))
     } else {
-        OK
+        Ok(())
     }
 }
 

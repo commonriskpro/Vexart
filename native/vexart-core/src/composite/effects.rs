@@ -1,18 +1,18 @@
 // native/vexart-core/src/composite/effects.rs
 // Backdrop filter passes, blur downsampling/upsampling, and rounded rect clipping.
 
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::error::{Error, Result};
 use crate::paint::instances::{BackdropBlurInstance, BackdropFilterInstance, ImageMaskInstance};
 use crate::paint::PaintContext;
 use bytemuck::bytes_of;
 
-pub(crate) fn source_image_size(pctx: &PaintContext, image: u64) -> Result<(u32, u32), i32> {
+pub(crate) fn source_image_size(pctx: &PaintContext, image: u64) -> Result<(u32, u32)> {
     match pctx.images.get(&image) {
         Some(img) => {
             let size = img.texture.size();
             Ok((size.width, size.height))
         }
-        None => Err(ERR_INVALID_HANDLE),
+        None => Err(Error::InvalidHandle),
     }
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn render_effect_chain(
     image: u64,
     blur_radius: Option<f32>,
     color: Option<ColorFilterParams>,
-) -> Result<u64, i32> {
+) -> Result<u64> {
     let (src_w, src_h) = source_image_size(pctx, image)?;
     let current_frame = pctx.frame;
 
@@ -243,7 +243,7 @@ pub(crate) fn render_effect_chain(
             create_effect_destination(pctx, "vexart-blur-vertical", src_w, src_h);
         let size = std::mem::size_of::<BackdropBlurInstance>();
         let source_bind_group = {
-            let src_img = pctx.images.get(&image).ok_or(ERR_INVALID_HANDLE)?;
+            let src_img = pctx.images.get(&image).ok_or(Error::InvalidHandle)?;
             create_image_bind_group(pctx, "vexart-blur-source-bind-group", &src_img.view)
         };
         let mid_bind_group =
@@ -287,7 +287,7 @@ pub(crate) fn render_effect_chain(
         {
             let src_bg: &wgpu::BindGroup = match blur_read_bg.as_ref() {
                 Some(bg) => bg,
-                None => &pctx.images.get(&image).ok_or(ERR_INVALID_HANDLE)?.bind_group,
+                None => &pctx.images.get(&image).ok_or(Error::InvalidHandle)?.bind_group,
             };
             let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-pass", &out_view);
             pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter());
@@ -301,7 +301,7 @@ pub(crate) fn render_effect_chain(
         finished_blur = blur_out.take();
         result = (out_texture, out_view);
     } else {
-        result = blur_out.take().ok_or(ERR_INVALID_ARG)?;
+        result = blur_out.take().ok_or_else(|| Error::invalid("effect chain produced no output"))?;
     }
 
     pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
@@ -325,7 +325,7 @@ pub(crate) fn render_effect_chain(
 }
 
 #[cfg(test)]
-pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius: f32) -> Result<u64, i32> {
+pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius: f32) -> Result<u64> {
     render_effect_chain(pctx, image, Some(blur_radius), None)
 }
 
@@ -340,20 +340,8 @@ pub(crate) fn render_blur_image(pctx: &mut PaintContext, image: u64, blur_radius
 pub(crate) fn image_filter_backdrop(
     pctx: &mut PaintContext,
     image: u64,
-    params_ptr: *const u8,
-    params_len: u32,
-    out_image: *mut u64,
-) -> i32 {
-    if out_image.is_null() {
-        return ERR_INVALID_ARG;
-    }
-    if params_ptr.is_null() || params_len < 32 {
-        return ERR_INVALID_ARG;
-    }
-
-    // Read 8 filter params.
-    // SAFETY: caller guarantees params_ptr is valid for params_len bytes.
-    let params: &[f32] = unsafe { std::slice::from_raw_parts(params_ptr as *const f32, 8) };
+    params: &[f32; 8],
+) -> Result<u64> {
     let blur_raw = params[0];
     let brightness_raw = params[1];
     let contrast_raw = params[2];
@@ -405,12 +393,10 @@ pub(crate) fn image_filter_backdrop(
         || sepia.abs() > f32::EPSILON
         || hue_rotate_deg.abs() > f32::EPSILON;
 
-    if source_image_size(pctx, image).is_err() {
-        return ERR_INVALID_HANDLE;
-    }
+    source_image_size(pctx, image)?;
 
     if !has_blur && !has_color {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("backdrop filter has no effect to apply"));
     }
 
     // Blur (if any) then color filter (if any), recorded into one encoder.
@@ -423,13 +409,7 @@ pub(crate) fn image_filter_backdrop(
         sepia,
         hue_rotate_deg,
     });
-    let current_image = match render_effect_chain(pctx, image, has_blur.then_some(blur), color) {
-        Ok(handle) => handle,
-        Err(code) => return code,
-    };
-
-    unsafe { *out_image = current_image };
-    OK
+    render_effect_chain(pctx, image, has_blur.then_some(blur), color)
 }
 
 /// Shared rounded-rect image-mask implementation. `mask_rect` is optional so
@@ -438,20 +418,10 @@ pub(crate) fn image_filter_backdrop(
 pub(crate) fn image_mask_rounded_rect_impl(
     pctx: &mut PaintContext,
     image: u64,
-    rect_ptr: *const u8,
-    out_image: *mut u64,
+    params: &[f32; 6],
     mask_rect: Option<[f32; 4]>,
-) -> i32 {
-    if out_image.is_null() {
-        return ERR_INVALID_ARG;
-    }
-    if rect_ptr.is_null() {
-        return ERR_INVALID_ARG;
-    }
-
-    // Read 6 f32 params: radius_uniform, tl, tr, br, bl, mode.
-    // SAFETY: caller guarantees rect_ptr is valid for 24 bytes.
-    let params: &[f32] = unsafe { std::slice::from_raw_parts(rect_ptr as *const f32, 6) };
+) -> Result<u64> {
+    // params: radius_uniform, tl, tr, br, bl, mode.
     let radius_uniform = params[0];
     let radius_tl = params[1];
     let radius_tr = params[2];
@@ -460,13 +430,7 @@ pub(crate) fn image_mask_rounded_rect_impl(
     let mode = params[5];
 
     // Determine source image size.
-    let (src_w, src_h) = match pctx.images.get(&image) {
-        Some(img) => {
-            let size = img.texture.size();
-            (size.width, size.height)
-        }
-        None => return ERR_INVALID_HANDLE,
-    };
+    let (src_w, src_h) = source_image_size(pctx, image)?;
 
     // Create destination texture.
     let (dst_texture, dst_view) =
@@ -499,9 +463,7 @@ pub(crate) fn image_mask_rounded_rect_impl(
         .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
 
     // Extract source bind group before mutable ops.
-    let Some(src_img) = pctx.images.get(&image) else {
-        return ERR_INVALID_HANDLE;
-    };
+    let src_img = pctx.images.get(&image).ok_or(Error::InvalidHandle)?;
     let src_bg_ptr: *const wgpu::BindGroup = &src_img.bind_group as *const wgpu::BindGroup;
 
     let mut encoder = pctx
@@ -574,40 +536,25 @@ pub(crate) fn image_mask_rounded_rect_impl(
         },
     );
 
-    // SAFETY: out_image is non-null (checked above).
-    unsafe { *out_image = handle };
-    OK
+    Ok(handle)
 }
 
 /// Apply a rounded-rect SDF mask to an image, producing a new image handle.
 ///
-/// `rect_ptr` points to a 24-byte buffer containing radius_uniform,
-/// radius_tl, radius_tr, radius_br, radius_bl, and mode.
-pub(crate) fn image_mask_rounded_rect(
-    pctx: &mut PaintContext,
-    image: u64,
-    rect_ptr: *const u8,
-    out_image: *mut u64,
-) -> i32 {
-    image_mask_rounded_rect_impl(pctx, image, rect_ptr, out_image, None)
+/// `rect` holds radius_uniform, radius_tl, radius_tr, radius_br, radius_bl, and mode.
+pub(crate) fn image_mask_rounded_rect(pctx: &mut PaintContext, image: u64, rect: &[f32; 6]) -> Result<u64> {
+    image_mask_rounded_rect_impl(pctx, image, rect, None)
 }
 
 /// Apply a rounded-rect mask while retaining the original box geometry for a
-/// cropped source image. The 40-byte buffer contains the six radius/mode
-/// values followed by mask_x, mask_y, mask_w, and mask_h in output NDC.
+/// cropped source image. `rect` holds the six radius/mode values followed by
+/// mask_x, mask_y, mask_w, and mask_h in output NDC.
 pub(crate) fn image_mask_rounded_rect_region(
     pctx: &mut PaintContext,
     image: u64,
-    rect_ptr: *const u8,
-    out_image: *mut u64,
-) -> i32 {
-    if rect_ptr.is_null() {
-        return ERR_INVALID_ARG;
-    }
-    // SAFETY: this internal boundary requires the caller's 40-byte region
-    // buffer; the public six-float function above keeps its original contract.
-    let params: &[f32] = unsafe { std::slice::from_raw_parts(rect_ptr as *const f32, 10) };
-    let mask_rect = [params[6], params[7], params[8], params[9]];
-    image_mask_rounded_rect_impl(pctx, image, rect_ptr, out_image, Some(mask_rect))
+    rect: &[f32; 10],
+) -> Result<u64> {
+    let base = [rect[0], rect[1], rect[2], rect[3], rect[4], rect[5]];
+    image_mask_rounded_rect_impl(pctx, image, &base, Some([rect[6], rect[7], rect[8], rect[9]]))
 }
 

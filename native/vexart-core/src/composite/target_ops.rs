@@ -1,26 +1,18 @@
 // native/vexart-core/src/composite/target_ops.rs
 // Target lifecycle and layer/scissor operations.
 
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+use crate::error::{Error, Result};
 use crate::paint::PaintContext;
 
-/// Create an offscreen target in the registry. Returns OK with handle in `*out_handle`.
-pub(crate) fn target_create(
-    pctx: &mut PaintContext,
-    width: u32,
-    height: u32,
-    out_handle: *mut u64,
-) -> i32 {
-    if out_handle.is_null() {
-        return ERR_INVALID_ARG;
-    }
+/// Create an offscreen target in the registry and return its handle.
+pub(crate) fn target_create(pctx: &mut PaintContext, width: u32, height: u32) -> Result<u64> {
     if width == 0 || height == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target size must be non-zero"));
     }
 
     let max_dim = pctx.wgpu.device.limits().max_texture_dimension_2d;
     if width > max_dim || height > max_dim {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target exceeds the maximum texture dimension"));
     }
 
     let current_frame = pctx.frame;
@@ -28,24 +20,19 @@ pub(crate) fn target_create(
         .texture_pool
         .acquire(&pctx.wgpu.device, width, height, current_frame);
 
-    // SAFETY: out_handle is non-null (checked above) and valid (caller contract).
-    let handle_ref = unsafe { &mut *out_handle };
-    let rec = match pctx
+    let mut handle = 0u64;
+    let rec = pctx
         .targets
-        .create_with_texture(width, height, texture, view, handle_ref)
-    {
-        Some(r) => r,
-        None => return ERR_INVALID_ARG,
-    };
-    let handle = *handle_ref;
+        .create_with_texture(width, height, texture, view, &mut handle)
+        .ok_or_else(|| Error::invalid("target row size overflows the copy alignment"))?;
     pctx.targets.insert(handle, rec);
-    OK
+    Ok(handle)
 }
 
 /// Destroy an offscreen target, releasing GPU memory.
-pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> i32 {
+pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()> {
     if handle == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
     if let Some(rec) = pctx.targets.remove(handle) {
         let (texture, view, width, height) = rec.into_texture_and_view();
@@ -57,9 +44,9 @@ pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> i32 {
             height,
             current_frame,
         );
-        OK
+        Ok(())
     } else {
-        ERR_INVALID_HANDLE
+        Err(Error::InvalidHandle)
     }
 }
 
@@ -69,42 +56,33 @@ pub(crate) fn target_begin_layer(
     handle: u64,
     load_mode: u32,
     clear_rgba: u32,
-) -> i32 {
+) -> Result<()> {
     if handle == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
     // Extract device pointer before borrowing pctx.targets.
     // SAFETY: pctx.wgpu.device is stable; the raw pointer is valid for this call.
     let device_ptr: *const wgpu::Device = &pctx.wgpu.device as *const wgpu::Device;
-    match pctx
-        .targets
+    pctx.targets
         .begin_layer(unsafe { &*device_ptr }, handle, load_mode, clear_rgba)
-    {
-        Ok(()) => OK,
-        Err(code) => code,
-    }
 }
 
 /// End a layer: submit the encoder to the queue and return the target to rested state.
-pub(crate) fn target_end_layer(pctx: &mut PaintContext, handle: u64) -> i32 {
+pub(crate) fn target_end_layer(pctx: &mut PaintContext, handle: u64) -> Result<()> {
     if handle == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
     // Extract queue pointer before borrowing pctx.targets.
     // SAFETY: pctx.wgpu.queue is stable; the raw pointer is valid for this call.
     let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue as *const wgpu::Queue;
-    let res = match pctx.targets.end_layer(unsafe { &*queue_ptr }, handle) {
-        Ok(retained) => {
-            let current_frame = pctx.frame;
-            for rec in retained {
-                let (texture, view, width, height) = rec.into_texture_and_view();
-                pctx.texture_pool
-                    .release(texture, view, width, height, current_frame);
-            }
-            OK
+    let res = pctx.targets.end_layer(unsafe { &*queue_ptr }, handle).map(|retained| {
+        let current_frame = pctx.frame;
+        for rec in retained {
+            let (texture, view, width, height) = rec.into_texture_and_view();
+            pctx.texture_pool
+                .release(texture, view, width, height, current_frame);
         }
-        Err(code) => code,
-    };
+    });
     pctx.on_frame_complete();
     res
 }
@@ -117,28 +95,22 @@ pub(crate) fn target_set_scissor(
     y: u32,
     width: u32,
     height: u32,
-) -> i32 {
+) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
-    let rec = match pctx.targets.get_mut(target) {
-        Some(r) => r,
-        None => return ERR_INVALID_HANDLE,
-    };
+    let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     rec.set_scissor(x, y, width, height);
-    OK
+    Ok(())
 }
 
 /// Reset/clear hardware scissor rectangle on an offscreen render target.
-pub(crate) fn target_reset_scissor(pctx: &mut PaintContext, target: u64) -> i32 {
+pub(crate) fn target_reset_scissor(pctx: &mut PaintContext, target: u64) -> Result<()> {
     if target == 0 {
-        return ERR_INVALID_ARG;
+        return Err(Error::invalid("target handle must be non-zero"));
     }
-    let rec = match pctx.targets.get_mut(target) {
-        Some(r) => r,
-        None => return ERR_INVALID_HANDLE,
-    };
+    let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     rec.clear_scissor();
-    OK
+    Ok(())
 }
 

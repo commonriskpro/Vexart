@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::wire::{GRAPH_MAGIC, GRAPH_VERSION};
-use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE};
+use crate::error::Error;
 use crate::kitty::writer::test_sink::TestSink;
 use crate::paint::instances::BridgeShapeRectInstance;
 use crate::types::NativePresentationStats;
@@ -128,14 +128,14 @@ fn test_error_mapping_matches_the_c_codes() {
     assert!(!context.has_gpu(), "construction must not touch the GPU");
 
     // Argument validation happens before any GPU is needed.
-    assert_eq!(context.set_transport_mode(1).unwrap_err().code(), ERR_INVALID_ARG);
+    assert!(matches!(context.set_transport_mode(1).unwrap_err(), Error::InvalidArg(_)));
     assert_eq!(context.transport_mode(), 0);
 
     let Some(mut context) = gpu_context() else { return };
-    assert_eq!(context.set_scissor(TargetId::DEFAULT, 0, 0, 4, 4).unwrap_err().code(), ERR_INVALID_ARG);
-    assert_eq!(context.set_scissor(TargetId(999_999), 0, 0, 4, 4).unwrap_err().code(), ERR_INVALID_HANDLE);
+    assert!(matches!(context.set_scissor(TargetId::DEFAULT, 0, 0, 4, 4).unwrap_err(), Error::InvalidArg(_)));
+    assert_eq!(context.set_scissor(TargetId(999_999), 0, 0, 4, 4).unwrap_err(), Error::InvalidHandle);
     let target = context.create_target(4, 4).unwrap();
-    assert_eq!(context.dispatch(target, &[0xde; 32]).unwrap_err().code(), ERR_INVALID_ARG);
+    assert!(matches!(context.dispatch(target, &[0xde; 32]).unwrap_err(), Error::InvalidArg(_)));
 }
 
 /// The segment name the terminal was told about in an `t=s` escape.
@@ -311,7 +311,7 @@ fn test_image_asset_reference_counting() {
     let references = |context: &Context| context.paint_ref().unwrap().images.get(&image.raw()).map(|record| record.references);
 
     context.touch_image(image).unwrap();
-    assert_eq!(context.touch_image(ImageId(999_999)).unwrap_err().code(), ERR_INVALID_ARG);
+    assert!(matches!(context.touch_image(ImageId(999_999)).unwrap_err(), Error::InvalidArg(_)));
 
     context.retain_image(image).unwrap();
     assert_eq!(references(&context), Some(2));
@@ -320,8 +320,8 @@ fn test_image_asset_reference_counting() {
     context.release_image(image).unwrap();
     assert_eq!(references(&context), None, "the last release frees the image");
 
-    assert_eq!(context.release_image(image).unwrap_err().code(), ERR_INVALID_ARG);
-    assert_eq!(context.retain_image(image).unwrap_err().code(), ERR_INVALID_ARG);
+    assert!(matches!(context.release_image(image).unwrap_err(), Error::InvalidArg(_)));
+    assert!(matches!(context.retain_image(image).unwrap_err(), Error::InvalidArg(_)));
 }
 
 #[test]

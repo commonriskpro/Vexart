@@ -19,7 +19,6 @@ mod text;
 mod types;
 
 pub mod error;
-pub mod status;
 pub mod wire;
 
 pub use context::{

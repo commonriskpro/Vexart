@@ -51,7 +51,7 @@ mod present;
 mod text;
 
 use crate::composite::{self, BridgeLayerBatchItem};
-use crate::error::{check, Error, Result};
+use crate::error::{Error, Result};
 use crate::kitty::transport::Transport;
 use crate::kitty::writer::Sink;
 use crate::paint::{Dispatch, PaintContext};
@@ -251,15 +251,13 @@ impl Context {
     /// Create an offscreen RGBA8 render target.
     pub fn create_target(&mut self, width: u32, height: u32) -> Result<TargetId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut handle = 0u64;
-        check(composite::target_create(paint, width, height, &mut handle))?;
-        Ok(TargetId(handle))
+        composite::target_create(paint, width, height).map(TargetId)
     }
 
     /// Destroy a target and return its texture to the pool.
     pub fn destroy_target(&mut self, target: TargetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::target_destroy(paint, target.0))
+        composite::target_destroy(paint, target.0)
     }
 
     /// Drop every pooled texture (see `vexart_composite_pool_clear`).
@@ -271,25 +269,25 @@ impl Context {
     /// Begin a render layer on `target`; `load_mode` 0 clears to `clear_rgba`.
     pub fn begin_layer(&mut self, target: TargetId, load_mode: u32, clear_rgba: u32) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::target_begin_layer(paint, target.0, load_mode, clear_rgba))
+        composite::target_begin_layer(paint, target.0, load_mode, clear_rgba)
     }
 
     /// End the active layer and submit its GPU work.
     pub fn end_layer(&mut self, target: TargetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::target_end_layer(paint, target.0))
+        composite::target_end_layer(paint, target.0)
     }
 
     /// Set the hardware scissor rectangle of a target.
     pub fn set_scissor(&mut self, target: TargetId, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::target_set_scissor(paint, target.0, x, y, width, height))
+        composite::target_set_scissor(paint, target.0, x, y, width, height)
     }
 
     /// Clear the hardware scissor rectangle of a target.
     pub fn reset_scissor(&mut self, target: TargetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::target_reset_scissor(paint, target.0))
+        composite::target_reset_scissor(paint, target.0)
     }
 
     // ─── Painting ──────────────────────────────────────────────────────────
@@ -430,9 +428,7 @@ impl Context {
         clear_rgba: u32,
     ) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::composite_render_image_layer(
-            paint, target.0, image.0, x, y, w, h, z, clear_rgba,
-        ))
+        composite::composite_render_image_layer(paint, target.0, image.0, x, y, w, h, z, clear_rgba)
     }
 
     /// Composite an image using an explicit transformed quad + opacity
@@ -446,9 +442,7 @@ impl Context {
     ) -> Result<()> {
         let params = transform_params(params)?;
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::composite_render_image_transform_layer(
-            paint, target.0, image.0, params, clear_rgba,
-        ))
+        composite::composite_render_image_transform_layer(paint, target.0, image.0, &params, clear_rgba)
     }
 
     /// Composite one retained source target onto another using only transform/opacity
@@ -462,9 +456,7 @@ impl Context {
     ) -> Result<()> {
         let params = transform_params(params)?;
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::composite_update_uniform(
-            paint, target.0, source.0, params, clear_rgba,
-        ))
+        composite::composite_update_uniform(paint, target.0, source.0, &params, clear_rgba)
     }
 
     /// Composite a batch of layer items onto a target in a single render pass.
@@ -473,7 +465,7 @@ impl Context {
             return Ok(());
         }
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::composite_layers_batch(paint, target.0, items))
+        composite::composite_layers_batch(paint, target.0, items)
     }
 
     /// Extract a rectangular region of a target into a new image.
@@ -486,9 +478,7 @@ impl Context {
         h: u32,
     ) -> Result<ImageId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut image = 0u64;
-        check(composite::copy_region_to_image(paint, target.0, x, y, w, h, &mut image))?;
-        Ok(ImageId(image))
+        composite::copy_region_to_image(paint, target.0, x, y, w, h).map(ImageId)
     }
 
     /// Apply backdrop blur and the 7-op colour filter chain to an image, returning a new image.
@@ -519,49 +509,27 @@ impl Context {
         }
 
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut out = 0u64;
-        check(composite::image_filter_backdrop(
-            paint,
-            image.0,
-            params.as_ptr() as *const u8,
-            std::mem::size_of_val(params) as u32,
-            &mut out,
-        ))?;
-        Ok(ImageId(out))
+        composite::image_filter_backdrop(paint, image.0, params).map(ImageId)
     }
 
     /// Mask an image with a rounded-rect SDF. `rect`: radius_uniform, tl, tr, br, bl, mode.
     pub fn mask_rounded_rect(&mut self, image: ImageId, rect: &[f32; 6]) -> Result<ImageId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut out = 0u64;
-        check(composite::image_mask_rounded_rect(
-            paint,
-            image.0,
-            rect.as_ptr() as *const u8,
-            &mut out,
-        ))?;
-        Ok(ImageId(out))
+        composite::image_mask_rounded_rect(paint, image.0, rect).map(ImageId)
     }
 
     /// Mask with an explicit source-box region. `rect`: the six values of `mask_rounded_rect`
     /// followed by mask_x, mask_y, mask_w, mask_h in output NDC.
     pub fn mask_rounded_rect_region(&mut self, image: ImageId, rect: &[f32; 10]) -> Result<ImageId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut out = 0u64;
-        check(composite::image_mask_rounded_rect_region(
-            paint,
-            image.0,
-            rect.as_ptr() as *const u8,
-            &mut out,
-        ))?;
-        Ok(ImageId(out))
+        composite::image_mask_rounded_rect_region(paint, image.0, rect).map(ImageId)
     }
 
     /// Fused clipped-region composite. Consumes `src` on success.
     /// `params`: dest_x, dest_y, w, h, src_x, src_y.
     pub fn render_clipped_region(&mut self, dest: TargetId, src: TargetId, params: &[u32; 6]) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        check(composite::composite_render_clipped_region(paint, dest.0, src.0, params))
+        composite::composite_render_clipped_region(paint, dest.0, src.0, params)
     }
 
     /// Whether the clip-chain emulation is byte-identical to the legacy chain on this GPU.
@@ -574,10 +542,8 @@ impl Context {
     /// (needs `width*height*4` bytes).
     pub fn readback_rgba(&mut self, target: TargetId, dst: &mut [u8]) -> Result<FrameStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        let mut stats = FrameStats::default();
-        let cap = u32::try_from(dst.len()).unwrap_or(u32::MAX);
-        check(composite::readback_rgba(paint, target.0, dst.as_mut_ptr(), cap, &mut stats))?;
-        Ok(stats)
+        composite::readback_rgba(paint, target.0, dst)?;
+        Ok(FrameStats::default())
     }
 
     // ─── Resources ─────────────────────────────────────────────────────────
@@ -619,15 +585,15 @@ impl Drop for Context {
     }
 }
 
-/// The 48 bytes of one `BridgeImageTransformInstance`.
-fn transform_params(params: &[u8]) -> Result<&[u8]> {
+/// Decode one `BridgeImageTransformInstance` (48 bytes, any alignment).
+fn transform_params(params: &[u8]) -> Result<crate::paint::instances::BridgeImageTransformInstance> {
     let expected = std::mem::size_of::<crate::paint::instances::BridgeImageTransformInstance>();
     if params.len() < expected {
         return Err(Error::invalid(format!(
             "transform params must be {expected} bytes (BridgeImageTransformInstance)"
         )));
     }
-    Ok(&params[..expected])
+    Ok(bytemuck::pod_read_unaligned(&params[..expected]))
 }
 
 #[cfg(test)]

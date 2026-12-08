@@ -19,6 +19,7 @@ pub mod kitty;
 pub mod paint;
 pub mod panic;
 pub mod resource;
+pub mod status;
 
 /// The one `Context` the C ABI shares (created on first use). Every export that touches
 /// native state takes this lock for the whole call, exactly as the former paint lock was
@@ -40,7 +41,7 @@ pub(crate) fn fail(error: Error) -> i32 {
         other => other.to_string(),
     };
     set_last_error(message);
-    error.code()
+    status::code(&error)
 }
 
 /// Map a unit result to a C status.
@@ -48,5 +49,44 @@ pub(crate) fn status(result: Result<()>) -> i32 {
     match result {
         Ok(()) => OK,
         Err(error) => fail(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use error::{clear_last_error, vexart_copy_last_error, vexart_get_last_error_length};
+
+    fn last_error() -> String {
+        let len = vexart_get_last_error_length();
+        let mut buf = vec![0u8; len as usize];
+        let copied = vexart_copy_last_error(buf.as_mut_ptr(), len);
+        String::from_utf8(buf[..copied as usize].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn test_fail_maps_each_error_to_its_code_and_message() {
+        let cases = [
+            (Error::InvalidArg("bad width".into()), status::ERR_INVALID_ARG, "bad width"),
+            (Error::InvalidHandle, status::ERR_INVALID_HANDLE, "invalid handle"),
+            (Error::GpuDeviceLost, status::ERR_GPU_DEVICE_LOST, "GPU device unavailable"),
+            (Error::Transport("pipe closed".into()), status::ERR_KITTY_TRANSPORT, "pipe closed"),
+            (Error::InvalidFont("no face".into()), status::ERR_INVALID_FONT, "no face"),
+            (Error::GpuInit("no adapter".into()), status::ERR_PANIC, "panic: no adapter"),
+        ];
+        for (error, code, message) in cases {
+            clear_last_error();
+            assert_eq!(fail(error), code);
+            assert_eq!(last_error(), message);
+        }
+        clear_last_error();
+        assert_eq!(fail(Error::ShmRingFull), status::ERR_SHM_RING_FULL);
+        assert!(last_error().contains("awaiting terminal consumption"));
+    }
+
+    #[test]
+    fn test_status_maps_results() {
+        assert_eq!(status(Ok(())), OK);
+        assert_eq!(status(Err(Error::InvalidHandle)), status::ERR_INVALID_HANDLE);
     }
 }

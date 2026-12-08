@@ -41,11 +41,9 @@ pub(crate) use effects::{
 pub(crate) use effects::{remove_temp_image, render_blur_image};
 
 #[cfg(test)]
-pub(crate) use crate::status::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, OK};
+pub(crate) use crate::error::Error;
 #[cfg(test)]
 pub(crate) use crate::paint::PaintContext;
-#[cfg(test)]
-pub(crate) use crate::types::FrameStats;
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

@@ -1,5 +1,4 @@
 use super::*;
-use crate::status::ERR_INVALID_ARG;
 use nix::sys::stat::fstat;
 use std::os::fd::AsRawFd;
 
@@ -33,10 +32,10 @@ fn test_shm_prepare_invalid_args_returns_err() {
     let data = [0u8; 4];
 
     let empty_name = state.prepare(b"", &data, 0o600).unwrap_err();
-    assert_eq!(empty_name.code(), ERR_INVALID_ARG, "empty name is invalid");
+    assert!(matches!(empty_name, Error::InvalidArg(_)), "empty name is invalid");
 
     let empty_data = state.prepare(b"/vexart_test_invalid", &[], 0o600).unwrap_err();
-    assert_eq!(empty_data.code(), ERR_INVALID_ARG, "empty data is invalid");
+    assert!(matches!(empty_data, Error::InvalidArg(_)), "empty data is invalid");
     assert_eq!(state.handle_count(), 0);
 }
 
@@ -76,7 +75,7 @@ fn test_shm_prepare_invalid_name_returns_err() {
     // Name with embedded NUL byte.
     let mut state = ShmState::new();
     let err = state.prepare(b"/vexart\x00test", &[0u8; 4], 0o600).unwrap_err();
-    assert_eq!(err.code(), ERR_INVALID_ARG, "embedded NUL is invalid");
+    assert!(matches!(err, Error::InvalidArg(_)), "embedded NUL is invalid");
 }
 
 #[test]
@@ -121,8 +120,8 @@ fn native_prepare_uses_unique_private_payload_and_consumption_probe() {
 #[test]
 fn consumption_probe_rejects_unknown_handles() {
     let state = ShmState::new();
-    assert_eq!(state.is_consumed(0).unwrap_err().code(), ERR_INVALID_ARG);
-    assert_eq!(state.is_consumed(u64::MAX).unwrap_err().code(), ERR_INVALID_ARG);
+    assert!(matches!(state.is_consumed(0).unwrap_err(), Error::InvalidArg(_)));
+    assert!(matches!(state.is_consumed(u64::MAX).unwrap_err(), Error::InvalidArg(_)));
 }
 
 #[test]

@@ -417,7 +417,7 @@ impl Context {
             return Ok(FrameStats::default());
         }
 
-        crate::error::check(text::dispatch_glyph_instances(pctx, target.0, &instances))?;
+        text::dispatch_glyph_instances(pctx, target.0, &instances)?;
         Ok(FrameStats {
             primitives: instances.len() as u32,
             draw_calls: 1,
@@ -568,7 +568,7 @@ impl Context {
         }
 
         let total_glyphs = instances.len() as u32;
-        crate::error::check(text::dispatch_glyph_instances(pctx, target.0, &instances))?;
+        text::dispatch_glyph_instances(pctx, target.0, &instances)?;
         Ok(total_glyphs)
     }
 }
