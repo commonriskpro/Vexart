@@ -14,7 +14,8 @@ fn test_atlas_page_new() {
     assert_eq!(page.count, 0);
     assert!(!page.is_full());
     assert!(page.dirty);
-    assert_eq!(page.rgba.len(), (PAGE_SIZE * PAGE_SIZE * 4) as usize);
+    assert!(page.staged.is_empty(), "a new page holds no texels on the CPU");
+    assert_eq!(page.staged.capacity(), 0);
 }
 
 #[test]
@@ -176,9 +177,11 @@ fn test_atlas_page_write_glyph_records_dirty_subregion() {
             y: GLYPH_PAD,
             width: 32,
             height: 32,
+            offset: 0,
         }
     );
     assert!(page.dirty);
+    assert_eq!(page.staged.len(), 32 * 32 * 4);
 
     // Second glyph at col=1, row=0
     page.write_glyph(1, 0, &img);
@@ -190,6 +193,28 @@ fn test_atlas_page_write_glyph_records_dirty_subregion() {
             y: GLYPH_PAD,
             width: 32,
             height: 32,
+            offset: 32 * 32 * 4,
         }
     );
+    assert_eq!(page.staged.len(), 2 * 32 * 32 * 4);
+
+    // Staged texels are the glyph's RGB with opaque alpha, row by row.
+    let mut tinted = image::RgbImage::new(32, 32);
+    tinted.put_pixel(1, 0, image::Rgb([10, 20, 30]));
+    tinted.put_pixel(0, 1, image::Rgb([40, 50, 60]));
+    page.write_glyph(2, 0, &tinted);
+    let base = page.dirty_subregions[2].offset;
+    assert_eq!(&page.staged[base + 4..base + 8], &[10, 20, 30, 255]);
+    assert_eq!(&page.staged[base + 32 * 4..base + 32 * 4 + 4], &[40, 50, 60, 255]);
+
+    // After the upload nothing stays staged, and a big first batch does not pin its capacity.
+    for slot in 3..300 {
+        page.write_glyph(slot % COLS, slot / COLS, &img);
+    }
+    assert!(page.staged.capacity() > STAGED_RETAIN_BYTES);
+    page.finish_upload();
+    assert!(!page.dirty);
+    assert!(page.dirty_subregions.is_empty());
+    assert!(page.staged.is_empty());
+    assert!(page.staged.capacity() <= STAGED_RETAIN_BYTES);
 }
