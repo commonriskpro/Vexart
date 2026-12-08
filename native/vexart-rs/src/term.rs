@@ -2,7 +2,7 @@
 //! drop, on signals and on panic. Only used with `Presentation::Stdout`.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut SAVED: Option<libc::termios> = None;
@@ -26,19 +26,110 @@ pub fn size() -> Option<TermSize> {
     None
 }
 
-const RESTORE: &[u8] = b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[?1049l";
+/// Which mouse reporting to ask the terminal for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseMode {
+    Off,
+    /// SGR cell coordinates (1006) with any-motion tracking (1003).
+    Cells,
+    /// SGR-Pixel coordinates (1016) with any-motion tracking, like the TypeScript engine.
+    Pixels,
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermOptions {
+    pub mouse: MouseMode,
+    /// Focus in/out reports (1004).
+    pub focus: bool,
+    /// Bracketed paste (2004).
+    pub paste: bool,
+    /// Kitty keyboard protocol, flag 1 ("disambiguate"); tmux gets its own extended-keys mode.
+    pub kitty_keys: bool,
+    pub tmux: bool,
+}
+
+impl TermOptions {
+    /// Alternate screen, hidden cursor and raw input only (what the benchmark example uses).
+    pub const MINIMAL: TermOptions = TermOptions { mouse: MouseMode::Off, focus: false, paste: false, kitty_keys: false, tmux: false };
+
+    /// Everything an interactive app wants; `tmux` is read from the environment.
+    pub fn interactive() -> TermOptions {
+        TermOptions {
+            mouse: MouseMode::Pixels,
+            focus: true,
+            paste: true,
+            kitty_keys: true,
+            tmux: std::env::var_os("TMUX").is_some(),
+        }
+    }
+
+    /// The bytes written on entry.
+    pub fn enter_sequence(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        match self.mouse {
+            MouseMode::Off => {}
+            MouseMode::Cells => out.extend_from_slice(b"\x1b[?1003h\x1b[?1006h"),
+            MouseMode::Pixels => out.extend_from_slice(b"\x1b[?1003h\x1b[?1016h"),
+        }
+        if self.focus {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        if self.tmux {
+            out.extend_from_slice(b"\x1b[>4;1m");
+        } else if self.kitty_keys {
+            out.extend_from_slice(b"\x1b[>1u");
+        }
+        out
+    }
+
+    /// The bytes written on exit, undoing `enter_sequence` in reverse.
+    pub fn leave_sequence(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.tmux {
+            out.extend_from_slice(b"\x1b[>4;0m");
+        } else if self.kitty_keys {
+            out.extend_from_slice(b"\x1b[<u");
+        }
+        if self.paste {
+            out.extend_from_slice(b"\x1b[?2004l");
+        }
+        if self.focus {
+            out.extend_from_slice(b"\x1b[?1004l");
+        }
+        match self.mouse {
+            MouseMode::Off => {}
+            MouseMode::Cells => out.extend_from_slice(b"\x1b[?1006l\x1b[?1003l"),
+            MouseMode::Pixels => out.extend_from_slice(b"\x1b[?1016l\x1b[?1003l"),
+        }
+        out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?25h\x1b[?1049l");
+        out
+    }
+}
+
+const LEAVE_CAP: usize = 256;
+static mut LEAVE_BUF: [u8; LEAVE_CAP] = [0; LEAVE_CAP];
+static LEAVE_LEN: AtomicUsize = AtomicUsize::new(0);
+static OUT_FD: AtomicI32 = AtomicI32::new(1);
+static IN_FD: AtomicI32 = AtomicI32::new(0);
+
+/// Undo the terminal setup. Only async-signal-safe calls (`write`, `tcsetattr`), so it can run
+/// from a signal handler and from the panic hook.
 fn restore() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
-    let mut out = std::io::stdout();
-    let _ = out.write_all(RESTORE);
-    let _ = out.flush();
-    // SAFETY: SAVED is written once in `enter` before ACTIVE is set.
+    let out = OUT_FD.load(Ordering::SeqCst);
+    let len = LEAVE_LEN.load(Ordering::SeqCst).min(LEAVE_CAP);
+    // SAFETY: LEAVE_BUF and SAVED are written once in `enter_on` before ACTIVE is set.
     unsafe {
+        let buf = std::ptr::addr_of!(LEAVE_BUF) as *const u8;
+        libc::write(out, buf as *const libc::c_void, len);
         if let Some(saved) = (*std::ptr::addr_of!(SAVED)).as_ref() {
-            libc::tcsetattr(0, libc::TCSANOW, saved);
+            libc::tcsetattr(IN_FD.load(Ordering::SeqCst), libc::TCSANOW, saved);
         }
     }
 }
@@ -54,26 +145,45 @@ pub struct TermGuard(());
 impl TermGuard {
     /// Alternate screen, hidden cursor, raw stdin (when it is a tty).
     pub fn enter() -> TermGuard {
-        if unsafe { libc::isatty(0) } == 1 {
+        Self::enter_with(TermOptions::MINIMAL)
+    }
+
+    /// Set the terminal up on stdin/stdout as `opts` says, and install restore hooks.
+    pub fn enter_with(opts: TermOptions) -> TermGuard {
+        Self::enter_on(0, 1, opts, true)
+    }
+
+    /// `enter_with` on explicit descriptors (a pty in tests). `hooks` installs the panic hook
+    /// and the SIGINT/SIGTERM/SIGHUP handlers.
+    pub fn enter_on(in_fd: i32, out_fd: i32, opts: TermOptions, hooks: bool) -> TermGuard {
+        IN_FD.store(in_fd, Ordering::SeqCst);
+        OUT_FD.store(out_fd, Ordering::SeqCst);
+        if unsafe { libc::isatty(in_fd) } == 1 {
             let mut t: libc::termios = unsafe { std::mem::zeroed() };
-            if unsafe { libc::tcgetattr(0, &mut t) } == 0 {
+            if unsafe { libc::tcgetattr(in_fd, &mut t) } == 0 {
                 unsafe { *std::ptr::addr_of_mut!(SAVED) = Some(t) };
                 unsafe { libc::cfmakeraw(&mut t) };
-                unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+                unsafe { libc::tcsetattr(in_fd, libc::TCSANOW, &t) };
             }
         }
+        let leave = opts.leave_sequence();
+        let n = leave.len().min(LEAVE_CAP);
+        // SAFETY: nothing reads LEAVE_BUF until ACTIVE is true, set just below.
+        unsafe { std::ptr::copy_nonoverlapping(leave.as_ptr(), std::ptr::addr_of_mut!(LEAVE_BUF) as *mut u8, n) };
+        LEAVE_LEN.store(n, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore();
-            previous(info);
-        }));
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+        if hooks {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore();
+                previous(info);
+            }));
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+            }
         }
-        let mut out = std::io::stdout();
-        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
-        let _ = out.flush();
+        let seq = opts.enter_sequence();
+        unsafe { libc::write(out_fd, seq.as_ptr() as *const libc::c_void, seq.len()) };
         TermGuard(())
     }
 }
@@ -82,6 +192,35 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         restore();
     }
+}
+
+static WINCH_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_winch(_: libc::c_int) {
+    let fd = WINCH_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = 1u8;
+        unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+    }
+}
+
+/// Start reporting terminal resizes: returns the read end of a non-blocking pipe that
+/// receives one byte per SIGWINCH (poll it together with stdin).
+pub fn watch_resize() -> i32 {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return -1;
+    }
+    for fd in fds {
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    WINCH_FD.store(fds[1], Ordering::Relaxed);
+    unsafe { libc::signal(libc::SIGWINCH, on_winch as *const () as libc::sighandler_t) };
+    fds[0]
 }
 
 /// Send the DSR status query (`ESC [ 5 n`) and block until the terminal answers `ESC [ 0 n`.

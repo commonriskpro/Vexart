@@ -1,0 +1,85 @@
+//! One-shot and repeating timers for the run loop. Timers have no thread of their own: the
+//! loop sleeps in `poll(2)` until the earliest deadline, so an app with no timers and no input
+//! sleeps forever (zero CPU).
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimerId(u64);
+
+struct Timer {
+    id: u64,
+    due: Instant,
+    every: Option<Duration>,
+    callback: Box<dyn FnMut()>,
+}
+
+#[derive(Default)]
+struct Timers {
+    list: Vec<Timer>,
+    next: u64,
+}
+
+thread_local! {
+    static TIMERS: RefCell<Timers> = RefCell::new(Timers::default());
+}
+
+fn add(after: Duration, every: Option<Duration>, callback: Box<dyn FnMut()>) -> TimerId {
+    TIMERS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.next += 1;
+        let id = t.next;
+        t.list.push(Timer { id, due: Instant::now() + after, every, callback });
+        TimerId(id)
+    })
+}
+
+/// Run `f` once, `after` from now, on the app's thread (inside its reactive root).
+pub fn set_timeout(after: Duration, f: impl FnOnce() + 'static) -> TimerId {
+    let mut f = Some(f);
+    add(after, None, Box::new(move || {
+        if let Some(f) = f.take() {
+            f()
+        }
+    }))
+}
+
+/// Run `f` every `period` (the first run is one period from now).
+pub fn set_interval(period: Duration, f: impl FnMut() + 'static) -> TimerId {
+    add(period, Some(period), Box::new(f))
+}
+
+pub fn clear_timer(id: TimerId) {
+    TIMERS.with(|t| t.borrow_mut().list.retain(|x| x.id != id.0));
+}
+
+pub fn timer_count() -> usize {
+    TIMERS.with(|t| t.borrow().list.len())
+}
+
+/// Time until the earliest timer is due (`None` when there is no timer).
+pub fn next_deadline(now: Instant) -> Option<Duration> {
+    TIMERS.with(|t| t.borrow().list.iter().map(|x| x.due.saturating_duration_since(now)).min())
+}
+
+/// Run every timer that is due at `now`. Callbacks may add or clear timers. Returns how many ran.
+pub fn run_due(now: Instant) -> usize {
+    let mut ran = 0;
+    loop {
+        let due = TIMERS.with(|t| {
+            let mut t = t.borrow_mut();
+            let at = t.list.iter().position(|x| x.due <= now)?;
+            Some(t.list.remove(at))
+        });
+        let Some(mut timer) = due else { return ran };
+        ran += 1;
+        (timer.callback)();
+        if let Some(period) = timer.every {
+            // Next run after this one finished; skip missed periods instead of bursting.
+            let next = timer.due + period;
+            timer.due = if next > now { next } else { now + period };
+            TIMERS.with(|t| t.borrow_mut().list.push(timer));
+        }
+    }
+}

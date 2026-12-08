@@ -2,23 +2,35 @@
 //! No proc macro. A builder is a plain description (`El`); `Tree::mount` turns it into nodes
 //! and creates the effects of its reactive props.
 
+use crate::events::{Class, Event, Handlers};
 use crate::reactive::{bind, IntoReactive, Reactive};
 use crate::style::*;
-use crate::tree::{Change, NodeId, Tree};
+use crate::tree::{Change, Ext, NodeId, Tree};
+use std::rc::Rc;
 use vexart_core::Color;
 
-type Binder = Box<dyn FnOnce(NodeId)>;
+pub(crate) type Binder = Box<dyn FnOnce(NodeId)>;
 
 pub struct El {
-    text: Option<String>,
-    style: Style,
-    tstyle: TextStyle,
-    binds: Vec<Binder>,
-    children: Vec<El>,
+    pub(crate) text: Option<String>,
+    pub(crate) style: Style,
+    pub(crate) tstyle: TextStyle,
+    pub(crate) family: Option<String>,
+    pub(crate) ext: Option<Box<Ext>>,
+    pub(crate) binds: Vec<Binder>,
+    pub(crate) children: Vec<El>,
 }
 
 pub fn boxed() -> El {
-    El { text: None, style: Style::default(), tstyle: TextStyle::default(), binds: Vec::new(), children: Vec::new() }
+    El {
+        text: None,
+        style: Style::default(),
+        tstyle: TextStyle::default(),
+        family: None,
+        ext: None,
+        binds: Vec::new(),
+        children: Vec::new(),
+    }
 }
 
 /// A text node. `content` may be a `&str`, a `String` or a closure/signal returning `String`.
@@ -85,6 +97,10 @@ impl El {
         self
     }
 
+    fn ext(&mut self) -> &mut Ext {
+        self.ext.get_or_insert_with(Default::default)
+    }
+
     pub fn row(mut self) -> Self {
         self.style.dir = Dir::Row;
         self
@@ -102,6 +118,12 @@ impl El {
     /// Uniform padding.
     pub fn padding(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.style.padding = [v; 4], |v| Change::Padding([v; 4]))
+    }
+
+    /// Horizontal and vertical padding.
+    pub fn padding_xy(mut self, x: f32, y: f32) -> Self {
+        self.style.padding = [y, x, y, x];
+        self
     }
 
     pub fn width(self, v: impl IntoReactive<Dim>) -> Self {
@@ -166,6 +188,172 @@ impl El {
         self.prop(v, |e, v| e.tstyle.weight = v, Change::TextWeight)
     }
 
+    pub fn italic(self, v: impl IntoReactive<bool>) -> Self {
+        self.prop(v, |e, v| e.tstyle.italic = v, Change::TextItalic)
+    }
+
+    /// Horizontal alignment of the text lines inside the node's box.
+    pub fn text_align(self, v: impl IntoReactive<TextAlign>) -> Self {
+        self.prop(v, |e, v| e.tstyle.align = v, Change::TextAlign)
+    }
+
+    /// Never wrap at the box width.
+    pub fn nowrap(self, v: impl IntoReactive<bool>) -> Self {
+        self.prop(v, |e, v| e.tstyle.nowrap = v, Change::TextNoWrap)
+    }
+
+    /// Line height in pixels (default `1.2 * size`).
+    pub fn line_height(self, v: impl IntoReactive<f32>) -> Self {
+        self.prop(v, |e, v| e.tstyle.line_height = v, Change::TextLineHeight)
+    }
+
+    /// Font family fallback list, e.g. `"JetBrains Mono, monospace"`.
+    pub fn family(mut self, families: &str) -> Self {
+        self.family = Some(families.to_owned());
+        self
+    }
+
+    pub fn overflow(self, v: impl IntoReactive<[Overflow; 2]>) -> Self {
+        self.prop(v, |e, v| e.style.overflow = v, Change::Overflow)
+    }
+
+    /// Clip children to the box.
+    pub fn clip(self) -> Self {
+        self.overflow([Overflow::Hidden; 2])
+    }
+
+    /// A vertically scrolling box (wheel, keys, or a bound offset).
+    pub fn scroll_y(self) -> Self {
+        self.overflow([Overflow::Visible, Overflow::Scroll])
+    }
+
+    /// A horizontally scrolling box.
+    pub fn scroll_x(self) -> Self {
+        self.overflow([Overflow::Scroll, Overflow::Visible])
+    }
+
+    /// Bind the scroll offset `[x, y]`.
+    pub fn scroll_offset(self, v: impl IntoReactive<[f32; 2]>) -> Self {
+        self.prop(v, |e, v| e.ext().scroll = v, Change::Scroll)
+    }
+
+    pub fn hidden(self, v: impl IntoReactive<bool>) -> Self {
+        self.prop(v, |e, v| e.style.hidden = v, Change::Hidden)
+    }
+
+    /// Take the box out of the flex flow and place it `(left, top)` from the parent's origin.
+    /// It paints in tree order, so a later absolute box covers earlier siblings.
+    pub fn absolute(self, x: f32, y: f32) -> Self {
+        self.prop(Some([x, y]), |e, v| e.style.abs = v, Change::Position)
+    }
+
+    pub fn scrollbar(self, v: impl IntoReactive<Color>) -> Self {
+        self.prop(v, |e, v| e.style.scrollbar = v, Change::Scrollbar)
+    }
+
+    /// Can take keyboard focus (Tab order is tree order).
+    pub fn focusable(mut self) -> Self {
+        self.ext().focusable = true;
+        self
+    }
+
+    pub fn hover_bg(mut self, c: Color) -> Self {
+        self.ext().states[0].bg = Some(c);
+        self
+    }
+
+    pub fn hover_border(mut self, c: Color) -> Self {
+        self.ext().states[0].border = Some(c);
+        self
+    }
+
+    pub fn hover_color(mut self, c: Color) -> Self {
+        self.ext().states[0].text = Some(c);
+        self
+    }
+
+    /// Paint overrides while the node has keyboard focus (the focus-visible hook).
+    pub fn focus_bg(mut self, c: Color) -> Self {
+        self.ext().states[1].bg = Some(c);
+        self
+    }
+
+    pub fn focus_border(mut self, c: Color) -> Self {
+        self.ext().states[1].border = Some(c);
+        self
+    }
+
+    pub fn focus_color(mut self, c: Color) -> Self {
+        self.ext().states[1].text = Some(c);
+        self
+    }
+
+    /// Paint overrides while the mouse button is held on the node.
+    pub fn active_bg(mut self, c: Color) -> Self {
+        self.ext().states[2].bg = Some(c);
+        self
+    }
+
+    pub fn active_border(mut self, c: Color) -> Self {
+        self.ext().states[2].border = Some(c);
+        self
+    }
+
+    pub fn active_color(mut self, c: Color) -> Self {
+        self.ext().states[2].text = Some(c);
+        self
+    }
+
+    fn on(mut self, class: Class, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        let handlers: &mut Handlers = &mut self.ext().handlers;
+        handlers.set(class, Rc::new(f));
+        self
+    }
+
+    /// Mouse released over the node it was pressed on, or Enter/Space on the focused node.
+    pub fn on_press(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Press, f)
+    }
+
+    pub fn on_mouse_down(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::MouseDown, f)
+    }
+
+    pub fn on_mouse_up(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::MouseUp, f)
+    }
+
+    /// The pointer entered the node or a descendant.
+    pub fn on_enter(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Enter, f)
+    }
+
+    pub fn on_leave(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Leave, f)
+    }
+
+    /// A key reached the node (it is focused, or an ancestor of the focused node).
+    pub fn on_key(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Key, f)
+    }
+
+    pub fn on_paste(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Paste, f)
+    }
+
+    /// A wheel tick over the node.
+    pub fn on_scroll(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Scroll, f)
+    }
+
+    pub fn on_focus(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Focus, f)
+    }
+
+    pub fn on_blur(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Blur, f)
+    }
+
     pub fn child(mut self, c: El) -> Self {
         self.children.push(c);
         self
@@ -187,10 +375,19 @@ impl Tree {
     /// Instantiate `el` (and its subtree) as nodes, create the effects of its reactive props
     /// and return its id. Must run inside the reactive root (`App::new` does).
     pub fn mount(&mut self, el: El) -> NodeId {
+        let mut tstyle = el.tstyle;
+        if let Some(f) = &el.family {
+            tstyle.family = self.family_id(f);
+        }
         let id = match el.text {
-            Some(content) => self.create_text(content, el.tstyle),
+            Some(content) => self.create_text_with(content, tstyle, el.style),
             None => self.create_box(el.style),
         };
+        if let Some(ext) = el.ext {
+            if let Some(node) = self.node_mut(id) {
+                node.ext = Some(ext);
+            }
+        }
         for child in el.children {
             let c = self.mount(child);
             self.append(id, c);
