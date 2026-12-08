@@ -25,7 +25,7 @@ pub unsafe extern "C" fn vexart_paint_dispatch(
         } else {
             std::slice::from_raw_parts(graph_ptr, graph_len as usize)
         };
-        match with_context(|ctx| ctx.dispatch(TargetId(target), graph)) {
+        match with_context(|ctx| ctx.dispatch(TargetId::from_raw(target), graph)) {
             Ok(done) => {
                 if done.truncated {
                     set_last_error("paint_dispatch: graph buffer truncated, partial commands skipped");
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn vexart_paint_upload_image(
 /// Free GPU texture. Per design §5.3, task 5a.17.
 #[no_mangle]
 pub extern "C" fn vexart_paint_remove_image(_ctx: u64, image: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.remove_image(ImageId(image)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.remove_image(ImageId::from_raw(image)))) })
 }
 
 /// Render a batch of text items using the MSDF pipeline.
@@ -102,7 +102,7 @@ pub unsafe extern "C" fn vexart_font_render_batch(
             return ERR_INVALID_ARG;
         }
         let batch = std::slice::from_raw_parts(batch_ptr, batch_len as usize);
-        match with_context(|ctx| ctx.render_text_batch(TargetId(target_handle), batch)) {
+        match with_context(|ctx| ctx.render_text_batch_bytes(TargetId::from_raw(target_handle), batch)) {
             Ok(glyphs) => {
                 if !stats_out.is_null() {
                     *stats_out = glyphs;

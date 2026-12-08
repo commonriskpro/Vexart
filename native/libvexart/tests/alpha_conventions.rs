@@ -4,7 +4,7 @@
 #![cfg(feature = "gpu-tests")]
 
 use vexart::ffi::panic::OK;
-use vexart_core::wire::BridgeImageTransformInstance;
+use vexart_core::ImageQuad;
 
 const WIDTH: u32 = 4;
 const HEIGHT: u32 = 4;
@@ -100,7 +100,7 @@ fn render_target_transform(
     width: u32,
     height: u32,
     clear_rgba: u32,
-    instance: BridgeImageTransformInstance,
+    instance: ImageQuad,
 ) -> Vec<u8> {
     let mut target = 0u64;
     let create = unsafe { vexart::vexart_composite_target_create(0, width, height, &mut target) };
@@ -134,15 +134,8 @@ fn render_target_over(source_target: u64, clear_rgba: u32, opacity: f32) -> Vec<
         WIDTH,
         HEIGHT,
         clear_rgba,
-        BridgeImageTransformInstance {
-            p0x: -1.0,
-            p0y: -1.0,
-            p1x: 1.0,
-            p1y: -1.0,
-            p2x: -1.0,
-            p2y: 1.0,
-            p3x: 1.0,
-            p3y: 1.0,
+        ImageQuad {
+            corners: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]],
             opacity,
             ..Default::default()
         },
@@ -245,15 +238,8 @@ fn target_copies_filters_and_masks_preserve_straight_image_color() {
         8,
         8,
         0x0a141eff,
-        BridgeImageTransformInstance {
-            p0x: 0.0,
-            p0y: diagonal,
-            p1x: diagonal,
-            p1y: 0.0,
-            p2x: -diagonal,
-            p2y: 0.0,
-            p3x: 0.0,
-            p3y: -diagonal,
+        ImageQuad {
+            corners: [[0.0, diagonal], [diagonal, 0.0], [-diagonal, 0.0], [0.0, -diagonal]],
             opacity: 1.0,
             ..Default::default()
         },

@@ -10,7 +10,7 @@ use crate::composite::{
     target_begin_layer, target_create, target_destroy, target_end_layer,
 };
 use crate::paint::instances::{BridgeImageTransformInstance, BridgeShapeRectInstance};
-use crate::paint::PaintContext;
+use crate::paint::{Color, LoadMode, PaintContext};
 
 const SIDE: u32 = 256;
 
@@ -135,8 +135,8 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
         let src_view = &pctx.targets.get(src)?.view;
         draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect(), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
         let i1 = copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE).ok()?;
-        target_begin_layer(pctx, crop, 0, 0).ok()?;
-        composite_render_image_layer(pctx, crop, i1, 0.0, 0.0, SIDE as f32, SIDE as f32, 0, 0).ok()?;
+        target_begin_layer(pctx, crop, LoadMode::Clear(Color::TRANSPARENT)).ok()?;
+        composite_render_image_layer(pctx, crop, i1, 0.0, 0.0, SIDE as f32, SIDE as f32, 0, Color::TRANSPARENT).ok()?;
         target_end_layer(pctx, crop).ok()?;
         let i2 = copy_region_to_image(pctx, crop, 0, 0, SIDE, SIDE).ok()?;
         let quad = BridgeImageTransformInstance {
@@ -149,8 +149,8 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
             let dst: Vec<u8> = (0..SIDE * SIDE * 4).map(|_| next(&mut seed) as u8).collect();
             write_texture(pctx, &pctx.targets.get(dest_ref)?.texture, &dst);
             write_texture(pctx, &pctx.targets.get(dest_emul)?.texture, &dst);
-            target_begin_layer(pctx, dest_ref, 1, 0).ok()?;
-            composite_render_image_transform_layer(pctx, dest_ref, i2, &quad, 0).ok()?;
+            target_begin_layer(pctx, dest_ref, LoadMode::Load).ok()?;
+            composite_render_image_transform_layer(pctx, dest_ref, i2, &quad, Color::TRANSPARENT).ok()?;
             target_end_layer(pctx, dest_ref).ok()?;
             let emul_view = &pctx.targets.get(dest_emul)?.view;
             draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul(), &buffer, wgpu::LoadOp::Load);

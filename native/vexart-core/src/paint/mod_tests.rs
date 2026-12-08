@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::paint::{Color, LoadMode};
 use super::*;
 use crate::wire::{GRAPH_MAGIC, GRAPH_VERSION};
 
@@ -372,7 +374,7 @@ fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
     let mut ctx = PaintContext::new();
     let outer = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
     let inner = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
-    crate::composite::target_begin_layer(&mut ctx, outer, 0, 0).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, outer, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
     let red = instances::BridgeShapeRectInstance {
         x: -1.0,
         y: 1.0,
@@ -385,7 +387,7 @@ fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
     };
     let graph = make_graph_buf(1, bytemuck::bytes_of(&red));
     ctx.dispatch(outer, &graph).unwrap();
-    crate::composite::target_begin_layer(&mut ctx, inner, 0, 0).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, inner, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
     ctx.dispatch(inner, &graph).unwrap();
     crate::composite::target_end_layer(&mut ctx, inner).unwrap();
     // A later upload must not overwrite the unsubmitted red background.
@@ -457,7 +459,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
 
     // 1. Begin layer: encoder is created, pass starts as None
-    crate::composite::target_begin_layer(&mut ctx, target, 0, 0x00000000).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
     {
         let rec = ctx.targets.get(target).unwrap();
         let layer = rec.active_layer.as_ref().unwrap();
@@ -559,7 +561,7 @@ fn test_instream_scissor_stride() {
 fn test_instream_scissor_dispatch_lifecycle() {
     let mut ctx = PaintContext::new();
     let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
-    crate::composite::target_begin_layer(&mut ctx, target, 0, 0).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
 
     // Build a multi-command graph:
     // 1. Rect: full red

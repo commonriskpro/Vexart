@@ -34,6 +34,24 @@ pub(crate) use shm_ring::{ShmRingSlot, SHM_RING_SLOTS};
 /// Dropping the state unlinks every segment it still owns, so release is
 /// symmetric with acquisition on every exit path (context reset, context drop,
 /// and the emergency path below).
+/// POSIX permission bits for a SHM segment the context creates (`shm_open` mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmMode(u32);
+
+impl ShmMode {
+    /// Read and write for the owner only (`0o600`), what Kitty needs from a private frame.
+    pub const OWNER_ONLY: ShmMode = ShmMode(0o600);
+
+    /// Wrap raw permission bits; bits outside the permission mask are dropped.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & 0o7777)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
 pub(crate) struct ShmState {
     handles: HashMap<u64, KittyShmHandle>,
     /// One id space for standalone handles and ring slots.

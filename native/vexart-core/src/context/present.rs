@@ -5,32 +5,29 @@
 use super::{Context, ShmHandle, TargetId};
 use crate::error::{Error, Result};
 pub use crate::kitty::placeholder::PlaceholderParams;
-use crate::kitty::shm::lock_shm;
+use crate::kitty::shm::{lock_shm, ShmMode};
+use crate::kitty::transport::TransportMode;
 use crate::types::NativePresentationStats;
 
 impl Context {
-    /// Select the transport mode: 0 = direct (base64 inline), 2 = POSIX SHM.
-    pub fn set_transport_mode(&mut self, mode: u32) -> Result<()> {
-        self.transport.set_mode(mode)
+    /// Select how frame pixels reach the terminal.
+    pub fn set_transport_mode(&mut self, mode: TransportMode) {
+        self.transport.set_mode(mode);
     }
 
     /// The active transport mode.
-    pub fn transport_mode(&self) -> u32 {
+    pub fn transport_mode(&self) -> TransportMode {
         self.transport.mode()
     }
 
     /// Read back `target` and present it as Kitty image `image_id` using the active
-    /// transport mode. `stats` is filled whenever the readback succeeded.
-    pub fn emit_frame(
-        &mut self,
-        target: TargetId,
-        image_id: u32,
-        stats: &mut NativePresentationStats,
-    ) -> Result<()> {
+    /// transport mode.
+    pub fn emit_frame(&mut self, target: TargetId, image_id: u32) -> Result<NativePresentationStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        self.transport.emit_frame_with_stats(paint, target.0, image_id, stats)?;
+        let mut stats = NativePresentationStats::default();
+        self.transport.emit_frame_with_stats(paint, target.0, image_id, &mut stats)?;
         paint.advance_presentation_frame();
-        Ok(())
+        Ok(stats)
     }
 
     /// Present `target` through a private SHM segment whose lifetime transfers to the caller:
@@ -39,17 +36,17 @@ impl Context {
         &mut self,
         target: TargetId,
         image_id: u32,
-        stats: &mut NativePresentationStats,
-    ) -> Result<ShmHandle> {
+    ) -> Result<(ShmHandle, NativePresentationStats)> {
         if image_id == 0 {
             return Err(Error::invalid("kitty image id must be non-zero"));
         }
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         let mut handle = 0u64;
+        let mut stats = NativePresentationStats::default();
         self.transport
-            .emit_frame_shm_owned(paint, target.0, image_id, &mut handle, stats)?;
+            .emit_frame_shm_owned(paint, target.0, image_id, &mut handle, &mut stats)?;
         paint.advance_presentation_frame();
-        Ok(ShmHandle(handle))
+        Ok((ShmHandle(handle), stats))
     }
 
     /// Present `target` through the fixed SHM ring (`Error::ShmRingFull` under backpressure).
@@ -57,20 +54,22 @@ impl Context {
         &mut self,
         target: TargetId,
         image_id: u32,
-        stats: &mut NativePresentationStats,
-    ) -> Result<()> {
+    ) -> Result<NativePresentationStats> {
         if image_id == 0 {
             return Err(Error::invalid("kitty image id must be non-zero"));
         }
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        self.transport.emit_frame_shm_ring(paint, target.0, image_id, stats)?;
+        let mut stats = NativePresentationStats::default();
+        self.transport.emit_frame_shm_ring(paint, target.0, image_id, &mut stats)?;
         paint.advance_presentation_frame();
-        Ok(())
+        Ok(stats)
     }
 
     /// Delete a Kitty image by id.
-    pub fn delete_layer(&mut self, image_id: u32, stats: &mut NativePresentationStats) -> Result<()> {
-        self.transport.delete_layer(image_id, stats)
+    pub fn delete_layer(&mut self, image_id: u32) -> Result<NativePresentationStats> {
+        let mut stats = NativePresentationStats::default();
+        self.transport.delete_layer(image_id, &mut stats)?;
+        Ok(stats)
     }
 
     /// Present `target` through tmux as a Unicode-placeholder grid with one SHM upload whose
@@ -79,12 +78,13 @@ impl Context {
         &mut self,
         target: TargetId,
         params: &PlaceholderParams,
-        stats: &mut NativePresentationStats,
-    ) -> Result<ShmHandle> {
+    ) -> Result<(ShmHandle, NativePresentationStats)> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        self.transport
-            .emit_placeholder_shm_frame(paint, target.0, params, stats)
-            .map(ShmHandle)
+        let mut stats = NativePresentationStats::default();
+        let handle = self
+            .transport
+            .emit_placeholder_shm_frame(paint, target.0, params, &mut stats)?;
+        Ok((ShmHandle(handle), stats))
     }
 
     /// Present `target` through tmux using the fixed SHM ring.
@@ -92,13 +92,13 @@ impl Context {
         &mut self,
         target: TargetId,
         params: &PlaceholderParams,
-        stats: &mut NativePresentationStats,
-    ) -> Result<()> {
+    ) -> Result<NativePresentationStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let mut stats = NativePresentationStats::default();
         self.transport
-            .emit_placeholder_shm_ring(paint, target.0, params, stats)?;
+            .emit_placeholder_shm_ring(paint, target.0, params, &mut stats)?;
         paint.advance_presentation_frame();
-        Ok(())
+        Ok(stats)
     }
 
     /// Delete a tmux placeholder image this context uploaded (unknown ids are a no-op).
@@ -107,9 +107,9 @@ impl Context {
     }
 
     /// Create a named POSIX SHM segment holding `data` and return its handle.
-    pub fn shm_prepare(&mut self, name: &[u8], data: &[u8], mode: u32) -> Result<ShmHandle> {
+    pub fn shm_prepare(&mut self, name: &[u8], data: &[u8], mode: ShmMode) -> Result<ShmHandle> {
         let shm = self.transport.shm().clone();
-        let handle = lock_shm(&shm).prepare(name, data, mode)?;
+        let handle = lock_shm(&shm).prepare(name, data, mode.bits())?;
         Ok(ShmHandle(handle))
     }
 

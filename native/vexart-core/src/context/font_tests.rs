@@ -7,7 +7,9 @@
 //! the machine has a fallback face for the glyph.
 
 use super::*;
+use crate::font::layout::{WhiteSpaceMode, WordBreakMode};
 use crate::font;
+use crate::paint::Color;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -34,7 +36,7 @@ fn run_with_watchdog<T: Send + 'static>(
 }
 
 fn gpu_context() -> Option<Context> {
-    match Context::new() {
+    match Context::new(ContextConfig::default()) {
         Ok(context) => Some(context),
         Err(Error::GpuInit(_)) => None,
         Err(error) => panic!("unexpected context error: {error}"),
@@ -48,7 +50,7 @@ fn style<'a>(weight: u16, italic: bool, families: &'a [&'a str]) -> TextStyle<'a
         font_size: 16.0,
         line_height: 20.0,
         max_width: 0.0,
-        color_rgba: 0xFFFF_FFFF,
+        color: Color::rgba(255, 255, 255, 255),
         weight,
         italic,
         families,
@@ -112,7 +114,7 @@ fn test_layout_measure_with_missing_glyphs() {
             20.0,
             0.0,
             400,
-            LayoutOptions::from_flags(0),
+            LayoutOptions { italic: false, white_space: WhiteSpaceMode::Normal, word_break: WordBreakMode::Normal },
             None,
         )
     });
@@ -130,7 +132,7 @@ fn test_render_text_and_batch_with_missing_glyphs_return() {
     });
     assert!(result.is_ok(), "render_text: {result:?}");
     let (_, result) = run_with_watchdog(context, move |context| {
-        context.render_text_batch(target, &build_batch(MIXED_TEXT, 400, 0))
+        context.render_text_batch_bytes(target, &build_batch(MIXED_TEXT, 400, 0))
     });
     assert!(result.is_ok(), "render_text_batch: {result:?}");
 }
@@ -178,7 +180,7 @@ fn test_render_text_and_batch_resolve_same_fallback_face() {
         // Fresh weight for the batch so its own request is what populates the cache.
         let batch_weight = weight + 10;
         let batch = build_batch(&text, batch_weight, u16::from(italic));
-        context.render_text_batch(target, &batch).expect("render_text_batch");
+        context.render_text_batch_bytes(target, &batch).expect("render_text_batch");
         let system = context.font_system();
         assert!(system.fallback_entry(MISSING, batch_weight, !italic).is_none());
         let via_batch = system
@@ -198,4 +200,85 @@ fn test_italic_fallback_requires_italic_face() {
     };
     let resolved = face.parse().expect("parse");
     assert!(resolved.is_italic(), "italic fallback resolved an upright face");
+}
+
+/// Render `draw` onto a cleared 96x48 target and read its pixels back.
+fn render_pixels(context: &mut Context, draw: impl FnOnce(&mut Context, TargetId)) -> Vec<u8> {
+    let target = context.create_target(96, 48).unwrap();
+    context
+        .begin_layer(target, LoadMode::Clear(Color::rgba(10, 20, 30, 255)))
+        .unwrap();
+    draw(context, target);
+    context.end_layer(target).unwrap();
+    let mut pixels = vec![0u8; 96 * 48 * 4];
+    context.readback_rgba(target, &mut pixels).unwrap();
+    context.destroy_target(target).unwrap();
+    pixels
+}
+
+#[test]
+fn test_decoded_batch_carries_every_wire_field() {
+    let batch = build_batch("Hi", 700, 1);
+    let runs = decode_text_batch(&batch).expect("decode");
+    assert_eq!(
+        runs,
+        vec![TextRun {
+            x: 10.0,
+            y: 10.0,
+            font_size: 16.0,
+            line_height: 20.0,
+            max_width: 0.0,
+            color: Color::rgba(255, 255, 255, 255),
+            weight: 700,
+            italic: true,
+            families: "sans-serif",
+            text: "Hi",
+        }]
+    );
+    // Only the italic bit of the flag word means anything.
+    assert!(!decode_text_batch(&build_batch("Hi", 700, 0)).unwrap()[0].italic);
+    assert!(decode_text_batch(&build_batch("Hi", 700, 0x8000)).unwrap()[0].families == "sans-serif");
+}
+
+#[test]
+fn test_typed_text_batch_renders_pixel_identical_to_the_bytes_path() {
+    let Some(mut context) = gpu_context() else { return };
+    let batch = build_batch("Typed vs bytes", 400, 0);
+    let via_bytes = render_pixels(&mut context, |ctx, target| {
+        ctx.render_text_batch_bytes(target, &batch).unwrap();
+    });
+    let via_runs = render_pixels(&mut context, |ctx, target| {
+        let runs = decode_text_batch(&batch).unwrap();
+        ctx.render_text_batch(target, &runs).unwrap();
+    });
+    let hand_built = render_pixels(&mut context, |ctx, target| {
+        let run = TextRun {
+            x: 10.0,
+            y: 10.0,
+            font_size: 16.0,
+            line_height: 20.0,
+            max_width: 0.0,
+            color: Color::rgba(255, 255, 255, 255),
+            weight: 400,
+            italic: false,
+            families: "sans-serif",
+            text: "Typed vs bytes",
+        };
+        ctx.render_text_batch(target, &[run]).unwrap();
+    });
+    assert!(via_bytes.iter().any(|&byte| byte > 40), "the text must have drawn something");
+    assert_eq!(via_bytes, via_runs);
+    assert_eq!(via_bytes, hand_built);
+}
+
+#[test]
+fn test_malformed_batches_are_rejected_before_any_drawing() {
+    let mut context = Context::without_gpu();
+    let target = TargetId::DEFAULT;
+    assert!(matches!(context.render_text_batch_bytes(target, &[0u8; 4]), Err(Error::InvalidArg(_))));
+    let mut batch = build_batch("Hi", 400, 0);
+    batch[0] ^= 0xFF;
+    assert!(matches!(context.render_text_batch_bytes(target, &batch), Err(Error::InvalidArg(_))));
+    let batch = build_batch("Hi", 400, 0);
+    assert!(decode_text_batch(&batch[..batch.len() - 1]).is_err());
 }

@@ -66,9 +66,29 @@ impl Placement {
     }
 }
 
+/// How a frame's pixels travel to the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportMode {
+    /// Base64 inline in the Kitty escape stream.
+    #[default]
+    Direct,
+    /// POSIX shared memory the terminal maps.
+    Shm,
+}
+
+impl TransportMode {
+    /// The id recorded in `NativePresentationStats::transport`.
+    pub(crate) fn id(self) -> u32 {
+        match self {
+            TransportMode::Direct => 0,
+            TransportMode::Shm => 2,
+        }
+    }
+}
+
 pub(crate) struct Transport {
-    /// Active transport mode: 0=direct (default), 2=shm.
-    mode: u32,
+    /// Active transport mode (direct by default).
+    mode: TransportMode,
     pub(crate) frames: FrameCache,
     /// Tmux placeholder image ids this context uploaded successfully. Deliberately
     /// survives `cleanup`: the images persist in the terminal after the GPU resources
@@ -175,7 +195,7 @@ impl Transport {
     /// A transport writing to `writer`.
     pub(crate) fn with_writer(writer: Sink) -> Self {
         Self {
-            mode: 0,
+            mode: TransportMode::Direct,
             frames: FrameCache::new(),
             placeholders: HashSet::new(),
             shm: None,
@@ -194,23 +214,17 @@ impl Transport {
         self.writer.write_all(data)
     }
 
-    /// The active transport mode (0=direct, 2=shm).
-    pub(crate) fn mode(&self) -> u32 {
+    /// The active transport mode.
+    pub(crate) fn mode(&self) -> TransportMode {
         self.mode
     }
 
-    /// Select the transport mode. `mode`: 0=direct, 2=shm.
-    pub(crate) fn set_mode(&mut self, mode: u32) -> Result<()> {
-        if mode != 0 && mode != 2 {
-            return Err(Error::invalid(format!(
-                "invalid transport mode: {mode} (expected 0=direct, 2=shm)"
-            )));
-        }
-        if mode == 2 {
+    /// Select the transport mode.
+    pub(crate) fn set_mode(&mut self, mode: TransportMode) {
+        if mode == TransportMode::Shm {
             super::shm::ensure_orphaned_shm_reaped();
         }
         self.mode = mode;
-        Ok(())
     }
 
     /// This transport's SHM state, created (and made reachable to emergency cleanup) on first use.
@@ -321,8 +335,8 @@ impl Transport {
         owner: Option<&mut u64>,
     ) -> Result<()> {
         let t0 = Instant::now();
-        let mode = if owner.is_some() { 2 } else { self.mode };
-        let transport_id = mode;
+        let mode = if owner.is_some() { TransportMode::Shm } else { self.mode };
+        let transport_id = mode.id();
 
         // Resolve target dimensions.
         let (width, height) = resolve_target_dims(pctx, target).ok_or_else(|| {
@@ -343,8 +357,8 @@ impl Transport {
             let frame = Frame { rgba, width, height };
             let place = Placement::origin(image_id);
             let result = match mode {
-                2 => self.emit_shm_rgba_with_owner(frame, place, owner),
-                _ => {
+                TransportMode::Shm => self.emit_shm_rgba_with_owner(frame, place, owner),
+                TransportMode::Direct => {
                     let (outcome, direct) = self.emit_direct_rgba_at_with_stats(frame, place);
                     (outcome, ShmTransferStats::from(direct))
                 }
@@ -397,7 +411,7 @@ impl Transport {
         stats.encode_us = 0;
         stats.write_us = total_us;
         stats.total_us = total_us;
-        stats.transport = self.mode;
+        stats.transport = self.mode.id();
         stats.flags =
             NativePresentationStats::FLAG_NATIVE_USED | NativePresentationStats::FLAG_VALID;
         outcome
@@ -531,7 +545,7 @@ impl Transport {
         ry: u32,
         rw: u32,
         rh: u32,
-        mode: u32,
+        mode: TransportMode,
     ) -> (Result<()>, ShmTransferStats) {
         use crate::kitty::encoder::PixelPayload;
         use base64::engine::general_purpose::STANDARD as B64;
@@ -543,7 +557,7 @@ impl Transport {
         };
         let existing_frame = self.frames.image_frame(image_id);
         let frame_id = existing_frame.unwrap_or(2);
-        let compression = mode != 2 || shm_compression_enabled();
+        let compression = mode != TransportMode::Shm || shm_compression_enabled();
         let t_compress = Instant::now();
         let encoded = PixelPayload::encode(rgba, compression);
         stats.compress_us = if compression {
@@ -561,7 +575,7 @@ impl Transport {
         );
         let control = format!("\x1b_Ga=a,i={image_id},c={frame_id},q=2;\x1b\\");
 
-        let shm = (mode == 2).then(|| self.shm().clone());
+        let shm = (mode == TransportMode::Shm).then(|| self.shm().clone());
         let (escape, shm_slot) = if let Some(shm) = &shm {
             // SHM mode for region patch
             let t_shm = Instant::now();

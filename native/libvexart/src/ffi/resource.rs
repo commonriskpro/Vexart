@@ -98,16 +98,16 @@ pub unsafe extern "C" fn vexart_image_asset_register(
 
 #[no_mangle]
 pub extern "C" fn vexart_image_asset_touch(_current_frame: u64, handle: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.touch_image(ImageId(handle)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.touch_image(ImageId::from_raw(handle)))) })
 }
 
 /// Acquire an additional image owner; release it with vexart_image_asset_release.
 #[no_mangle]
 pub extern "C" fn vexart_image_asset_retain(handle: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.retain_image(ImageId(handle)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.retain_image(ImageId::from_raw(handle)))) })
 }
 
 #[no_mangle]
 pub extern "C" fn vexart_image_asset_release(handle: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.release_image(ImageId(handle)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.release_image(ImageId::from_raw(handle)))) })
 }

@@ -37,7 +37,7 @@ impl Fx {
     fn force_write_failure(&self, value: bool) {
         self.sink.set_fail(value);
     }
-    fn set_transport_mode(&mut self, mode: u32) -> Result<()> {
+    fn set_transport_mode(&mut self, mode: TransportMode) {
         self.t.set_mode(mode)
     }
     fn emit_direct_rgba_at(&mut self, rgba: &[u8], w: u32, h: u32, id: u32, col: i32, row: i32, z: i32) -> Result<()> {
@@ -64,7 +64,7 @@ impl Fx {
     }
     #[allow(clippy::too_many_arguments)]
     fn emit_region_rgba_with_stats(
-        &mut self, rgba: &[u8], id: u32, rx: u32, ry: u32, rw: u32, rh: u32, mode: u32,
+        &mut self, rgba: &[u8], id: u32, rx: u32, ry: u32, rw: u32, rh: u32, mode: TransportMode,
     ) -> (Result<()>, ShmTransferStats) {
         let (result, stats) = self.t.emit_region_rgba_with_stats(rgba, id, rx, ry, rw, rh, mode);
         (result, stats)
@@ -135,33 +135,23 @@ fn hash_scan_count() -> usize {
 }
 
 #[test]
-fn test_set_transport_mode_valid() {
-    let mut fx = Fx::new();
-    assert!(fx.set_transport_mode(0).is_ok());
-    assert!(fx.set_transport_mode(2).is_ok());
-}
-
-#[test]
-fn test_set_transport_mode_invalid() {
-    let mut fx = Fx::new();
-    assert!(matches!(fx.set_transport_mode(1), Err(Error::InvalidArg(_))));
-    assert!(matches!(fx.set_transport_mode(3), Err(Error::InvalidArg(_))));
-    assert!(matches!(fx.set_transport_mode(99), Err(Error::InvalidArg(_))));
+fn test_transport_mode_ids_match_the_stats_constants() {
+    assert_eq!(TransportMode::Direct.id(), NativePresentationStats::TRANSPORT_DIRECT);
+    assert_eq!(TransportMode::Shm.id(), NativePresentationStats::TRANSPORT_SHM);
 }
 
 #[test]
 fn test_transport_mode_is_per_transport() {
-    // Set to shm (2), verify it reads back correctly.
     let mut fx = Fx::new();
-    fx.set_transport_mode(2).unwrap();
-    assert_eq!(fx.t.mode(), 2);
-    // Reset to direct.
-    fx.set_transport_mode(0).unwrap();
-    assert_eq!(fx.t.mode(), 0);
+    assert_eq!(fx.t.mode(), TransportMode::Direct);
+    fx.set_transport_mode(TransportMode::Shm);
+    assert_eq!(fx.t.mode(), TransportMode::Shm);
+    fx.set_transport_mode(TransportMode::Direct);
+    assert_eq!(fx.t.mode(), TransportMode::Direct);
     // A second transport has its own mode.
     let other = Fx::new();
-    fx.set_transport_mode(2).unwrap();
-    assert_eq!(other.t.mode(), 0);
+    fx.set_transport_mode(TransportMode::Shm);
+    assert_eq!(other.t.mode(), TransportMode::Direct);
 }
 
 #[test]
@@ -209,7 +199,7 @@ fn test_shm_write_failure_unlinks_segment_fail_closed() {
     assert!(matches!(rc, Err(Error::Transport(_))));
 
     // Region in SHM mode (mode 2)
-    let (rc_region, _) = fx.emit_region_rgba_with_stats(&rgba, image_id, 0, 0, 1, 1, 2);
+    let (rc_region, _) = fx.emit_region_rgba_with_stats(&rgba, image_id, 0, 0, 1, 1, TransportMode::Shm);
     assert!(matches!(rc_region, Err(Error::Transport(_))));
 
     fx.force_write_failure(false);
@@ -401,7 +391,7 @@ fn test_region_patch_does_not_replace_root_geometry() {
     fx.force_write_failure(false);
 
     let result =
-        fx.emit_region_rgba_with_stats(&[0x10, 0x20, 0x30, 0xff], image_id, 8, 4, 1, 1, 0);
+        fx.emit_region_rgba_with_stats(&[0x10, 0x20, 0x30, 0xff], image_id, 8, 4, 1, 1, TransportMode::Direct);
     assert!(result.0.is_ok());
     assert_eq!(fx.image_geometry(image_id), Some((200, 120)));
 
@@ -825,7 +815,7 @@ fn direct_frame_from_gpu_readback_decodes_to_the_readback_bytes_on_both_paths() 
             );
         };
         let image_id = 40_130 + index as u32;
-        fx.set_transport_mode(0).unwrap();
+        fx.set_transport_mode(TransportMode::Direct);
         for seed in [0u32, 1, 1, 0, 2] {
             upload(&pctx, seed);
             let mut expected = vec![0u8; (width * height * 4) as usize];

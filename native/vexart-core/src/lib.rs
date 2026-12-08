@@ -22,15 +22,19 @@ pub mod error;
 pub mod wire;
 
 pub use context::{
-    Context, FontHandle, ImageId, LayoutOptions, PlaceholderParams, ResourceStats, ShmHandle,
-    TargetId, TextStyle, DEFAULT_BUDGET_BYTES, MIN_BUDGET_BYTES,
+    decode_text_batch, Context, ContextConfig, FontHandle, Gpu, ImageId, LayoutOptions, Output,
+    PlaceholderParams, ResourceStats, ShmHandle, TargetId, TextRun, TextStyle, DEFAULT_BUDGET_BYTES,
+    MIN_BUDGET_BYTES,
 };
+pub use composite::{BackdropFilter, ClippedRegion, ImageQuad, LayerQuad, RoundedMask};
 pub use error::{Error, Result};
 pub use font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};
+pub use kitty::shm::ShmMode;
+pub use kitty::transport::TransportMode;
 pub use kitty::writer::Sink;
 pub use paint::{
-    Color, Command, CommandBuffer, CornerRadii, DecodeInfo, Dispatch, Glow, Gradient, Radii, Rect,
-    Scissor, Shadow, ShapeRect, Size,
+    Color, Command, CommandBuffer, CornerRadii, DecodeInfo, Dispatch, Glow, Gradient, LoadMode,
+    Radii, Rect, Scissor, Shadow, ShapeRect, Size,
 };
 pub use types::{FrameStats, NativePresentationStats};
 

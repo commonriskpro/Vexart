@@ -1,31 +1,33 @@
 // native/libvexart/src/ffi/kitty.rs
 // Kitty graphics protocol transport, SHM buffers, and frame emission FFI exports.
 
-use vexart_core::{Error, NativePresentationStats, PlaceholderParams, ShmHandle, TargetId};
+use vexart_core::{
+    Error, NativePresentationStats, PlaceholderParams, ShmHandle, ShmMode, TargetId, TransportMode,
+};
 use crate::ffi::panic::{ERR_INVALID_ARG, OK};
 use crate::ffi::{fail, status, with_context};
 use crate::ffi_guard;
 
-/// Run `emit` with a working copy of the caller's stats struct (zeroed when the caller
-/// passed null), then copy it back, so fields an emitter leaves alone keep the caller's
-/// values exactly as when the emitters wrote through the pointer.
+/// Copy `stats` to the caller's buffer when it passed one, and return the call's status.
+///
+/// A failed emit leaves the caller's buffer untouched: the engine returns its stats only
+/// with a success, and the TypeScript side reads them only after a zero status.
 ///
 /// # Safety
-/// `stats_out` must be null or valid for reads and writes.
-unsafe fn with_stats<R>(
+/// `stats_out` must be null or valid for writes.
+unsafe fn deliver_stats(
     stats_out: *mut NativePresentationStats,
-    emit: impl FnOnce(&mut NativePresentationStats) -> R,
-) -> R {
-    let mut stats = if stats_out.is_null() {
-        NativePresentationStats::default()
-    } else {
-        *stats_out
-    };
-    let result = emit(&mut stats);
-    if !stats_out.is_null() {
-        *stats_out = stats;
+    emitted: vexart_core::Result<NativePresentationStats>,
+) -> i32 {
+    match emitted {
+        Ok(stats) => {
+            if !stats_out.is_null() {
+                *stats_out = stats;
+            }
+            OK
+        }
+        Err(error) => fail(error),
     }
-    result
 }
 
 /// Emit a complete frame with native presentation stats.
@@ -44,9 +46,7 @@ pub unsafe extern "C" fn vexart_kitty_emit_frame_with_stats(
     stats_out: *mut NativePresentationStats,
 ) -> i32 {
     ffi_guard!({
-        status(with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.emit_frame(TargetId(target), image_id, stats))
-        }))
+        deliver_stats(stats_out, with_context(|ctx| ctx.emit_frame(TargetId::from_raw(target), image_id)))
     })
 }
 
@@ -66,13 +66,10 @@ pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_owned(
             return ERR_INVALID_ARG;
         }
         *out_handle = 0;
-        let emitted = with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.emit_frame_shm_owned(TargetId(target), image_id, stats))
-        });
-        match emitted {
-            Ok(handle) => {
+        match with_context(|ctx| ctx.emit_frame_shm_owned(TargetId::from_raw(target), image_id)) {
+            Ok((handle, stats)) => {
                 *out_handle = handle.raw();
-                OK
+                deliver_stats(stats_out, Ok(stats))
             }
             Err(error) => fail(error),
         }
@@ -90,9 +87,7 @@ pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_ring(
     stats_out: *mut NativePresentationStats,
 ) -> i32 {
     ffi_guard!({
-        status(with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.emit_frame_shm_ring(TargetId(target), image_id, stats))
-        }))
+        deliver_stats(stats_out, with_context(|ctx| ctx.emit_frame_shm_ring(TargetId::from_raw(target), image_id)))
     })
 }
 
@@ -108,9 +103,7 @@ pub unsafe extern "C" fn vexart_kitty_delete_layer(
     stats_out: *mut NativePresentationStats,
 ) -> i32 {
     ffi_guard!({
-        status(with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.delete_layer(image_id, stats))
-        }))
+        deliver_stats(stats_out, with_context(|ctx| ctx.delete_layer(image_id)))
     })
 }
 
@@ -121,7 +114,21 @@ pub unsafe extern "C" fn vexart_kitty_delete_layer(
 /// (REQ-2B-102)
 #[no_mangle]
 pub extern "C" fn vexart_kitty_set_transport(_ctx: u64, mode: u32) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.set_transport_mode(mode))) })
+    ffi_guard!({
+        let mode = match mode {
+            0 => TransportMode::Direct,
+            2 => TransportMode::Shm,
+            other => {
+                return fail(Error::InvalidArg(format!(
+                    "invalid transport mode: {other} (expected 0=direct, 2=shm)"
+                )))
+            }
+        };
+        status(with_context(|ctx| {
+            ctx.set_transport_mode(mode);
+            Ok(())
+        }))
+    })
 }
 
 /// POSIX SHM prepare (shm_open + ftruncate + mmap + memcpy + munmap). Phase 2 Slice 2.
@@ -148,7 +155,7 @@ pub unsafe extern "C" fn vexart_kitty_shm_prepare(
         }
         let name = std::slice::from_raw_parts(name_ptr, name_len as usize);
         let data = std::slice::from_raw_parts(data_ptr, data_len as usize);
-        match with_context(|ctx| ctx.shm_prepare(name, data, mode)) {
+        match with_context(|ctx| ctx.shm_prepare(name, data, ShmMode::from_bits(mode))) {
             Ok(handle) => {
                 *out_handle = handle.raw();
                 OK
@@ -162,7 +169,7 @@ pub unsafe extern "C" fn vexart_kitty_shm_prepare(
 #[no_mangle]
 pub extern "C" fn vexart_kitty_shm_release(handle: u64, unlink_flag: u32) -> i32 {
     ffi_guard!({
-        status(with_context(|ctx| ctx.shm_release(ShmHandle(handle), unlink_flag != 0)))
+        status(with_context(|ctx| ctx.shm_release(ShmHandle::from_raw(handle), unlink_flag != 0)))
     })
 }
 
@@ -209,13 +216,10 @@ pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_frame(
             Ok(parsed) => parsed,
             Err(error) => return fail(error),
         };
-        let emitted = with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.emit_placeholder_shm_frame(TargetId(target), &parsed, stats))
-        });
-        match emitted {
-            Ok(handle) => {
+        match with_context(|ctx| ctx.emit_placeholder_shm_frame(TargetId::from_raw(target), &parsed)) {
+            Ok((handle, stats)) => {
                 *out_handle = handle.raw();
-                OK
+                deliver_stats(stats_out, Ok(stats))
             }
             Err(error) => fail(error),
         }
@@ -245,9 +249,7 @@ pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_ring(
             Ok(parsed) => parsed,
             Err(error) => return fail(error),
         };
-        status(with_stats(stats_out, |stats| {
-            with_context(|ctx| ctx.emit_placeholder_shm_ring(TargetId(target), &parsed, stats))
-        }))
+        deliver_stats(stats_out, with_context(|ctx| ctx.emit_placeholder_shm_ring(TargetId::from_raw(target), &parsed)))
     })
 }
 
@@ -262,7 +264,7 @@ pub extern "C" fn vexart_kitty_delete_placeholder(ctx: u64, image_id: u32) -> i3
 #[no_mangle]
 pub extern "C" fn vexart_kitty_shm_is_consumed(handle: u64) -> i32 {
     ffi_guard!({
-        match with_context(|ctx| ctx.shm_is_consumed(ShmHandle(handle))) {
+        match with_context(|ctx| ctx.shm_is_consumed(ShmHandle::from_raw(handle))) {
             Ok(consumed) => i32::from(consumed),
             Err(error) => fail(error),
         }

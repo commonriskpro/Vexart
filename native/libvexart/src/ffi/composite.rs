@@ -1,8 +1,10 @@
 // native/libvexart/src/ffi/composite.rs
 // Composite target management, layer operations, image filtering, and readback FFI exports.
 
-use vexart_core::wire::{BridgeImageTransformInstance, BridgeLayerBatchItem};
-use vexart_core::{FrameStats, ImageId, TargetId};
+use vexart_core::{
+    BackdropFilter, ClippedRegion, Color, CornerRadii, FrameStats, ImageId, ImageQuad, LayerQuad,
+    LoadMode, Radii, Rect, RoundedMask, TargetId,
+};
 use crate::ffi::panic::{ERR_INVALID_ARG, OK};
 use crate::ffi::{fail, status, with_context};
 use crate::ffi_guard;
@@ -51,7 +53,7 @@ pub unsafe extern "C" fn vexart_composite_target_create(
 /// (REQ-2B-001)
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_destroy(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.destroy_target(TargetId(target)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.destroy_target(TargetId::from_raw(target)))) })
 }
 
 /// Drop every texture held by the texture pool.
@@ -66,6 +68,34 @@ pub extern "C" fn vexart_composite_pool_clear(_ctx: u64) -> i32 {
     ffi_guard!({ status(with_context(|ctx| ctx.clear_texture_pool())) })
 }
 
+/// The wire encodes a layer's first-pass load as `0` = clear to the packed colour,
+/// anything else = keep the contents.
+fn load_mode_of(load_mode: u32, clear_rgba: u32) -> LoadMode {
+    match load_mode {
+        0 => LoadMode::Clear(Color::from_rgba_u32(clear_rgba)),
+        _ => LoadMode::Load,
+    }
+}
+
+/// View the caller's batch bytes as `LayerQuad`s: in place when they are 8-byte aligned (the
+/// usual case), copied when they are not, rather than read through a misaligned reference.
+fn layer_quads(bytes: &[u8]) -> std::borrow::Cow<'_, [LayerQuad]> {
+    match bytemuck::try_cast_slice::<u8, LayerQuad>(bytes) {
+        Ok(items) => std::borrow::Cow::Borrowed(items),
+        Err(_) => std::borrow::Cow::Owned(bytemuck::pod_collect_to_vec::<u8, LayerQuad>(bytes)),
+    }
+}
+
+/// The mask words are `radius_uniform, tl, tr, br, bl, mode`: mode below 0.5 applies the
+/// uniform radius to every corner, anything else (NaN included) the four corner radii.
+fn mask_radii(words: [f32; 6]) -> Radii {
+    let [uniform, tl, tr, br, bl, mode] = words;
+    if mode < 0.5 {
+        return Radii::Uniform(uniform);
+    }
+    Radii::PerCorner(CornerRadii { tl, tr, br, bl })
+}
+
 /// Begin a render layer on the target. `load_mode=0` clears to `clear_rgba`.
 /// (REQ-2B-002)
 #[no_mangle]
@@ -76,7 +106,7 @@ pub extern "C" fn vexart_composite_target_begin_layer(
     clear_rgba: u32,
 ) -> i32 {
     ffi_guard!({
-        status(with_context(|ctx| ctx.begin_layer(TargetId(target), load_mode, clear_rgba)))
+        status(with_context(|ctx| ctx.begin_layer(TargetId::from_raw(target), load_mode_of(load_mode, clear_rgba))))
     })
 }
 
@@ -84,7 +114,7 @@ pub extern "C" fn vexart_composite_target_begin_layer(
 /// (REQ-2B-002)
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_end_layer(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.end_layer(TargetId(target)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.end_layer(TargetId::from_raw(target)))) })
 }
 
 /// Set hardware scissor rectangle on an offscreen render target.
@@ -98,14 +128,14 @@ pub extern "C" fn vexart_composite_target_set_scissor(
     height: u32,
 ) -> i32 {
     ffi_guard!({
-        status(with_context(|ctx| ctx.set_scissor(TargetId(target), x, y, width, height)))
+        status(with_context(|ctx| ctx.set_scissor(TargetId::from_raw(target), x, y, width, height)))
     })
 }
 
 /// Reset/clear hardware scissor rectangle on an offscreen render target.
 #[no_mangle]
 pub extern "C" fn vexart_composite_target_reset_scissor(_ctx: u64, target: u64) -> i32 {
-    ffi_guard!({ status(with_context(|ctx| ctx.reset_scissor(TargetId(target)))) })
+    ffi_guard!({ status(with_context(|ctx| ctx.reset_scissor(TargetId::from_raw(target)))) })
 }
 
 /// Composite an image onto a target at (x,y,w,h) with the given z-order.
@@ -124,7 +154,7 @@ pub extern "C" fn vexart_composite_render_image_layer(
 ) -> i32 {
     ffi_guard!({
         status(with_context(|ctx| {
-            ctx.render_image_layer(TargetId(target), ImageId(image), x, y, w, h, z, clear_rgba)
+            ctx.render_image_layer(TargetId::from_raw(target), ImageId::from_raw(image), x, y, w, h, z, Color::from_rgba_u32(clear_rgba))
         }))
     })
 }
@@ -145,12 +175,14 @@ pub unsafe extern "C" fn vexart_composite_render_image_transform_layer(
         if params_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let params = std::slice::from_raw_parts(
-            params_ptr,
-            std::mem::size_of::<BridgeImageTransformInstance>(),
-        );
+        let quad = std::ptr::read_unaligned(params_ptr as *const ImageQuad);
         status(with_context(|ctx| {
-            ctx.render_image_transform_layer(TargetId(target), ImageId(image), params, clear_rgba)
+            ctx.render_image_transform_layer(
+                TargetId::from_raw(target),
+                ImageId::from_raw(image),
+                &quad,
+                Color::from_rgba_u32(clear_rgba),
+            )
         }))
     })
 }
@@ -171,12 +203,14 @@ pub unsafe extern "C" fn vexart_composite_update_uniform(
         if params_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let params = std::slice::from_raw_parts(
-            params_ptr,
-            std::mem::size_of::<BridgeImageTransformInstance>(),
-        );
+        let quad = std::ptr::read_unaligned(params_ptr as *const ImageQuad);
         status(with_context(|ctx| {
-            ctx.update_uniform(TargetId(target), TargetId(source_target), params, clear_rgba)
+            ctx.update_uniform(
+                TargetId::from_raw(target),
+                TargetId::from_raw(source_target),
+                &quad,
+                Color::from_rgba_u32(clear_rgba),
+            )
         }))
     })
 }
@@ -200,9 +234,12 @@ pub unsafe extern "C" fn vexart_composite_layers_batch(
         if items_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let items: &[BridgeLayerBatchItem] =
-            std::slice::from_raw_parts(items_ptr as *const BridgeLayerBatchItem, count as usize);
-        status(with_context(|ctx| ctx.composite_layers(TargetId(target), items)))
+        let bytes = std::slice::from_raw_parts(
+            items_ptr,
+            count as usize * std::mem::size_of::<LayerQuad>(),
+        );
+        let items = layer_quads(bytes);
+        status(with_context(|ctx| ctx.composite_layers(TargetId::from_raw(target), &items)))
     })
 }
 
@@ -227,7 +264,7 @@ pub unsafe extern "C" fn vexart_composite_copy_region_to_image(
         }
         emit_image(
             out_image,
-            with_context(|ctx| ctx.copy_region_to_image(TargetId(target), x, y, w, h)),
+            with_context(|ctx| ctx.copy_region_to_image(TargetId::from_raw(target), x, y, w, h)),
         )
     })
 }
@@ -253,8 +290,19 @@ pub unsafe extern "C" fn vexart_composite_image_filter_backdrop(
         if params_ptr.is_null() || params_len < 32 {
             return ERR_INVALID_ARG;
         }
-        let params: [f32; 8] = std::ptr::read_unaligned(params_ptr as *const [f32; 8]);
-        let result = with_context(|ctx| ctx.filter_backdrop(ImageId(image), &params));
+        let [blur, brightness, contrast, saturate, grayscale, invert, sepia, hue_rotate_deg] =
+            std::ptr::read_unaligned(params_ptr as *const [f32; 8]);
+        let filter = BackdropFilter {
+            blur,
+            brightness,
+            contrast,
+            saturate,
+            grayscale,
+            invert,
+            sepia,
+            hue_rotate_deg,
+        };
+        let result = with_context(|ctx| ctx.filter_backdrop(ImageId::from_raw(image), filter));
         if result.is_err() {
             *out_image = 0;
         }
@@ -279,10 +327,11 @@ pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect(
         if out_image.is_null() || rect_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let rect: [f32; 6] = std::ptr::read_unaligned(rect_ptr as *const [f32; 6]);
+        let words: [f32; 6] = std::ptr::read_unaligned(rect_ptr as *const [f32; 6]);
+        let mask = RoundedMask { radii: mask_radii(words), region: None };
         emit_image(
             out_image,
-            with_context(|ctx| ctx.mask_rounded_rect(ImageId(image), &rect)),
+            with_context(|ctx| ctx.mask_rounded_rect(ImageId::from_raw(image), &mask)),
         )
     })
 }
@@ -305,10 +354,14 @@ pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect_region(
         if out_image.is_null() || rect_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let rect: [f32; 10] = std::ptr::read_unaligned(rect_ptr as *const [f32; 10]);
+        let words: [f32; 10] = std::ptr::read_unaligned(rect_ptr as *const [f32; 10]);
+        let mask = RoundedMask {
+            radii: mask_radii([words[0], words[1], words[2], words[3], words[4], words[5]]),
+            region: Some(Rect { x: words[6], y: words[7], w: words[8], h: words[9] }),
+        };
         emit_image(
             out_image,
-            with_context(|ctx| ctx.mask_rounded_rect_region(ImageId(image), &rect)),
+            with_context(|ctx| ctx.mask_rounded_rect(ImageId::from_raw(image), &mask)),
         )
     })
 }
@@ -330,7 +383,7 @@ pub unsafe extern "C" fn vexart_composite_readback_rgba(
             return ERR_INVALID_ARG;
         }
         let dst = std::slice::from_raw_parts_mut(dst, dst_cap as usize);
-        match with_context(|ctx| ctx.readback_rgba(TargetId(target), dst)) {
+        match with_context(|ctx| ctx.readback_rgba(TargetId::from_raw(target), dst)) {
             Ok(stats) => {
                 if !stats_out.is_null() {
                     *stats_out = stats;
@@ -358,9 +411,11 @@ pub unsafe extern "C" fn vexart_composite_render_clipped_region(
         if params_ptr.is_null() {
             return ERR_INVALID_ARG;
         }
-        let params = std::ptr::read_unaligned(params_ptr as *const [u32; 6]);
+        let [dest_x, dest_y, w, h, src_x, src_y] =
+            std::ptr::read_unaligned(params_ptr as *const [u32; 6]);
+        let region = ClippedRegion { dest_x, dest_y, w, h, src_x, src_y };
         status(with_context(|ctx| {
-            ctx.render_clipped_region(TargetId(dest), TargetId(src), &params)
+            ctx.render_clipped_region(TargetId::from_raw(dest), TargetId::from_raw(src), region)
         }))
     })
 }
@@ -385,4 +440,47 @@ pub unsafe extern "C" fn vexart_composite_clip_emulation_selftest(_ctx: u64, out
             Err(error) => fail(error),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mask_words_select_uniform_or_per_corner_radii() {
+        assert_eq!(mask_radii([8.0, 1.0, 2.0, 3.0, 4.0, 0.0]), Radii::Uniform(8.0));
+        assert_eq!(mask_radii([8.0, 1.0, 2.0, 3.0, 4.0, 0.49]), Radii::Uniform(8.0));
+        let corners = Radii::PerCorner(CornerRadii { tl: 1.0, tr: 2.0, br: 3.0, bl: 4.0 });
+        assert_eq!(mask_radii([8.0, 1.0, 2.0, 3.0, 4.0, 1.0]), corners);
+        // The shader branches on `mode < 0.5`, so NaN takes the per-corner side.
+        assert_eq!(mask_radii([8.0, 1.0, 2.0, 3.0, 4.0, f32::NAN]), corners);
+    }
+
+    #[test]
+    fn test_load_mode_word_zero_clears_and_anything_else_loads() {
+        assert_eq!(load_mode_of(0, 0x10203040), LoadMode::Clear(Color::rgba(0x10, 0x20, 0x30, 0x40)));
+        assert_eq!(load_mode_of(1, 0x10203040), LoadMode::Load);
+        assert_eq!(load_mode_of(7, 0), LoadMode::Load);
+    }
+
+    #[test]
+    fn test_layer_batches_are_viewed_in_place_when_aligned_and_copied_when_not() {
+        let quads = [
+            LayerQuad { source: TargetId::from_raw(3), quad: ImageQuad { opacity: 0.5, ..Default::default() } },
+            LayerQuad { source: TargetId::from_raw(9), quad: ImageQuad { radius: 4.0, ..Default::default() } },
+        ];
+        let aligned: &[u8] = bytemuck::cast_slice(&quads);
+        assert_eq!(aligned.len(), 112, "a layer item is 56 bytes on the wire");
+        let view = layer_quads(aligned);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*view, &quads);
+
+        // The same bytes one byte off an 8-byte boundary.
+        let mut backing = vec![0u8; aligned.len() + 16];
+        let start = (1..9).find(|at| (backing.as_ptr() as usize + at) % 8 != 0).unwrap();
+        backing[start..start + aligned.len()].copy_from_slice(aligned);
+        let view = layer_quads(&backing[start..start + aligned.len()]);
+        assert!(matches!(view, std::borrow::Cow::Owned(_)));
+        assert_eq!(&*view, &quads);
+    }
 }

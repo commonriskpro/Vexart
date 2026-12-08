@@ -4,7 +4,8 @@
 use crate::composite::target;
 use crate::error::{Error, Result};
 use crate::paint::instances::{BridgeImageInstance, BridgeImageTransformInstance};
-use crate::paint::PaintContext;
+use crate::composite::ops::ClippedRegion;
+use crate::paint::{Color, PaintContext};
 use bytemuck::bytes_of;
 
 /// Binary item layout for batched layer composition (56 bytes: 8-byte source target handle + 48-byte instance).
@@ -27,7 +28,7 @@ pub(crate) fn composite_render_image_layer(
     w: f32,
     h: f32,
     _z: u32,
-    clear_rgba: u32,
+    clear: Color,
 ) -> Result<()> {
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
@@ -100,22 +101,7 @@ pub(crate) fn composite_render_image_layer(
                 .expect("active layer disappeared")
         };
 
-        let clear_op = if layer.first_pass {
-            layer.first_pass = false;
-            if layer.first_load_mode == 0 {
-                let c = layer.clear_rgba;
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: ((c >> 24) & 0xff) as f64 / 255.0,
-                    g: ((c >> 16) & 0xff) as f64 / 255.0,
-                    b: ((c >> 8) & 0xff) as f64 / 255.0,
-                    a: (c & 0xff) as f64 / 255.0,
-                })
-            } else {
-                wgpu::LoadOp::Load
-            }
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let clear_op = layer.take_first_load_op();
 
         layer.finish_pass();
         let mut pass = layer
@@ -162,13 +148,7 @@ pub(crate) fn composite_render_image_layer(
                     label: Some("vexart-composite-encoder"),
                 });
 
-        let c = clear_rgba;
-        let clear_op = wgpu::LoadOp::Clear(wgpu::Color {
-            r: ((c >> 24) & 0xff) as f64 / 255.0,
-            g: ((c >> 16) & 0xff) as f64 / 255.0,
-            b: ((c >> 8) & 0xff) as f64 / 255.0,
-            a: (c & 0xff) as f64 / 255.0,
-        });
+        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
 
         // SAFETY: target_view_ptr was extracted above; target still in registry.
         let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
@@ -223,7 +203,7 @@ pub(crate) fn composite_render_image_transform_layer(
     target: u64,
     image: u64,
     instance: &BridgeImageTransformInstance,
-    clear_rgba: u32,
+    clear: Color,
 ) -> Result<()> {
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
@@ -265,22 +245,7 @@ pub(crate) fn composite_render_image_transform_layer(
                 .expect("active layer disappeared")
         };
 
-        let clear_op = if layer.first_pass {
-            layer.first_pass = false;
-            if layer.first_load_mode == 0 {
-                let c = layer.clear_rgba;
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: ((c >> 24) & 0xff) as f64 / 255.0,
-                    g: ((c >> 16) & 0xff) as f64 / 255.0,
-                    b: ((c >> 8) & 0xff) as f64 / 255.0,
-                    a: (c & 0xff) as f64 / 255.0,
-                })
-            } else {
-                wgpu::LoadOp::Load
-            }
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let clear_op = layer.take_first_load_op();
 
         layer.finish_pass();
         let mut pass = layer
@@ -325,13 +290,7 @@ pub(crate) fn composite_render_image_transform_layer(
                     label: Some("vexart-composite-transform-encoder"),
                 });
 
-        let c = clear_rgba;
-        let clear_op = wgpu::LoadOp::Clear(wgpu::Color {
-            r: ((c >> 24) & 0xff) as f64 / 255.0,
-            g: ((c >> 16) & 0xff) as f64 / 255.0,
-            b: ((c >> 8) & 0xff) as f64 / 255.0,
-            a: (c & 0xff) as f64 / 255.0,
-        });
+        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
 
         let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -382,7 +341,7 @@ pub(crate) fn composite_update_uniform(
     target: u64,
     source_target: u64,
     instance: &BridgeImageTransformInstance,
-    clear_rgba: u32,
+    clear: Color,
 ) -> Result<()> {
     if target == 0 || source_target == 0 {
         return Err(Error::invalid("target handles must be non-zero"));
@@ -420,22 +379,7 @@ pub(crate) fn composite_update_uniform(
                 .expect("active layer disappeared")
         };
 
-        let clear_op = if layer.first_pass {
-            layer.first_pass = false;
-            if layer.first_load_mode == 0 {
-                let c = layer.clear_rgba;
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: ((c >> 24) & 0xff) as f64 / 255.0,
-                    g: ((c >> 16) & 0xff) as f64 / 255.0,
-                    b: ((c >> 8) & 0xff) as f64 / 255.0,
-                    a: (c & 0xff) as f64 / 255.0,
-                })
-            } else {
-                wgpu::LoadOp::Load
-            }
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let clear_op = layer.take_first_load_op();
 
         layer.finish_pass();
         let mut pass = layer
@@ -476,13 +420,7 @@ pub(crate) fn composite_update_uniform(
                     label: Some("vexart-composite-uniform-encoder"),
                 });
 
-        let c = clear_rgba;
-        let clear_op = wgpu::LoadOp::Clear(wgpu::Color {
-            r: ((c >> 24) & 0xff) as f64 / 255.0,
-            g: ((c >> 16) & 0xff) as f64 / 255.0,
-            b: ((c >> 8) & 0xff) as f64 / 255.0,
-            a: (c & 0xff) as f64 / 255.0,
-        });
+        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
 
         let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -584,22 +522,7 @@ pub(crate) fn composite_layers_batch(
                 .expect("active layer disappeared")
         };
 
-        let clear_op = if layer.first_pass {
-            layer.first_pass = false;
-            if layer.first_load_mode == 0 {
-                let c = layer.clear_rgba;
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: ((c >> 24) & 0xff) as f64 / 255.0,
-                    g: ((c >> 16) & 0xff) as f64 / 255.0,
-                    b: ((c >> 8) & 0xff) as f64 / 255.0,
-                    a: (c & 0xff) as f64 / 255.0,
-                })
-            } else {
-                wgpu::LoadOp::Load
-            }
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let clear_op = layer.take_first_load_op();
 
         layer.finish_pass();
         let mut pass = layer
@@ -723,9 +646,9 @@ pub(crate) fn composite_render_clipped_region(
     pctx: &mut PaintContext,
     dest: u64,
     src: u64,
-    params: &[u32; 6],
+    region: ClippedRegion,
 ) -> Result<()> {
-    let [dest_x, dest_y, w, h, src_x, src_y] = *params;
+    let ClippedRegion { dest_x, dest_y, w, h, src_x, src_y } = region;
     if dest == 0 || src == 0 || dest == src || w == 0 || h == 0 {
         return Err(Error::invalid("clipped region needs distinct non-zero targets and a non-empty size"));
     }
@@ -776,22 +699,7 @@ pub(crate) fn composite_render_clipped_region(
     // SAFETY: view and active_layer are disjoint fields of the same TargetRecord.
     let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
     let layer = unsafe { (*rec_ptr).active_layer.as_mut().expect("checked above") };
-    let clear_op = if layer.first_pass {
-        layer.first_pass = false;
-        if layer.first_load_mode == 0 {
-            let c = layer.clear_rgba;
-            wgpu::LoadOp::Clear(wgpu::Color {
-                r: ((c >> 24) & 0xff) as f64 / 255.0,
-                g: ((c >> 16) & 0xff) as f64 / 255.0,
-                b: ((c >> 8) & 0xff) as f64 / 255.0,
-                a: (c & 0xff) as f64 / 255.0,
-            })
-        } else {
-            wgpu::LoadOp::Load
-        }
-    } else {
-        wgpu::LoadOp::Load
-    };
+    let clear_op = layer.take_first_load_op();
     layer.finish_pass();
     {
         let mut pass = layer.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

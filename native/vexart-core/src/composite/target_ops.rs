@@ -2,7 +2,7 @@
 // Target lifecycle and layer/scissor operations.
 
 use crate::error::{Error, Result};
-use crate::paint::PaintContext;
+use crate::paint::{LoadMode, PaintContext};
 
 /// Create an offscreen target in the registry and return its handle.
 pub(crate) fn target_create(pctx: &mut PaintContext, width: u32, height: u32) -> Result<u64> {
@@ -54,8 +54,7 @@ pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()>
 pub(crate) fn target_begin_layer(
     pctx: &mut PaintContext,
     handle: u64,
-    load_mode: u32,
-    clear_rgba: u32,
+    load: LoadMode,
 ) -> Result<()> {
     if handle == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
@@ -64,7 +63,7 @@ pub(crate) fn target_begin_layer(
     // SAFETY: pctx.wgpu.device is stable; the raw pointer is valid for this call.
     let device_ptr: *const wgpu::Device = &pctx.wgpu.device as *const wgpu::Device;
     pctx.targets
-        .begin_layer(unsafe { &*device_ptr }, handle, load_mode, clear_rgba)
+        .begin_layer(unsafe { &*device_ptr }, handle, load)
 }
 
 /// End a layer: submit the encoder to the queue and return the target to rested state.

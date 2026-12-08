@@ -19,7 +19,7 @@ use wgpu::util::DeviceExt;
 use crate::error::{Error, Result};
 
 pub use command::{Command, CommandBuffer, DecodeInfo};
-pub use shapes::{Color, CornerRadii, Glow, Gradient, Radii, Rect, Scissor, Shadow, ShapeRect, Size};
+pub use shapes::{Color, CornerRadii, Glow, Gradient, LoadMode, Radii, Rect, Scissor, Shadow, ShapeRect, Size};
 use crate::types::FrameStats;
 
 /// 2MB base vertex buffer capacity to accommodate a full 4K terminal grid without reallocating.
@@ -538,22 +538,7 @@ impl PaintContext {
                 };
 
             if layer.pass.is_none() {
-                let load_op = if layer.first_pass {
-                    layer.first_pass = false;
-                    if layer.first_load_mode == 0 {
-                        let c = layer.clear_rgba;
-                        wgpu::LoadOp::Clear(wgpu::Color {
-                            r: ((c >> 24) & 0xff) as f64 / 255.0,
-                            g: ((c >> 16) & 0xff) as f64 / 255.0,
-                            b: ((c >> 8) & 0xff) as f64 / 255.0,
-                            a: (c & 0xff) as f64 / 255.0,
-                        })
-                    } else {
-                        wgpu::LoadOp::Load
-                    }
-                } else {
-                    wgpu::LoadOp::Load
-                };
+                let load_op = layer.take_first_load_op();
 
                 let raw_pass = layer
                     .encoder

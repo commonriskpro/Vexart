@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::paint::{Color, LoadMode};
 use super::*;
 
 #[test]
@@ -148,13 +150,13 @@ fn test_begin_layer_nested_error() {
     reg.insert(handle, rec);
 
     // First begin_layer must succeed.
-    assert!(reg.begin_layer(&device, handle, 0, 0x00000000).is_ok());
+    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
     // Second begin_layer on same target (with active layer) must fail.
-    assert!(reg.begin_layer(&device, handle, 0, 0x00000000).is_err());
+    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_err());
     // end_layer clears the active layer.
     assert!(reg.end_layer(&queue, handle).is_ok());
     // After end, begin works again.
-    assert!(reg.begin_layer(&device, handle, 0, 0x00000000).is_ok());
+    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
     assert!(reg.end_layer(&queue, handle).is_ok());
 }
 
@@ -189,7 +191,7 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
     let rec = reg.create(&device, 32, 32, &mut handle).expect("create target");
     reg.insert(handle, rec);
 
-    assert!(reg.begin_layer(&device, handle, 0, 0x00000000).is_ok());
+    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
 
     let target_rec = reg.get_mut(handle).unwrap();
     let view = &target_rec.view;
@@ -271,7 +273,7 @@ fn test_invalid_handle_errors() {
     .expect("device");
 
     let mut reg = TargetRegistry::new();
-    assert!(reg.begin_layer(&device, 999, 0, 0).is_err());
+    assert!(reg.begin_layer(&device, 999, LoadMode::Clear(Color::TRANSPARENT)).is_err());
     assert!(reg.end_layer(&queue, 999).is_err());
     assert!(reg.get(999).is_none());
 }

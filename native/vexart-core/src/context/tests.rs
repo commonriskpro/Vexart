@@ -1,6 +1,8 @@
 //! `Context` ownership tests: a context is created, used and dropped through the safe API
 //! only, several times in one process, without leaking GPU state or SHM segments.
 
+#[allow(unused_imports)]
+use crate::paint::{Color, LoadMode};
 use super::*;
 use crate::wire::{GRAPH_MAGIC, GRAPH_VERSION};
 use crate::error::Error;
@@ -22,7 +24,7 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// A GPU context, or `None` on machines without an adapter (the same skip the paint tests use).
 fn gpu_context() -> Option<Context> {
-    match Context::new() {
+    match Context::new(ContextConfig::default()) {
         Ok(context) => Some(context),
         Err(Error::GpuInit(_)) => None,
         Err(error) => panic!("unexpected context error: {error}"),
@@ -91,9 +93,9 @@ fn test_sequential_contexts_in_one_process_are_independent() {
 fn test_two_live_contexts_do_not_share_state() {
     let Some(mut first) = gpu_context() else { return };
     let Some(mut second) = gpu_context() else { return };
-    first.set_transport_mode(2).unwrap();
-    assert_eq!(first.transport_mode(), 2);
-    assert_eq!(second.transport_mode(), 0);
+    first.set_transport_mode(crate::TransportMode::Shm);
+    assert_eq!(first.transport_mode(), crate::TransportMode::Shm);
+    assert_eq!(second.transport_mode(), crate::TransportMode::Direct);
 
     // A handle from one context is not a handle in the other.
     let target = first.create_target(4, 4).unwrap();
@@ -124,12 +126,11 @@ fn test_reset_returns_the_context_to_a_usable_empty_state() {
 
 #[test]
 fn test_error_mapping_matches_the_c_codes() {
-    let mut context = Context::without_gpu();
+    let context = Context::without_gpu();
     assert!(!context.has_gpu(), "construction must not touch the GPU");
 
     // Argument validation happens before any GPU is needed.
-    assert!(matches!(context.set_transport_mode(1).unwrap_err(), Error::InvalidArg(_)));
-    assert_eq!(context.transport_mode(), 0);
+    assert_eq!(context.transport_mode(), crate::TransportMode::Direct);
 
     let Some(mut context) = gpu_context() else { return };
     assert!(matches!(context.set_scissor(TargetId::DEFAULT, 0, 0, 4, 4).unwrap_err(), Error::InvalidArg(_)));
@@ -158,8 +159,8 @@ fn segment_exists(name: &CString) -> bool {
 
 fn present_in_ring(context: &mut Context, sink: &TestSink) -> CString {
     let target = context.create_target(8, 8).unwrap();
-    let mut stats = NativePresentationStats::default();
-    context.emit_frame_shm_ring(target, 71_001, &mut stats).expect("ring emit");
+    let stats = context.emit_frame_shm_ring(target, 71_001).expect("ring emit");
+    assert_eq!(stats.transport, NativePresentationStats::TRANSPORT_SHM);
     assert!(!context.shm_ring_is_drained());
     announced_segment(&sink.take_writes())
 }
@@ -254,7 +255,7 @@ fn test_target_scissor_lifecycle() {
     assert_eq!(scissor(&context), Some([10, 20, 30, 40]));
 
     // Beginning a layer: the active layer inherits the scissor.
-    context.begin_layer(target, 0, 0).unwrap();
+    context.begin_layer(target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
     assert_eq!(layer_scissor(&context), Some([10, 20, 30, 40]));
 
     // Updating while a layer is active updates both.
@@ -368,7 +369,7 @@ fn test_typed_command_buffers_render_pixel_identical_to_the_wire_bytes() {
     let Some(mut context) = gpu_context() else { return };
     let render = |context: &mut Context, submit: &dyn Fn(&mut Context, TargetId)| {
         let target = context.create_target(64, 64).unwrap();
-        context.begin_layer(target, 0, 0x10203040).unwrap();
+        context.begin_layer(target, LoadMode::Clear(Color::from_rgba_u32(0x10203040))).unwrap();
         submit(context, target);
         context.end_layer(target).unwrap();
         let mut pixels = vec![0u8; 64 * 64 * 4];
