@@ -183,6 +183,7 @@ fn main() {
     let mut series = Series::default();
     let mut a0 = (0u64, 0u64);
     let mut peak_foot = 0u64;
+    let mut phase = [0u64; 3];
     for frame in 0..(frames + warmup) {
         if still && frame > 0 {
             // Re-present the same pixels: isolates readback + transport from painting.
@@ -210,9 +211,11 @@ fn main() {
         }
         let tick = (frame as u32).wrapping_mul(7);
         cmds.push_shape_rect(&rect(20.0, 20.0, 220.0, 64.0, Color::rgba(16 + (tick & 0x7f) as u8, (tick >> 3 & 0x7f) as u8, 160, 255), 12.0)).unwrap();
+        let c0 = ALLOCS.load(Relaxed);
         core.begin_layer(t, LoadMode::Clear(Color::rgba(0, 0, 0, 255))).unwrap();
         core.submit(t, &cmds).unwrap();
         core.end_layer(t).unwrap();
+        let c1 = ALLOCS.load(Relaxed);
 
         texts.clear();
         for i in 0..40 {
@@ -234,14 +237,22 @@ fn main() {
                 text,
             })
             .collect();
+        let c2 = ALLOCS.load(Relaxed);
         core.begin_layer(t, LoadMode::Load).unwrap();
         core.render_text_batch(t, &runs).unwrap();
         core.end_layer(t).unwrap();
+        let c3 = ALLOCS.load(Relaxed);
         if frame == warmup {
             a0 = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
         }
 
         let stats = present(&mut core, t, mode, ring);
+        let c4 = ALLOCS.load(Relaxed);
+        if frame >= warmup {
+            phase[0] += c1 - c0;
+            phase[1] += c3 - c2;
+            phase[2] += c4 - c3;
+        }
         if frame == 0 {
             fp("first frame");
         }
@@ -270,6 +281,7 @@ fn main() {
         (a1.1 - a0.1) as f64 / n,
         peak_foot as f64 / 1048576.0
     );
+    println!("  allocs/frame by phase: shapes {:.1}  text {:.1}  present {:.1}", phase[0] as f64 / n, phase[1] as f64 / n, phase[2] as f64 / n);
     for (name, v) in [("total", &series.total), ("readback", &series.readback), ("encode(hash+shm+write|compress)", &series.encode), ("compress", &series.compress), ("shm_prepare", &series.shm), ("write", &series.write)] {
         println!("  {name:<34} p50 {:.3} ms  p95 {:.3} ms", pct(v, 0.5), pct(v, 0.95));
     }
