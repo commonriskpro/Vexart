@@ -23,11 +23,14 @@
 //   `BandZlib::shutdown()` or when the owner drops. Destruction closes every
 //   worker's job channel and joins the workers.
 // * The cache keeps two generations (`current`, `previous`), each capped at
-//   `CACHE_GENERATION_BYTES`: total memory is bounded by twice that budget.
+//   generation byte budget: total memory is bounded by twice that budget. The budget follows
+//   the frame: twice the last frame's compressed size, between `CACHE_MIN_GENERATION_BYTES` and
+//   `CACHE_GENERATION_BYTES`, so a UI whose frames compress to a few hundred KB holds about
+//   4 MB of bands, not the 16 MB ceiling.
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -45,8 +48,16 @@ use xxhash_rust::xxh3::xxh3_64;
 /// enough bands to spread over the workers.
 const BAND_TARGET_BYTES: usize = 128 * 1024;
 
-/// Byte budget of one cache generation (compressed bytes).
+/// Largest byte budget of one cache generation (compressed bytes).
 const CACHE_GENERATION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Smallest byte budget of one cache generation. A UI frame compresses to a few hundred KB,
+/// but animations revisit band contents over many frames (a pulsing colour, a cycling
+/// spinner), so a frame-sized budget would miss them. Measured on the 1080p animated
+/// dashboard (direct transport, present p50 / footprint after 600 frames): 1 MiB 2.23 ms /
+/// 45 MB, 2 MiB 1.74 ms / 46 MB, 4 MiB 1.76 ms / 51 MB, 8 MiB (the previous fixed budget)
+/// 1.77 ms / 57 MB.
+const CACHE_MIN_GENERATION_BYTES: usize = 2 * 1024 * 1024;
 
 /// Upper bound on spawned workers; the calling thread also compresses.
 const MAX_WORKERS: usize = 3;
@@ -170,36 +181,39 @@ fn new_deflater() -> Compress {
 /// A worker's (or the caller's) deflate state, created by the first band it
 /// compresses: threads that only ever run `for_each` jobs never allocate one.
 #[derive(Default)]
-struct LazyDeflater(Option<Compress>);
-
-impl LazyDeflater {
-    fn get(&mut self) -> &mut Compress {
-        self.0.get_or_insert_with(new_deflater)
-    }
+struct LazyDeflater {
+    deflate: Option<Compress>,
+    /// Output buffer every band compresses into before its exact-size copy is made, so a
+    /// band costs one allocation of its real compressed size.
+    scratch: Vec<u8>,
 }
 
-fn compress_band(deflater: &mut Compress, band: &[u8]) -> io::Result<Band> {
+/// The empty stored block (`00 00 ff ff`) that ends every sync flush.
+const SYNC_MARKER: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+
+fn compress_band(state: &mut LazyDeflater, band: &[u8]) -> io::Result<Band> {
+    let deflater = state.deflate.get_or_insert_with(new_deflater);
     deflater.reset();
-    let mut out = Vec::with_capacity(band.len() / 4 + 256);
-    loop {
-        if out.capacity() == out.len() {
-            out.reserve(band.len() / 4 + 256);
-        }
-        let consumed = deflater.total_in() as usize;
-        deflater
-            .compress_vec(&band[consumed..], &mut out, FlushCompress::Sync)
-            .map_err(io::Error::other)?;
-        // A sync flush is complete once all input is consumed and the output
-        // buffer was not the limiting factor.
-        if deflater.total_in() as usize >= band.len() && out.len() < out.capacity() {
-            break;
-        }
+    // Room for any outcome: deflate never expands data by more than 5 bytes per 64 KiB stored
+    // block, and the flush adds one empty block. Sized so, one call consumes the whole band and
+    // flushes it. (With a smaller buffer the compressor can fill it, and a later call that
+    // completes the pending output returns *before* writing the flush marker; stopping there
+    // leaves the band without it and the stream undecodable from that band on.)
+    let out = &mut state.scratch;
+    out.clear();
+    out.reserve(band.len() + band.len() / 16 + 128);
+    deflater
+        .compress_vec(band, out, FlushCompress::Sync)
+        .map_err(io::Error::other)?;
+    // Whatever the compressor did, a band that does not hold all its input and end in the
+    // flush marker must never be cached or sent: report it so the frame falls back to raw.
+    if deflater.total_in() as usize != band.len() || !out.ends_with(&SYNC_MARKER) {
+        return Err(io::Error::other("band deflate did not complete its sync flush"));
     }
-    out.shrink_to_fit();
     let mut adler = adler2::Adler32::new();
     adler.write_slice(band);
     Ok(Band {
-        deflate: out,
+        deflate: out.clone(),
         adler: adler.checksum(),
     })
 }
@@ -244,7 +258,7 @@ impl Work for Batch {
             let band = unsafe { std::slice::from_raw_parts(self.base.add(range.start), range.len()) };
             // A panicking worker must still release the caller's wait; the
             // panic surfaces as a failed band, which the caller reports.
-            let result = catch_unwind(AssertUnwindSafe(|| compress_band(deflater.get(), band)))
+            let result = catch_unwind(AssertUnwindSafe(|| compress_band(deflater, band)))
                 .unwrap_or_else(|_| Err(io::Error::other("band compression panicked")));
             *self.results[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,9 +392,20 @@ struct BandCache {
     current: HashMap<BandKey, Arc<Band>>,
     current_bytes: usize,
     previous: HashMap<BandKey, Arc<Band>>,
+    /// Byte budget of one generation (0 until the first frame sizes it).
+    generation_bytes: usize,
 }
 
 impl BandCache {
+    /// Size the generations for frames that compress to `frame_bytes`. A generation then
+    /// holds about two frames of bands, so what a frame shares with the previous one (and
+    /// with the one before) stays cached while stale content ages out within a few frames.
+    fn fit_to_frame(&mut self, frame_bytes: usize) {
+        self.generation_bytes = frame_bytes
+            .saturating_mul(2)
+            .clamp(CACHE_MIN_GENERATION_BYTES, CACHE_GENERATION_BYTES);
+    }
+
     fn get(&mut self, key: BandKey) -> Option<Arc<Band>> {
         if let Some(band) = self.current.get(&key) {
             return Some(Arc::clone(band));
@@ -392,7 +417,7 @@ impl BandCache {
 
     fn insert(&mut self, key: BandKey, band: Arc<Band>) {
         let cost = band.cost();
-        if self.current_bytes + cost > CACHE_GENERATION_BYTES && !self.current.is_empty() {
+        if self.current_bytes + cost > self.generation_bytes.max(CACHE_MIN_GENERATION_BYTES) && !self.current.is_empty() {
             self.previous = std::mem::take(&mut self.current);
             self.current_bytes = 0;
         }
@@ -404,6 +429,28 @@ impl BandCache {
     #[cfg(test)]
     fn total_bytes(&self) -> usize {
         self.current.values().chain(self.previous.values()).map(|band| band.cost()).sum()
+    }
+}
+
+/// One frame's zlib stream as the cached bands it is made of: header, every band, the
+/// closing empty block and the combined adler32.
+pub(crate) struct BandStream {
+    bands: Vec<Arc<Band>>,
+    tail: [u8; 6],
+    len: usize,
+}
+
+impl BandStream {
+    /// Bytes of the whole zlib stream.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The stream, in order, as slices.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(&ZLIB_HEADER[..])
+            .chain(self.bands.iter().map(|band| &band.deflate[..]))
+            .chain(std::iter::once(&self.tail[..]))
     }
 }
 
@@ -470,7 +517,18 @@ impl BandCompressor {
     }
 
     /// Compress `rgba` (whose band hashes are `hashes`) into one zlib stream.
+    #[cfg(test)]
     pub(crate) fn compress(&mut self, rgba: &[u8], hashes: &BandHashes) -> io::Result<Vec<u8>> {
+        let stream = self.resolve(rgba, hashes)?;
+        let mut out = Vec::with_capacity(stream.len());
+        stream.pieces().for_each(|piece| out.extend_from_slice(piece));
+        Ok(out)
+    }
+
+    /// Compress the bands of `rgba` that are not cached and return the frame's zlib stream as
+    /// its pieces, without concatenating them: the caller streams the pieces on, so the
+    /// compressed frame never exists as one buffer.
+    pub(crate) fn resolve(&mut self, rgba: &[u8], hashes: &BandHashes) -> io::Result<BandStream> {
         let layout = hashes.layout;
         if layout.len != rgba.len() {
             return Err(io::Error::other("band hashes do not describe this frame"));
@@ -480,24 +538,21 @@ impl BandCompressor {
             .map(|index| (hashes.hashes[index], layout.range(index).len()))
             .collect();
 
-        // Resolve cached bands; collect one job per distinct missing content.
-        let mut resolved: HashMap<BandKey, Arc<Band>> = HashMap::with_capacity(count);
+        // Resolve cached bands; collect one job per distinct missing content. A band whose
+        // content already appeared earlier in the frame reuses that band.
+        let mut bands: Vec<Option<Arc<Band>>> = vec![None; count];
+        let mut first_seen: HashMap<BandKey, usize> = HashMap::with_capacity(count);
+        let mut repeats: Vec<(usize, usize)> = Vec::new();
         let mut missing: Vec<usize> = Vec::new();
-        let mut queued: HashSet<BandKey> = HashSet::new();
         for (index, key) in keys.iter().enumerate() {
-            if resolved.contains_key(key) {
+            if let Some(&first) = first_seen.get(key) {
+                repeats.push((index, first));
                 continue;
             }
+            first_seen.insert(*key, index);
             match self.cache.get(*key) {
-                Some(band) => {
-                    resolved.insert(*key, band);
-                }
-                None => {
-                    // One job per distinct content; repeats reuse its result.
-                    if queued.insert(*key) {
-                        missing.push(index);
-                    }
-                }
+                Some(band) => bands[index] = Some(band),
+                None => missing.push(index),
             }
         }
 
@@ -505,31 +560,42 @@ impl BandCompressor {
         {
             self.last_compressed_bands = missing.len();
         }
-        if !missing.is_empty() {
-            let computed = self.compress_missing(rgba, layout, &missing)?;
-            for (index, band) in missing.iter().zip(computed) {
-                let band = Arc::new(band);
-                self.cache.insert(keys[*index], Arc::clone(&band));
-                resolved.insert(keys[*index], band);
-            }
+        let computed = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.compress_missing(rgba, layout, &missing)?
+        };
+        // The cache keeps about two frames' worth of bands: size it before inserting.
+        let frame_bytes = bands.iter().flatten().map(|band| band.deflate.len()).sum::<usize>()
+            + computed.iter().map(|band| band.deflate.len()).sum::<usize>();
+        self.cache.fit_to_frame(frame_bytes);
+        for (index, band) in missing.iter().zip(computed) {
+            let band = Arc::new(band);
+            self.cache.insert(keys[*index], Arc::clone(&band));
+            bands[*index] = Some(band);
         }
+        for (index, first) in repeats {
+            bands[index] = bands[first].clone();
+        }
+        let bands: Vec<Arc<Band>> = bands
+            .into_iter()
+            .map(|band| band.ok_or_else(|| io::Error::other("band was never resolved")))
+            .collect::<io::Result<_>>()?;
 
-        let total: usize = keys.iter().map(|key| resolved[key].deflate.len()).sum();
-        let mut out = Vec::with_capacity(total + 12);
-        out.extend_from_slice(&ZLIB_HEADER);
         let mut adler = 1u32;
-        for (index, key) in keys.iter().enumerate() {
-            let band = &resolved[key];
-            out.extend_from_slice(&band.deflate);
+        let mut len = ZLIB_HEADER.len() + FINAL_EMPTY_BLOCK.len() + 4;
+        for (index, (band, key)) in bands.iter().zip(&keys).enumerate() {
+            len += band.deflate.len();
             adler = if index == 0 {
                 band.adler
             } else {
                 adler_combine(adler, band.adler, key.1)
             };
         }
-        out.extend_from_slice(&FINAL_EMPTY_BLOCK);
-        out.extend_from_slice(&adler.to_be_bytes());
-        Ok(out)
+        let mut tail = [0u8; 6];
+        tail[..2].copy_from_slice(&FINAL_EMPTY_BLOCK);
+        tail[2..].copy_from_slice(&adler.to_be_bytes());
+        Ok(BandStream { bands, tail, len })
     }
 
     fn compress_missing(
@@ -587,7 +653,14 @@ impl BandZlib {
         Self::default()
     }
 
-    /// Compress, creating the compressor on first use.
+    /// Compress the frame's bands (creating the compressor on first use) and return its
+    /// stream as pieces.
+    pub(crate) fn resolve(&mut self, rgba: &[u8], hashes: &BandHashes) -> io::Result<BandStream> {
+        self.compressor().resolve(rgba, hashes)
+    }
+
+    /// Compress into one buffer, creating the compressor on first use.
+    #[cfg(test)]
     pub(crate) fn compress(&mut self, rgba: &[u8], hashes: &BandHashes) -> io::Result<Vec<u8>> {
         self.compressor().compress(rgba, hashes)
     }

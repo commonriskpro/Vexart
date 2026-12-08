@@ -967,3 +967,46 @@ fn gpu_frame_above_the_worker_threshold_decodes_to_readback_rgba_on_direct_and_s
     target_destroy(&mut pctx, target).unwrap();
     force_animation_support(None);
 }
+
+#[test]
+fn direct_frame_larger_than_the_flush_buffer_streams_in_pieces_and_decodes_to_the_input() {
+    let mut fx = Fx::new();
+    force_animation_support(Some(true));
+    // Noise barely compresses: ~1.2 MB of zlib, ~1.6 MB of escapes, written in several pieces.
+    let (width, height) = (640u32, 480u32);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut noise_frame = || -> Vec<u8> {
+        (0..width * height * 4)
+            .map(|_| {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect()
+    };
+    let image_id = 40_400;
+    for (index, rgba) in [noise_frame(), noise_frame()].into_iter().enumerate() {
+        let (result, writes) = fx.capture(|fx| fx.emit_direct_rgba_at(&rgba, width, height, image_id, 0, 0, 0));
+        result.unwrap();
+        assert!(writes.len() >= 2, "frame {index}: escapes beyond the flush buffer go out in pieces ({} writes)", writes.len());
+        assert!(
+            writes.iter().all(|piece| piece.len() <= DIRECT_FLUSH_BYTES + 8192),
+            "frame {index}: every piece stays near the flush size"
+        );
+        // Cursor save/position first, restore last, whatever the split.
+        assert!(writes.first().unwrap().starts_with(b"\x1b7\x1b[1;1H"));
+        assert!(writes.last().unwrap().ends_with(b"\x1b8"));
+        let images = decode_transmitted_images(&writes.concat());
+        assert_eq!(images.len(), 1);
+        assert!(images[0] == rgba, "frame {index}: decoded image differs");
+    }
+    // A sink that fails part-way reports the error and leaves no state claiming the frame shown.
+    let rgba = noise_frame();
+    fx.force_write_failure(true);
+    let (result, _) = fx.capture(|fx| fx.emit_direct_rgba_at(&rgba, width, height, image_id, 0, 0, 0));
+    assert!(result.is_err());
+    fx.force_write_failure(false);
+    let (result, writes) = fx.capture(|fx| fx.emit_direct_rgba_at(&rgba, width, height, image_id, 0, 0, 0));
+    result.unwrap();
+    assert!(!writes.is_empty(), "the failed frame was not remembered as shown");
+    force_animation_support(None);
+}
