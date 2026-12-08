@@ -120,6 +120,7 @@ pub(crate) fn animation_supported_from_env(vexart_kitty_animation: Option<&str>)
     vexart_kitty_animation == Some("1")
 }
 
+#[cfg(test)]
 pub(crate) fn payload_hash(rgba: &[u8], width: u32, height: u32, col: i32, row: i32, z: i32) -> u64 {
     payload_hash_banded(&BandHashes::scan(rgba, width), width, height, col, row, z)
 }

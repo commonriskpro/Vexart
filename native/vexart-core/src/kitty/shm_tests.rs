@@ -374,44 +374,43 @@ fn test_ring_buffer_saturation_returns_err_shm_ring_full() {
 }
 
 #[test]
-fn test_ring_buffer_persistent_mapping_realloc() {
+fn test_ring_segment_outlives_the_acquire_with_nothing_of_ours_attached() {
+    // A slot keeps only the segment's name: no descriptor and no mapping, so once the
+    // terminal unlinks the segment its pages are free (a lingering fd or mapping would pin them).
     let mut ring = ShmRingBuffer::new();
-    let small_payload = vec![0x42u8; 64];
-    let large_payload = vec![0x99u8; 1024];
-    let smaller_payload = vec![0x11u8; 128];
+    let payload: Vec<u8> = (0..64u8).collect();
+    let (slot, name) = acquire(&mut ring, &payload).expect("acquire");
 
-    // Slot 0 initial allocation (64 bytes)
-    let (s0, name0) = acquire(&mut ring, &small_payload).expect("initial acquire");
-    assert_eq!(s0, 0);
-    assert_eq!(ring.slots()[0].mapped_capacity, 64);
-    assert!(ring.slots()[0].mapped_ptr.is_some());
+    // The segment is readable by name after acquire returned.
+    let fd = shm_open(name.as_c_str(), OFlag::O_RDONLY, Mode::empty()).expect("segment persists by name");
+    let size = std::mem::size_of::<u8>() * payload.len();
+    let mapped = unsafe {
+        mmap(
+            None,
+            std::num::NonZeroUsize::new(size).unwrap(),
+            ProtFlags::PROT_READ,
+            MapFlags::MAP_SHARED,
+            &fd,
+            0,
+        )
+    }
+    .expect("map segment");
+    let seen = unsafe { std::slice::from_raw_parts(mapped.as_ptr() as *const u8, size) }.to_vec();
+    unsafe { munmap(mapped, size) }.unwrap();
+    drop(fd);
+    assert_eq!(seen, payload);
+    assert_eq!(ring.slots()[slot].name.as_deref(), Some(name.as_c_str()));
 
-    shm_unlink(name0.as_c_str()).unwrap();
-
-    // Slot 1 and 2 to advance past
-    let (_s1, n1) = acquire(&mut ring, &small_payload).unwrap();
-    let (_s2, n2) = acquire(&mut ring, &small_payload).unwrap();
+    shm_unlink(name.as_c_str()).unwrap();
+    // Reusing the slot with a different size works without any remap bookkeeping.
+    let bigger = vec![0x99u8; 4096];
+    let (_s1, n1) = acquire(&mut ring, &bigger).unwrap();
+    let (_s2, n2) = acquire(&mut ring, &bigger).unwrap();
     shm_unlink(n1.as_c_str()).unwrap();
     shm_unlink(n2.as_c_str()).unwrap();
-
-    // Slot 0 realloc with larger payload (1024 bytes > 64)
-    let (s0_b, name0_b) = acquire(&mut ring, &large_payload).expect("larger acquire");
-    assert_eq!(s0_b, 0);
-    assert_eq!(ring.slots()[0].mapped_capacity, 1024);
-
-    shm_unlink(name0_b.as_c_str()).unwrap();
-
-    let (_s1_b, n1_b) = acquire(&mut ring, &small_payload).unwrap();
-    let (_s2_b, n2_b) = acquire(&mut ring, &small_payload).unwrap();
-    shm_unlink(n1_b.as_c_str()).unwrap();
-    shm_unlink(n2_b.as_c_str()).unwrap();
-
-    // Slot 0 reuse with smaller payload (128 bytes <= 1024): keeps mapped_capacity
-    let (s0_c, name0_c) = acquire(&mut ring, &smaller_payload).expect("smaller acquire");
-    assert_eq!(s0_c, 0);
-    assert_eq!(ring.slots()[0].mapped_capacity, 1024);
-
-    shm_unlink(name0_c.as_c_str()).unwrap();
+    let (reused, n3) = acquire(&mut ring, &bigger).unwrap();
+    assert_eq!(reused, slot);
+    shm_unlink(n3.as_c_str()).unwrap();
     ring.cleanup_all();
     assert!(ring.is_drained());
 }

@@ -270,3 +270,64 @@ fn pixels_digest_tracks_every_pixel_and_the_layout() {
     // Same bytes read with a different row size are a different image.
     assert_ne!(base, BandHashes::scan(&rgba, 50).pixels_digest());
 }
+
+#[test]
+fn parallel_scan_and_copy_match_the_serial_results_for_every_worker_count() {
+    let mut state = 0xC0FF_EE11u64;
+    // Larger than PARALLEL_MIN_BYTES, with a band count that does not divide evenly.
+    let rgba = flat(&mut state, 1000 * 4 * 700 + 12);
+    let serial = BandHashes::scan(&rgba, 1000);
+    for workers in [0usize, 1, 3] {
+        FORCED_WORKERS.with(|forced| forced.set(Some(workers)));
+        let mut zlib = BandZlib::new();
+        let parallel = zlib.scan(&rgba, 1000);
+        assert_eq!(parallel.layout, serial.layout, "{workers} workers");
+        assert_eq!(parallel.hashes, serial.hashes, "{workers} workers");
+        assert_eq!(parallel.pixels_digest(), serial.pixels_digest());
+
+        let mut dst = vec![0u8; rgba.len()];
+        zlib.copy(&mut dst, &rgba);
+        assert_eq!(dst, rgba, "{workers} workers");
+        zlib.shutdown();
+    }
+    FORCED_WORKERS.with(|forced| forced.set(None));
+}
+
+#[test]
+fn small_buffers_are_scanned_and_copied_without_spawning_workers() {
+    FORCED_WORKERS.with(|forced| forced.set(Some(3)));
+    let mut state = 3u64;
+    let rgba = flat(&mut state, 64 * 4 * 64);
+    let mut zlib = BandZlib::new();
+    assert_eq!(zlib.scan(&rgba, 64).hashes, BandHashes::scan(&rgba, 64).hashes);
+    let mut dst = vec![0u8; rgba.len()];
+    zlib.copy(&mut dst, &rgba);
+    assert_eq!(dst, rgba);
+    assert!(!zlib.is_active(), "below the threshold the pool is never created");
+    FORCED_WORKERS.with(|forced| forced.set(None));
+}
+
+#[test]
+fn for_each_runs_every_item_once_and_surfaces_a_panicking_item() {
+    let mut compressor = BandCompressor::with_workers(3);
+    let hits: Vec<AtomicUsize> = (0..257).map(|_| AtomicUsize::new(0)).collect();
+    compressor.for_each(hits.len(), &|index| {
+        hits[index].fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        compressor.for_each(8, &|index| {
+            if index == 5 {
+                panic!("item 5 fails");
+            }
+        });
+    }));
+    assert!(outcome.is_err(), "a panicking item must not be swallowed");
+    // The pool survives and still completes later work.
+    let done = AtomicUsize::new(0);
+    compressor.for_each(16, &|_| {
+        done.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(done.load(Ordering::Relaxed), 16);
+}

@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +50,13 @@ const CACHE_GENERATION_BYTES: usize = 8 * 1024 * 1024;
 
 /// Upper bound on spawned workers; the calling thread also compresses.
 const MAX_WORKERS: usize = 3;
+
+/// Smallest buffer worth handing to the worker threads for hashing or copying: below
+/// this the wake-up latency of a parked thread costs more than the serial pass.
+const PARALLEL_MIN_BYTES: usize = 1024 * 1024;
+
+/// Granularity of a parallel copy.
+const COPY_CHUNK_BYTES: usize = 512 * 1024;
 
 /// `78 01`: deflate, 32 KiB window, fastest-level hint, valid FCHECK.
 const ZLIB_HEADER: [u8; 2] = [0x78, 0x01];
@@ -160,6 +167,17 @@ fn new_deflater() -> Compress {
     Compress::new(Compression::fast(), false)
 }
 
+/// A worker's (or the caller's) deflate state, created by the first band it
+/// compresses: threads that only ever run `for_each` jobs never allocate one.
+#[derive(Default)]
+struct LazyDeflater(Option<Compress>);
+
+impl LazyDeflater {
+    fn get(&mut self) -> &mut Compress {
+        self.0.get_or_insert_with(new_deflater)
+    }
+}
+
 fn compress_band(deflater: &mut Compress, band: &[u8]) -> io::Result<Band> {
     deflater.reset();
     let mut out = Vec::with_capacity(band.len() / 4 + 256);
@@ -188,6 +206,11 @@ fn compress_band(deflater: &mut Compress, band: &[u8]) -> io::Result<Band> {
 
 // ─── Worker pool ───────────────────────────────────────────────────────────
 
+/// A job every pool thread (the caller included) pulls work items from until none are left.
+trait Work: Send + Sync {
+    fn work(&self, deflater: &mut LazyDeflater);
+}
+
 /// One frame's missing bands, shared between the caller and the workers.
 struct Batch {
     base: *const u8,
@@ -208,9 +231,9 @@ struct Batch {
 unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
-impl Batch {
+impl Work for Batch {
     /// Claim and compress bands until none are left.
-    fn work(&self, deflater: &mut Compress) {
+    fn work(&self, deflater: &mut LazyDeflater) {
         loop {
             let slot = self.next.fetch_add(1, Ordering::Relaxed);
             if slot >= self.indices.len() {
@@ -221,7 +244,7 @@ impl Batch {
             let band = unsafe { std::slice::from_raw_parts(self.base.add(range.start), range.len()) };
             // A panicking worker must still release the caller's wait; the
             // panic surfaces as a failed band, which the caller reports.
-            let result = catch_unwind(AssertUnwindSafe(|| compress_band(deflater, band)))
+            let result = catch_unwind(AssertUnwindSafe(|| compress_band(deflater.get(), band)))
                 .unwrap_or_else(|_| Err(io::Error::other("band compression panicked")));
             *self.results[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,6 +255,9 @@ impl Batch {
         }
     }
 
+}
+
+impl Batch {
     fn wait(&self) {
         let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
         while *finished < self.indices.len() {
@@ -243,9 +269,61 @@ impl Batch {
     }
 }
 
+/// `f(0..count)` spread over the pool threads. The caller waits for every item
+/// before `for_each` returns, which is what keeps the borrowed closure alive.
+struct ForEach {
+    /// Lifetime-erased borrow of the caller's closure, valid until `finished == count`.
+    f: *const (dyn Fn(usize) + Sync),
+    count: usize,
+    next: AtomicUsize,
+    finished: Mutex<usize>,
+    all_finished: Condvar,
+    panicked: AtomicBool,
+}
+
+// SAFETY: `f` is only dereferenced for an item claimed through `next`, and every such
+// call is followed by a `finished` increment that `for_each` waits for before it
+// returns and drops the closure; threads that merely still hold the `Arc<ForEach>`
+// afterwards only touch atomics. The closure is `Sync`, so shared calls are sound.
+unsafe impl Send for ForEach {}
+unsafe impl Sync for ForEach {}
+
+impl Work for ForEach {
+    fn work(&self, _deflater: &mut LazyDeflater) {
+        loop {
+            let item = self.next.fetch_add(1, Ordering::Relaxed);
+            if item >= self.count {
+                return;
+            }
+            // SAFETY: see the `Send`/`Sync` impl; `item` was claimed above.
+            let f = unsafe { &*self.f };
+            if catch_unwind(AssertUnwindSafe(|| f(item))).is_err() {
+                self.panicked.store(true, Ordering::Relaxed);
+            }
+            let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+            *finished += 1;
+            if *finished == self.count {
+                self.all_finished.notify_all();
+            }
+        }
+    }
+}
+
+impl ForEach {
+    fn wait(&self) {
+        let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        while *finished < self.count {
+            finished = self
+                .all_finished
+                .wait(finished)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Persistent compression workers. Created with the compressor, joined on drop.
 struct WorkerPool {
-    senders: Vec<Sender<Arc<Batch>>>,
+    senders: Vec<Sender<Arc<dyn Work>>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -254,13 +332,13 @@ impl WorkerPool {
         let mut senders = Vec::new();
         let mut handles = Vec::new();
         for index in 0..workers {
-            let (sender, receiver) = channel::<Arc<Batch>>();
+            let (sender, receiver) = channel::<Arc<dyn Work>>();
             let spawned = std::thread::Builder::new()
                 .name(format!("vexart-zlib-{index}"))
                 .spawn(move || {
-                    let mut deflater = new_deflater();
-                    while let Ok(batch) = receiver.recv() {
-                        batch.work(&mut deflater);
+                    let mut deflater = LazyDeflater::default();
+                    while let Ok(job) = receiver.recv() {
+                        job.work(&mut deflater);
                     }
                 });
             // Fewer workers only means less parallelism: the caller compresses too.
@@ -272,10 +350,10 @@ impl WorkerPool {
         Self { senders, handles }
     }
 
-    fn dispatch(&self, batch: &Arc<Batch>, workers: usize) {
+    fn dispatch<J: Work + 'static>(&self, job: &Arc<J>, workers: usize) {
         for sender in self.senders.iter().take(workers) {
-            // A closed channel means the worker died; the caller still finishes the batch.
-            let _ = sender.send(Arc::clone(batch));
+            // A closed channel means the worker died; the caller still finishes the job.
+            let _ = sender.send(Arc::clone(job) as Arc<dyn Work>);
         }
     }
 }
@@ -333,7 +411,7 @@ impl BandCache {
 
 pub(crate) struct BandCompressor {
     pool: WorkerPool,
-    deflater: Compress,
+    deflater: LazyDeflater,
     cache: BandCache,
     #[cfg(test)]
     pub(crate) last_compressed_bands: usize,
@@ -351,10 +429,43 @@ impl BandCompressor {
     pub(crate) fn with_workers(workers: usize) -> Self {
         Self {
             pool: WorkerPool::new(workers),
-            deflater: new_deflater(),
+            deflater: LazyDeflater::default(),
             cache: BandCache::default(),
             #[cfg(test)]
             last_compressed_bands: 0,
+        }
+    }
+
+    /// Run `f(0..count)` on the pool threads and the caller, returning when every call
+    /// has finished. Without workers (a single core, or no thread could be spawned) the
+    /// caller runs them all.
+    pub(crate) fn for_each(&mut self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count == 0 {
+            return;
+        }
+        if count == 1 || self.pool.senders.is_empty() {
+            (0..count).for_each(f);
+            return;
+        }
+        // SAFETY: only the lifetime is erased. `wait` below returns once every claimed
+        // item has finished, and no item is claimed after that, so `f` outlives each use.
+        let erased: *const (dyn Fn(usize) + Sync) = unsafe {
+            std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(f)
+        };
+        let job = Arc::new(ForEach {
+            f: erased,
+            count,
+            next: AtomicUsize::new(0),
+            finished: Mutex::new(0),
+            all_finished: Condvar::new(),
+            panicked: AtomicBool::new(false),
+        });
+        // The caller takes a share of the work, so wake at most `count - 1` workers.
+        self.pool.dispatch(&job, count - 1);
+        job.work(&mut self.deflater);
+        job.wait();
+        if job.panicked.load(Ordering::Relaxed) {
+            std::panic::resume_unwind(Box::new("a parallel work item panicked"));
         }
     }
 
@@ -478,14 +589,59 @@ impl BandZlib {
 
     /// Compress, creating the compressor on first use.
     pub(crate) fn compress(&mut self, rgba: &[u8], hashes: &BandHashes) -> io::Result<Vec<u8>> {
-        let compressor = self.compressor.get_or_insert_with(|| {
+        self.compressor().compress(rgba, hashes)
+    }
+
+    fn compressor(&mut self) -> &mut BandCompressor {
+        self.compressor.get_or_insert_with(|| {
             #[cfg(test)]
             if let Some(workers) = FORCED_WORKERS.with(|forced| forced.get()) {
                 return BandCompressor::with_workers(workers);
             }
             BandCompressor::new()
+        })
+    }
+
+    /// `BandHashes::scan` with the bands hashed on the worker threads. The result is
+    /// identical to the serial scan; frames too small to repay the hand-off are scanned
+    /// serially.
+    pub(crate) fn scan(&mut self, rgba: &[u8], width: u32) -> BandHashes {
+        if rgba.len() < PARALLEL_MIN_BYTES {
+            return BandHashes::scan(rgba, width);
+        }
+        #[cfg(test)]
+        crate::kitty::transport::RGBA_HASH_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
+        let layout = BandLayout::new(rgba.len(), width);
+        let hashes: Vec<AtomicU64> = (0..layout.count()).map(|_| AtomicU64::new(0)).collect();
+        self.compressor().for_each(hashes.len(), &|index| {
+            hashes[index].store(xxh3_64(&rgba[layout.range(index)]), Ordering::Relaxed);
         });
-        compressor.compress(rgba, hashes)
+        BandHashes {
+            layout,
+            hashes: hashes.into_iter().map(AtomicU64::into_inner).collect(),
+        }
+    }
+
+    /// `dst.copy_from_slice(src)` with the copy split over the worker threads: a copy into
+    /// freshly mapped pages is bound by page faults and memory bandwidth, both of which
+    /// scale across cores.
+    pub(crate) fn copy(&mut self, dst: &mut [u8], src: &[u8]) {
+        assert_eq!(dst.len(), src.len(), "parallel copy needs equal lengths");
+        if src.len() < PARALLEL_MIN_BYTES {
+            dst.copy_from_slice(src);
+            return;
+        }
+        let base = dst.as_mut_ptr() as usize;
+        let chunks = src.len().div_ceil(COPY_CHUNK_BYTES);
+        self.compressor().for_each(chunks, &|index| {
+            let start = index * COPY_CHUNK_BYTES;
+            let end = (start + COPY_CHUNK_BYTES).min(src.len());
+            // SAFETY: chunks are disjoint ranges of `dst`, which `for_each` keeps
+            // exclusively borrowed (through `dst`) until every chunk has been copied.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(start), (base as *mut u8).add(start), end - start);
+            }
+        });
     }
 
     /// Join the workers and free the band cache.

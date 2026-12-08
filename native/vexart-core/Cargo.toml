@@ -38,3 +38,6 @@ required-features = ["bench-internals"]
 gpu-tests = [] # gated tests requiring a real WGPU adapter (run with --features gpu-tests)
 test-support = [] # exposes hidden probes the `libvexart` FFI tests need to observe engine caches; never enabled in release builds
 bench-internals = [] # exposes `bench_support` so benches can reach encoder internals; never enabled in release builds
+
+[dev-dependencies]
+libc = "0.2" # the present_probe example's mach task_info call
