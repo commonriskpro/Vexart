@@ -15,7 +15,7 @@ fn test_small_scene_renders_boxes_radius_and_text() {
     let mut app = App::new(
         AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
         || {
-            boxed().width(px(200.0)).height(px(120.0)).bg(rgba(0x102030ff)).padding(10.0).gap(6.0).children((
+            boxed().column().width(px(200.0)).height(px(120.0)).bg(rgba(0x102030ff)).padding(10.0).gap(6.0).children((
                 boxed().height(40.0).bg(rgba(0xff0000ff)).radius(16.0),
                 text("Hello 123").size(18.0).color(rgba(0xffffffff)),
             ))

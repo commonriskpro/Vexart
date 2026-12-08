@@ -4,7 +4,7 @@
 //!
 //! Flags: --scene dashboard|text-heavy  --frames N  --warmup N  --transport shm|direct
 //!        --output discard|stdout  --dsr (wait for the consumer's status reply after each frame)
-//!        --size WxH|auto  --png PATH [--png-scale N]  --json PATH
+//!        --size WxH|auto  --png PATH [--png-scale N] [--png-tick N]  --json PATH
 
 use std::time::Instant;
 use vexart_core::TransportMode;
@@ -40,10 +40,12 @@ fn line_value(index: usize, version: usize) -> String {
 }
 
 /// TypeScript `DashboardScene` with `tick` (dashboard-animated).
-fn dashboard(width: u32, height: u32, tick: Signal<u32>) -> El {
+fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
+    let now = move || tick.map_or(0, |t| t.get());
     let card_colors = [0x4eaed0ffu32, 0xa78bfaff, 0x34d399ff, 0xfbbf24ff];
     let rows = if height >= 1000 { 18 } else { 8 };
-    let header = boxed()
+    let tick_box = boxed().width(220.0).height(64.0).bg(move || rgba(0x1000a0ffu32.wrapping_add(now().wrapping_mul(0x05030100) & 0x7f7f7f00))).radius(12.0).padding(16.0).child(text(move || format!("Frame {}", now())).color(rgba(0xfafafaff)).size(18.0));
+    let mut header = boxed()
         .row()
         .gap(16.0)
         .width(pct(100.0))
@@ -54,14 +56,10 @@ fn dashboard(width: u32, height: u32, tick: Signal<u32>) -> El {
                 text("Vexart 120fps Dashboard Benchmark").color(rgba(0xfafafaff)).size(18.0),
                 text(format!("Retained Rust runtime · {width}×{height}")).color(rgba(0xa3a3a3ff)).size(12.0),
             )),
-            boxed()
-                .width(220.0)
-                .height(64.0)
-                .bg(move || rgba(0x1000a0ffu32.wrapping_add(tick.get().wrapping_mul(0x05030100) & 0x7f7f7f00)))
-                .radius(12.0)
-                .padding(16.0)
-                .child(text(move || format!("Frame {}", tick.get())).color(rgba(0xfafafaff)).size(18.0)),
         ));
+    if tick.is_some() {
+        header = header.child(tick_box);
+    }
     let cards = boxed().row().gap(16.0).width(pct(100.0)).children(
         card_colors
             .iter()
@@ -88,6 +86,7 @@ fn dashboard(width: u32, height: u32, tick: Signal<u32>) -> El {
         .gradient(Some(LinearGradient { from: rgba(0x1a1a2eff), to: rgba(0x0a0a0fff), angle: 135.0 }))
         .radius(18.0)
         .padding(24.0)
+        .column()
         .gap(8.0)
         .children(
             (0..rows)
@@ -103,7 +102,7 @@ fn dashboard(width: u32, height: u32, tick: Signal<u32>) -> El {
                         .children((
                             text(format!("{:02}", i + 1)).color(rgba(0x6b7280ff)).size(12.0),
                             boxed()
-                                .width(move || pct(32.0 + ((i as u32 + tick.get()) % 9) as f32 * 7.0))
+                                .width(move || pct(32.0 + ((i as u32 + now()) % 9) as f32 * 7.0))
                                 .height(18.0)
                                 .bg(rgba(0x4eaed020))
                                 .radius(4.0),
@@ -112,12 +111,12 @@ fn dashboard(width: u32, height: u32, tick: Signal<u32>) -> El {
                 })
                 .collect::<Vec<_>>(),
         );
-    boxed().width(width as f32).height(height as f32).bg(rgba(0x141414ff)).gap(18.0).padding(32.0).children((header, cards, list))
+    boxed().width(width as f32).height(height as f32).bg(rgba(0x141414ff)).column().gap(18.0).padding(32.0).children((header, cards, list))
 }
 
 /// TypeScript `TextHeavyScene`.
 fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
-    boxed().width(width as f32).height(height as f32).bg(rgba(0x101014ff)).padding(24.0).gap(4.0).children(
+    boxed().width(width as f32).height(height as f32).bg(rgba(0x101014ff)).column().padding(24.0).gap(4.0).children(
         lines.iter().map(|&line| text(move || line.get_clone()).color(rgba(0xd4d4d4ff)).size(14.0)).collect::<Vec<_>>(),
     )
 }
@@ -198,6 +197,7 @@ fn main() {
     let mut size = "1920x1080".to_string();
     let (mut png_path, mut json_path, mut png_scale) = (None, None, 2usize);
     let mut dsr = false;
+    let mut png_tick = None::<u32>;
     while let Some(a) = args.next() {
         let mut val = || args.next().expect("flag needs a value");
         match a.as_str() {
@@ -210,6 +210,7 @@ fn main() {
             "--png" => png_path = Some(val()),
             "--png-scale" => png_scale = val().parse().unwrap(),
             "--json" => json_path = Some(val()),
+            "--png-tick" => png_tick = Some(val().parse().unwrap()),
             "--dsr" => dsr = true,
             other => panic!("unknown flag {other}"),
         }
@@ -242,8 +243,8 @@ fn main() {
                 el
             }
             _ => {
-                let tick = create_signal(0u32);
-                tick_cell.set(Some(tick));
+                let tick = (scene != "dashboard-static").then(|| create_signal(0u32));
+                tick_cell.set(tick);
                 dashboard(width, height, tick)
             }
         },
@@ -330,6 +331,9 @@ fn main() {
     let resources = app.core().resource_stats().map(|r| r.to_json()).unwrap_or_default();
 
     if let Some(path) = &png_path {
+        if let (Some(n), Some(tick)) = (png_tick, tick) {
+            app.in_root(|| tick.set(n));
+        }
         let pixels = app.render_rgba().expect("render");
         png(path, &pixels, width as usize, height as usize, png_scale);
     }

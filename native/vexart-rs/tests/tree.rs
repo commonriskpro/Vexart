@@ -27,7 +27,7 @@ fn drain(tree: &mut Tree) {
 
 fn plain() -> (Tree, NodeId, NodeId, NodeId) {
     let mut tree = Tree::new();
-    let root = tree.create_box(vexart_rs::Style { width: Dim::Px(200.0), height: Dim::Px(100.0), ..Default::default() });
+    let root = tree.create_box(vexart_rs::Style { dir: vexart_rs::Dir::Column, width: Dim::Px(200.0), height: Dim::Px(100.0), ..Default::default() });
     let a = tree.create_box(vexart_rs::Style { width: Dim::Px(50.0), height: Dim::Px(20.0), ..Default::default() });
     let b = tree.create_box(vexart_rs::Style { width: Dim::Px(50.0), height: Dim::Px(20.0), ..Default::default() });
     tree.append(root, a);
@@ -188,7 +188,7 @@ fn test_layout_produces_the_expected_commands() {
     let mut tree = Tree::new();
     let mut top = None;
     let root = create_root(|| {
-        top = Some(tree.mount(boxed().width(px(200.0)).height(px(100.0)).bg(rgba(0x101010ff)).padding(10.0).gap(4.0).children((
+        top = Some(tree.mount(boxed().column().width(px(200.0)).height(px(100.0)).bg(rgba(0x101010ff)).padding(10.0).gap(4.0).children((
             boxed().height(40.0).bg(rgba(0xff0000ff)).radius(8.0),
             text("hello").size(14.0),
         ))));
@@ -221,7 +221,7 @@ fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     let mut tree = Tree::new();
     let mut top = None;
     let root = create_root(|| {
-        top = Some(tree.mount(boxed().width(px(100.0)).height(px(100.0)).children((
+        top = Some(tree.mount(boxed().column().width(px(100.0)).height(px(100.0)).children((
             boxed().height(30.0).bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
             boxed().height(30.0).gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
             boxed().height(30.0).shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
