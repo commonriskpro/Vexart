@@ -38,6 +38,8 @@ pub enum Block {
     Rule,
     Table { header: Vec<String>, rows: Vec<Vec<String>> },
     Html(String),
+    /// Blank-line separation between two top-level blocks (renders as a half-line spacer).
+    Space,
 }
 
 #[cfg(feature = "markdown")]
@@ -77,7 +79,8 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
         s
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    for ev in Parser::new_ext(src, opts) {
+    let mut tops: Vec<std::ops::Range<usize>> = Vec::new();
+    for (ev, range) in Parser::new_ext(src, opts).into_offset_iter() {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => c.inlines.push(Vec::new()),
@@ -232,8 +235,24 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
             Event::Html(h) | Event::InlineHtml(h) => c.blocks.last_mut().unwrap().push(Block::Html(h.to_string())),
             _ => {}
         }
+        if c.blocks.len() == 1 && c.blocks[0].len() > tops.len() {
+            tops.push(range);
+        }
     }
-    c.blocks.pop().unwrap_or_default()
+    let blocks = c.blocks.pop().unwrap_or_default();
+    // A blank line between two top-level blocks becomes a `Space` block (as marked's `space` token).
+    let mut out = Vec::with_capacity(blocks.len() * 2);
+    let mut first = true;
+    for (b, r) in blocks.into_iter().zip(tops) {
+        // Two newlines in the whitespace right before the block: a blank line separated it.
+        let newlines = src[..r.start].chars().rev().take_while(|c| c.is_whitespace()).filter(|c| *c == '\n').count();
+        if !first && newlines >= 2 {
+            out.push(Block::Space);
+        }
+        first = false;
+        out.push(b);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -278,17 +297,33 @@ fn spans(inl: &[Inline], base: &Paint, th: &MarkdownTheme, out: &mut Vec<Span>) 
 fn span_row(inl: &[Inline], base: &Paint, th: &MarkdownTheme, size: f32) -> El {
     let mut v = Vec::new();
     spans(inl, base, th, &mut v);
-    let els: Vec<El> = v
-        .into_iter()
-        .map(|s| {
-            let t = text(s.text).size(size).color(wrap(&s.color));
-            match s.chip {
-                Some(bg) => boxed().bg(wrap(&bg)).radius(3.0).padding_xy(2.0, 0.0).child(t),
-                None => t,
+    // One style run: an ordinary wrapping text node.
+    if let [only] = &v[..] {
+        if only.chip.is_none() {
+            return text(only.text.clone()).size(size).color(wrap(&only.color)).width(pct(100.0));
+        }
+    }
+    // Mixed styles: a wrapping row of word pieces. Each piece keeps its trailing space (a
+    // wrapping text node would trim it), so the pieces read as one line of prose.
+    let mut els: Vec<El> = Vec::new();
+    for s in v {
+        match s.chip {
+            Some(bg) => els.push(boxed().bg(wrap(&bg)).radius(3.0).child(text(s.text).size(size).color(wrap(&s.color)).nowrap(true))),
+            None => {
+                let mut rest = s.text.as_str();
+                while !rest.is_empty() {
+                    let cut = rest.find(' ').map_or(rest.len(), |i| {
+                        let tail = rest[i..].len() - rest[i..].trim_start_matches(' ').len();
+                        i + tail
+                    });
+                    let (piece, tail) = rest.split_at(cut);
+                    els.push(text(piece.to_owned()).size(size).color(wrap(&s.color)).nowrap(true));
+                    rest = tail;
+                }
             }
-        })
-        .collect();
-    boxed().row().width(pct(100.0)).children(els)
+        }
+    }
+    boxed().row().wrap().width(pct(100.0)).children(els)
 }
 
 fn block(b: &Block, th: &MarkdownTheme, hl: &Option<Highlighter>, streaming: bool) -> El {
@@ -342,6 +377,7 @@ fn block(b: &Block, th: &MarkdownTheme, hl: &Option<Highlighter>, streaming: boo
                 .collect();
             boxed().column().width(pct(100.0)).gap(2.0).padding_xy(0.0, 2.0).children(rows)
         }
+        Block::Space => boxed().width(pct(100.0)).height(px(LINE_HEIGHT / 2.0)),
         Block::Rule => boxed().width(pct(100.0)).height(px(1.0)).bg(wrap(&th.hr)),
         Block::Html(h) => boxed().width(pct(100.0)).child(text(h.clone()).size(14.0).color(wrap(&th.muted))),
         Block::Table { header, rows } => {

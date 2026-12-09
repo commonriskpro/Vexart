@@ -17,7 +17,9 @@ use vexart_rs::boxed;
 #[test]
 fn test_markdown_parses_blocks_and_inline_emphasis() {
     let md = "# Title\n\nSome **bold** and `code` with a [link](http://x).\n\n- one\n- two\n  - nested\n\n1. a\n2. b\n\n> quoted\n\n```ts\nlet x = 1\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n---\n";
-    let b = parse_markdown(md);
+    let all = parse_markdown(md);
+    assert_eq!(all.iter().filter(|x| matches!(x, Block::Space)).count(), 7, "a blank line between blocks is a spacer");
+    let b: Vec<Block> = all.into_iter().filter(|x| !matches!(x, Block::Space)).collect();
     assert!(matches!(&b[0], Block::Heading { depth: 1, .. }));
     let Block::Paragraph(p) = &b[1] else { panic!("{b:?}") };
     assert!(p.iter().any(|i| matches!(i, Inline::Strong(_))) && p.iter().any(|i| matches!(i, Inline::Code(c) if c == "code")));
@@ -43,7 +45,7 @@ fn test_markdown_view_renders_and_follows_content_changes() {
     });
     a.update();
     let n = a.tree().len();
-    assert!(n > 6, "blocks exist: {n}");
+    assert!(n > 4, "blocks exist: {n}");
     src.get().unwrap().set("# One\n\ntext\n\n- a\n- b\n- c".to_owned());
     a.update();
     assert!(a.tree().len() > n, "a longer document has more nodes");

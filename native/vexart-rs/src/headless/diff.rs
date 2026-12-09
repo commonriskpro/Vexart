@@ -117,16 +117,12 @@ pub fn diff_view(lines: &[DiffLine], line_numbers: bool, width: Dim, theme: &Dif
                 LineType::Removed => (theme.removed_bg, Some(("-", theme.removed_sign))),
                 _ => (theme.context_bg, None),
             };
-            let num = |n: Option<u32>| n.map_or(" ".repeat(digits), |n| format!("{n:>digits$}"));
+            let num = |n: Option<u32>| {
+                boxed().width(px(digits as f32 * CHAR_WIDTH)).row().justify(Justify::End).child(text(n.map_or(String::new(), |n| n.to_string())).size(14.0).color(wrap(&theme.line_number_fg)).nowrap(true))
+            };
             let mut row = boxed().row().height(px(LINE_HEIGHT)).width(pct(100.0)).shrink(0.0).bg(bg);
             if line_numbers {
-                row = row.child(
-                    boxed()
-                        .width(px(gutter))
-                        .padding_xy(4.0, 0.0)
-                        .bg(wrap(&theme.line_number_bg))
-                        .child(text(format!("{} {}", num(l.old), num(l.new))).size(14.0).color(wrap(&theme.line_number_fg)).nowrap(true)),
-                );
+                row = row.child(boxed().row().width(px(gutter)).padding_xy(4.0, 0.0).bg(wrap(&theme.line_number_bg)).children((num(l.old), num(l.new))));
             }
             let sign_el = match sign {
                 Some((c, color)) => text(c).size(14.0).color(color),

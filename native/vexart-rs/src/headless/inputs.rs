@@ -390,7 +390,8 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
             let caret = |cell: Rc<Cell<Option<NodeId>>>, show: fn(&View, usize) -> bool, theme: &EditorTheme| {
                 let c = theme.caret.clone();
                 boxed()
-                    .width(px(1.5))
+                    // Only the caret's own line spends width on it, so the other lines stay put.
+                    .width(move || px(if ix.focus.get() && view.with(|v| show(v, i)) { 1.5 } else { 0.0 }))
                     .height(px(caret_h))
                     .shrink(0.0)
                     .bg(move || if ix.focus.get() && view.with(|v| show(v, i)) { c() } else { Color::TRANSPARENT })
@@ -410,7 +411,7 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
     };
     let line_count = move || view.with(|v| v.lines.len());
     let rows = if multiline {
-        boxed().column().shrink(0.0).child(each(move || (0..line_count()).collect::<Vec<_>>(), |i| *i, line_row))
+        boxed().column().shrink(0.0).child(each(move || (0..line_count()).collect::<Vec<_>>(), |i| *i, line_row).column())
     } else {
         boxed().row().align(Align::Center).shrink(0.0).child(line_row(0))
     };

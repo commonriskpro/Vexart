@@ -477,7 +477,7 @@ pub struct Input {
 }
 
 pub fn input(value: impl Into<Model<String>>) -> Input {
-    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), on_submit: None }
+    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: Dim::Auto, on_submit: None }
 }
 
 impl Input {

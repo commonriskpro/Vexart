@@ -38,6 +38,11 @@ name = "dashboard"
 path = "examples/dashboard.rs"
 
 [[example]]
+name = "showcase"
+path = "examples/showcase.rs"
+required-features = ["styled"]
+
+[[example]]
 name = "interactive"
 path = "examples/interactive.rs"
 

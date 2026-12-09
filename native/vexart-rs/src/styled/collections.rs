@@ -126,6 +126,8 @@ impl Table {
     pub fn build(self) -> El {
         let Table { columns, rows, selected, striped, disabled, on_select } = self;
         let ts = theme::theme();
+        // All-fixed columns size the table to their sum (plus the 1px border each side).
+        let total: Option<f32> = columns.iter().map(|c| c.width).sum();
         h::table(
             columns,
             rows,
@@ -153,8 +155,12 @@ impl Table {
                     }
                 }).children(cells)
             },
-            |rows| {
-                boxed().column().radius(radius::MD).border(move || Border { width: 1.0, color: ts.get().border }).clip().children(rows)
+            move |rows| {
+                let el = boxed().column().radius(radius::MD).border(move || Border { width: 1.0, color: ts.get().border }).clip().children(rows);
+                match total {
+                    Some(t) => el.width(px(t + 2.0)).align_self(Align::Start),
+                    None => el,
+                }
             },
         )
     }
@@ -223,6 +229,7 @@ impl Tabs {
             move |els| {
                 let el = boxed()
                     .row()
+                    .align_self(Align::Start)
                     .bg(move || if line { ts.get().card } else { ts.get().muted })
                     .radius(if line { radius::MD } else { radius::LG })
                     .padding(space::S0_5)
@@ -234,7 +241,7 @@ impl Tabs {
                     el
                 }
             },
-            |panel| boxed().width(pct(100.0)).padding_xy(0.0, 0.0).margins([space::S4, 0.0, 0.0, 0.0]).child(panel),
+            |panel| boxed().column().width(pct(100.0)).padding_xy(0.0, 0.0).margins([space::S4, 0.0, 0.0, 0.0]).child(panel),
             |bar, panel| boxed().column().width(pct(100.0)).children((bar, panel)),
         )
     }

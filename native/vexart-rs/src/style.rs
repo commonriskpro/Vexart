@@ -177,6 +177,10 @@ pub struct Style {
     pub grow: f32,
     /// `None`: clipping boxes shrink, others do not.
     pub shrink: Option<f32>,
+    /// Start from a zero flex basis when growing (CSS `flex: 1`) even without clipping.
+    pub basis0: bool,
+    /// Wrap flex items onto new lines (CSS `flex-wrap: wrap`).
+    pub wrap: bool,
     pub align: Align,
     pub align_self: Option<Align>,
     pub justify: Justify,
@@ -230,6 +234,8 @@ impl Default for Style {
             max: [None; 2],
             grow: 0.0,
             shrink: None,
+            basis0: false,
+            wrap: false,
             align: Align::Stretch,
             align_self: None,
             justify: Justify::Start,

@@ -1550,7 +1550,8 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         // A clipping box may be squeezed by its parent (its content scrolls instead); with a
         // grow factor it starts from zero like CSS `flex: 1`.
         flex_shrink: s.shrink.unwrap_or(if clips { 1.0 } else { 0.0 }),
-        flex_basis: if clips && s.grow > 0.0 { taffy::Dimension::length(0.0) } else { taffy::Dimension::auto() },
+        flex_wrap: if s.wrap { taffy::FlexWrap::Wrap } else { taffy::FlexWrap::NoWrap },
+        flex_basis: if (clips || s.basis0) && s.grow > 0.0 { taffy::Dimension::length(0.0) } else { taffy::Dimension::auto() },
         align_items: align(s.align),
         align_self: s.align_self.map(align),
         justify_content: match s.justify {

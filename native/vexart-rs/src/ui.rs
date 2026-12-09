@@ -172,6 +172,20 @@ impl El {
         self.prop(v, |e, v| e.style.height = v, Change::Height)
     }
 
+    /// CSS `flex: 1 1 0`: share the free space equally (zero basis, may shrink).
+    pub fn flex(mut self, v: f32) -> Self {
+        self.style.grow = v;
+        self.style.basis0 = true;
+        self.style.shrink = Some(1.0);
+        self
+    }
+
+    /// Wrap children onto new lines (`flex-wrap: wrap`).
+    pub fn wrap(mut self) -> Self {
+        self.style.wrap = true;
+        self
+    }
+
     pub fn grow(mut self, v: f32) -> Self {
         self.style.grow = v;
         self
