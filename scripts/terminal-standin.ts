@@ -73,6 +73,8 @@ export interface TerminalStandIn {
   images: ReadonlyMap<number, StandInImage>
   /** The id of the image most recently transmitted or edited, or null. */
   lastImageId: () => number | null
+  /** `a=f,r=1` edits applied so far (needs `trackImages`). */
+  patchCount: () => number
   feed: (chunk: Uint8Array) => void
   /** Flushes held bytes and returns the totals. Call once, at end of stream. */
   finish: () => StandInSummary
@@ -167,6 +169,7 @@ export function createTerminalStandIn(options: StandInOptions = {}): TerminalSta
   return {
     images: model,
     lastImageId: () => touched,
+    patchCount: () => patches,
     feed: scanner.feed,
     finish() {
       scanner.finish()

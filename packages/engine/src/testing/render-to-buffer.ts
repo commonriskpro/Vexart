@@ -83,14 +83,17 @@ export type RenderLoopInteractionHelpers = {
   pointerMoveTracked?: (x: number, y: number) => Promise<void>
   /** Copy of the composited target after the frames rendered so far. */
   readPixels?: () => Uint8Array | null
+  /** The terminal reports a new pixel size (a resize event); renders the frame it causes. */
+  resize?: (width: number, height: number) => Promise<void>
 }
 
 // ── Mock terminal ────────────────────────────────────────────────────────────
 
-function createMockTerminal(width: number, height: number, presentation: RenderToBufferPresentation, onData?: Terminal["onData"]): Terminal {
+function createMockTerminal(width: number, height: number, presentation: RenderToBufferPresentation, onData?: Terminal["onData"]): Terminal & { emitResize: (width: number, height: number) => void } {
   const noop = () => {}
   const cellWidth = 8
   const cellHeight = 16
+  const resizeHandlers = new Set<Parameters<Terminal["onResize"]>[0]>()
   const size = {
     cols: Math.ceil(width / cellWidth),
     rows: Math.ceil(height / cellHeight),
@@ -130,7 +133,17 @@ function createMockTerminal(width: number, height: number, presentation: RenderT
     writeBytes: noop,
     beginSync: noop,
     endSync: noop,
-    onResize: () => noop,
+    onResize: (handler) => {
+      resizeHandlers.add(handler)
+      return () => void resizeHandlers.delete(handler)
+    },
+    emitResize: (nextWidth, nextHeight) => {
+      size.pixelWidth = nextWidth
+      size.pixelHeight = nextHeight
+      size.cols = Math.ceil(nextWidth / cellWidth)
+      size.rows = Math.ceil(nextHeight / cellHeight)
+      resizeHandlers.forEach((handler) => handler({ ...size }))
+    },
     onData: onData ?? (() => noop),
     bgColor: null,
     fgColor: null,
@@ -238,7 +251,7 @@ export async function renderToBufferAfterInteractions(
       }) as any,
       loop.root,
     ),
-    async (loop, engineCtx) => {
+    async (loop, engineCtx, _readPixels, emitResize) => {
       const nextFrame = async () => {
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
         markDirty(undefined, engineCtx.dirty)
@@ -270,6 +283,13 @@ export async function renderToBufferAfterInteractions(
         async pointerMoveTracked(x, y) {
           loop.feedPointer(x, y, false)
           await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          loop.frame()
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        },
+        async resize(nextWidth, nextHeight) {
+          emitResize(nextWidth, nextHeight)
+          // The resize frame renders in a microtask; wait for it and anything it schedules.
+          await new Promise<void>((resolve) => setTimeout(resolve, 5))
           loop.frame()
           await new Promise<void>((resolve) => setTimeout(resolve, 0))
         },
@@ -345,9 +365,12 @@ async function captureToBuffer(
   height: number,
   frames: number,
   mountScene: (loop: LoopInstance, engineCtx: EngineContext) => () => void,
-  interact?: (loop: LoopInstance, engineCtx: EngineContext, readPixels: () => Uint8Array | null) => Promise<void> | void,
+  interact?: (loop: LoopInstance, engineCtx: EngineContext, readPixels: () => Uint8Array | null, resize: (width: number, height: number) => void) => Promise<void> | void,
   options: RenderToBufferOptions = {},
 ): Promise<RenderToBufferResult> {
+  // The size the capture reads back: a resize during the interaction changes it.
+  let captureW = width
+  let captureH = height
   // Force final-frame strategy so the GPU backend composites all layers
   // into a single target that readbackForTest() can capture.
   const prevStrategy = process.env["VEXART_GPU_FORCE_LAYER_STRATEGY"]
@@ -427,8 +450,12 @@ async function captureToBuffer(
 
       if (interact) {
         await interact(loop, engineCtx, () => {
-          const copy = readbackPixels(width, height)
+          const copy = readbackPixels(captureW, captureH)
           return copy ? copy.slice() : null
+        }, (nextWidth, nextHeight) => {
+          captureW = nextWidth
+          captureH = nextHeight
+          term.emitResize(nextWidth, nextHeight)
         })
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
         markDirty(undefined, dirtyTracker)
@@ -444,7 +471,7 @@ async function captureToBuffer(
       if (presentation === "tmux-shm" || presentation === "shm") await waitForTmuxPresentationForTest(gpuBackend)
 
       // Capture before destroy: destroying the backend releases the target.
-      pixels = readbackPixels(width, height)
+      pixels = readbackPixels(captureW, captureH)
     } finally {
       // Keep the active backend installed while loop.destroy() releases native
       // targets and any placeholder image. Restore process-global state last.
@@ -490,5 +517,5 @@ async function captureToBuffer(
     )
   }
 
-  return { pixels, width, height }
+  return { pixels, width: captureW, height: captureH }
 }

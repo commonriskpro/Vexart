@@ -3,15 +3,19 @@
  * exactly what a full-frame emission would? EXPERIMENTAL feature, see
  * docs/packages/native-wgpu-boundary.md.
  *
- * Without a real terminal the check is made against a stand-in (terminal-standin.ts) that
- * keeps every image and applies `a=f,r=1` edits per the Kitty spec. The producer re-runs
- * itself behind a pty with `VEXART_PARTIAL_EMIT` on, replays the visual-test scenes and a few
- * animated scenarios through the real engine and presenter, and after every step reads the
- * final target back (what a full-frame emission would have sent) and logs its hash. The stand-in
- * hashes its image at the same step (a DSR marker orders the two). Every pair must be equal.
+ * Two independent oracles, both against a stand-in terminal (terminal-standin.ts) that keeps
+ * every image and applies `a=f,r=1` edits per the Kitty spec:
+ *   1. transport: after every step the stand-in's image must equal the final target read back
+ *      from the producer (what a full-frame emission would have sent).
+ *   2. damage (differential): the same steps are replayed by a second producer with the mode
+ *      off and every layer repainted every frame (no retained target, no cached layer), and the
+ *      stand-in's image of the partial run must equal that run's image at every step. The
+ *      retained target alone cannot judge damage: pixels left stale by under-approximated
+ *      damage sit in the target and in the terminal alike.
+ * Scenes: the visual-test scenes plus the scripted scenarios of partial-scenarios.tsx.
  *
- *   bun scripts/partial-equivalence.tsx [--transport=direct|shm] [--scene=<substring>]
- *       [--probe=answer|silent|refuse] [--frames=<animated frames>]
+ *   bun --conditions=browser scripts/partial-equivalence.tsx [--transport=direct|shm] [--scene=<substring>]
+ *       [--probe=answer|silent|refuse] [--frames=<animated frames>] [--coverage] [--truth=off]
  *
  * `--probe=silent` plays a terminal that cannot edit frames (patches must never appear);
  * `--probe=refuse` one that answers the probe but rejects real patches with an error (the mode
@@ -22,13 +26,13 @@ import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFi
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { createSignal } from "solid-js"
 import { openDsrChannel } from "./dsr-channel"
 import { createTextRelay } from "./shm-consumer"
-import { createTerminalStandIn, DSR_REPLY } from "./terminal-standin"
+import { createTerminalStandIn, DSR_REPLY, type StandInImage } from "./terminal-standin"
 
 const CHILD_ENV = "VEXART_PARTIAL_EQUIVALENCE_CHILD"
 const LOG_ENV = "VEXART_PARTIAL_EQUIVALENCE_LOG"
+const MODE_ENV = "VEXART_PARTIAL_EQUIVALENCE_MODE"
 const here = dirname(fileURLToPath(import.meta.url))
 const SCENES_DIR = join(here, "visual-test", "scenes")
 
@@ -37,9 +41,14 @@ const transport = (arg("transport") ?? "direct") as "direct" | "shm"
 const sceneFilter = arg("scene")
 const probeMode = (arg("probe") ?? "answer") as "answer" | "silent" | "refuse"
 const animatedFrames = Number(arg("frames") ?? 40)
+const keepPixels = process.argv.includes("--diff") // keep each step's pixels to say where a mismatch is
+const truthMode = arg("truth") !== "off" // --truth=plain: reference run keeps the engine's layer caching
 const timeoutSeconds = Number(arg("timeout") ?? 1500)
 
 // ── Producer ────────────────────────────────────────────────────────────────
+
+/** `truth`: no retained state anywhere (mode off, every layer repainted every frame). `partial`: the mode under test. */
+const MODE = process.env[MODE_ENV] ?? "partial"
 
 async function producer() {
   const { renderToBufferAfterInteractions } = await import("../packages/engine/src/testing/render-to-buffer")
@@ -47,6 +56,8 @@ async function producer() {
   const { waitForTmuxPresentationForTest } = await import("../packages/engine/src/ffi/gpu-renderer-backend")
   const { openKittyShmSymbols } = await import("../packages/engine/src/ffi/vexart-bridge")
   const { partialEmitStatus } = await import("../packages/engine/src/ffi/partial-emit")
+  const { settleImageLoads } = await import("../packages/engine/src/loop/image")
+  const { createScenarios } = await import("./partial-scenarios")
   type Helpers = Parameters<Parameters<typeof renderToBufferAfterInteractions>[3]>[0]
 
   const channel = openDsrChannel()
@@ -74,7 +85,13 @@ async function producer() {
     if (process.env.VEXART_PARTIAL_EQUIVALENCE_TRACE) console.log(`  [${label}] partial status: ${partialEmitStatus(1n)}`)
   }
 
-  const options = { presentation: transport === "shm" ? "shm" as const : "direct" as const, forceLayerRepaint: false, keepLayerStrategy: true, onData }
+  const options = {
+    presentation: transport === "shm" ? "shm" as const : "direct" as const,
+    // The truth run repaints every layer every frame: no cached layer, no retained target.
+    forceLayerRepaint: MODE === "truth",  // "plain": the mode off with the engine's own layer caching
+    keepLayerStrategy: true,
+    onData,
+  }
 
   const sceneFiles = readdirSync(SCENES_DIR).filter((file) => file.endsWith(".tsx")).sort()
     .filter((file) => !sceneFilter || file.includes(sceneFilter))
@@ -95,103 +112,52 @@ async function producer() {
         await helpers.pointerMoveTracked!(Math.floor(width * fx!), Math.floor(height * fy!))
         await verify(`${name}:hover@${fx},${fy}`, width, height)
       }
+      // Press and focus transitions run on the wall clock: judge the settled state, which is
+      // the same in every run (the frames in between were still presented and patched).
+      const settled = async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 700))
+        await helpers.settleFrame!()
+        await helpers.settleFrame!()
+      }
       await helpers.keyPress("tab")
+      await settled()
       await verify(`${name}:tab`, width, height)
       await helpers.clickAt(Math.floor(width / 2), Math.floor(height / 2))
+      await settled()
       await verify(`${name}:click`, width, height)
     }, 2, options)
     console.log(`  ok ${name}`)
   }
-  if (sceneFilter && !sceneFilter.startsWith("animated")) return finish()
 
-  // Animated scenarios: one change per frame (small damage) and a full swap (large damage).
-  const W = 960
-  const H = 540
-  const scenario = async (name: string, build: () => { view: () => unknown; step: (n: number) => void | Promise<void>; moves?: boolean }) => {
-    const driver = build()
-    await renderToBufferAfterInteractions(() => driver.view(), W, H, async (helpers: Helpers) => {
-      await verify(`${name}:first`, W, H)
-      for (let n = 1; n <= animatedFrames; n++) {
-        await driver.step(n)
-        if (driver.moves) await helpers.pointerMoveTracked!(n % 2 === 0 ? 100 : 380, 90)
-        else await helpers.settleFrame!()
-        await verify(`${name}:${n}`, W, H)
-      }
+  // Scripted scenarios (scripts/partial-scenarios.tsx): one kind of change per frame.
+  for (const scenario of createScenarios().filter((candidate) => !sceneFilter || candidate.name.includes(sceneFilter))) {
+    let size = { width: scenario.width, height: scenario.height }
+    await renderToBufferAfterInteractions(() => scenario.view(), size.width, size.height, async (helpers: Helpers) => {
+      await verify(`${scenario.name}:first`, size.width, size.height)
+      await scenario.run({
+        step: async (label, mutate) => {
+          await mutate?.()
+          await helpers.settleFrame!()
+          await verify(`${scenario.name}:${label}`, size.width, size.height)
+        },
+        hover: async (label, x, y) => {
+          await helpers.pointerMoveTracked!(x, y)
+          await verify(`${scenario.name}:${label}`, size.width, size.height)
+        },
+        resize: async (label, width, height) => {
+          size = { width, height }
+          await helpers.resize!(width, height)
+          await verify(`${scenario.name}:${label}`, size.width, size.height)
+        },
+        settleImages: async () => {
+          while (await settleImageLoads()) await helpers.settleFrame!()
+          await helpers.settleFrame!()
+        },
+        size: () => size,
+      }, animatedFrames)
     }, 2, options)
-    console.log(`  ok ${name}`)
+    console.log(`  ok ${scenario.name}`)
   }
-
-  await scenario("animated-dashboard", () => {
-    const [frame, setFrame] = createSignal(0)
-    return {
-      view: () => (
-        <box width={W} height={H} backgroundColor={0x141414ff} direction="column" gap={12} padding={24}>
-          <box direction="row" gap={12} width="100%" height={56}>
-            <box width={56} height={56} backgroundColor={0x4eaed0ff} cornerRadius={28} shadow={{ x: 0, y: 4, blur: 12, color: 0x00000060 }} />
-            <box width={200} height={56} backgroundColor={0x1000a0ff + ((frame() * 0x05030100) & 0x7f7f7f00)} cornerRadius={12} padding={12}>
-              <text color={0xfafafaff} fontSize={16}>{`Frame ${frame()}`}</text>
-            </box>
-          </box>
-          <box width="100%" height="grow" gradient={{ type: "linear", from: 0x1a1a2eff, to: 0x0a0a0fff, angle: 135 }} cornerRadius={14} padding={16} direction="column" gap={6}>
-            {Array.from({ length: 8 }, (_, i) => (
-              <box width="100%" height={30} backgroundColor={i % 2 === 0 ? 0xffffff08 : 0x00000000} cornerRadius={4} padding={6} direction="row" gap={8}>
-                <text color={0x6b7280ff} fontSize={12}>{String(i + 1).padStart(2, "0")}</text>
-                <box width={`${32 + ((i + frame()) % 9) * 7}%`} height={16} backgroundColor={0x4eaed020} cornerRadius={4} />
-              </box>
-            ))}
-          </box>
-        </box>
-      ),
-      step: (n) => setFrame(n),
-    }
-  })
-
-  await scenario("text-heavy", () => {
-    const lines = Array.from({ length: 24 }, (_, i) => createSignal(`${String(i + 1).padStart(2, "0")} line #0`))
-    return {
-      view: () => (
-        <box width={W} height={H} backgroundColor={0x101014ff} padding={16} direction="column" gap={3}>
-          {lines.map(([line]) => <text color={0xd4d4d4ff} fontSize={14}>{line()}</text>)}
-        </box>
-      ),
-      step: (n) => lines[n % lines.length]![1](`${String((n % lines.length) + 1).padStart(2, "0")} line #${n}`),
-    }
-  })
-
-  await scenario("swap-large-damage", () => {
-    const [which, setWhich] = createSignal(0)
-    return {
-      view: () => which() % 2 === 0
-        ? (
-          <box width={W} height={H} backgroundColor={0x101830ff} padding={40} direction="column" gap={10}>
-            <box width="100%" height={120} backgroundColor={0x4eaed0ff} cornerRadius={20} />
-            <box width="60%" height={200} backgroundColor={0xa78bfaff} cornerRadius={20} />
-          </box>
-        )
-        : (
-          <box width={W} height={H} backgroundColor={0x301810ff} padding={20} direction="row" gap={10}>
-            <box width="30%" height="100%" backgroundColor={0xfbbf24ff} cornerRadius={10} />
-            <box width="grow" height="70%" backgroundColor={0x34d399ff} cornerRadius={10} />
-          </box>
-        ),
-      step: (n) => (n % 6 === 0 ? setWhich(n) : undefined),
-    }
-  })
-
-  await scenario("hover-small-change", () => ({
-    view: () => (
-      <box width={W} height={H} backgroundColor={0x101014ff} padding={48} direction="row" gap={24}>
-        <box width={220} height={80} focusable backgroundColor={0x262626ff} hoverStyle={{ backgroundColor: 0x3a3a4aff, borderWidth: 2, borderColor: 0x4eaed0ff }} cornerRadius={12} padding={18}>
-          <text color={0xfafafaff} fontSize={18}>Hover A</text>
-        </box>
-        <box width={220} height={80} focusable backgroundColor={0x262626ff} hoverStyle={{ backgroundColor: 0x3a3a4aff, borderWidth: 2, borderColor: 0x4eaed0ff }} cornerRadius={12} padding={18}>
-          <text color={0xfafafaff} fontSize={18}>Hover B</text>
-        </box>
-      </box>
-    ),
-    step: () => {},
-    moves: true,
-  }))
   return finish()
 
   function finish() {
@@ -201,16 +167,16 @@ async function producer() {
 
 // ── Consumer / judge ────────────────────────────────────────────────────────
 
-async function main() {
-  if (process.env[CHILD_ENV] === "1") {
-    await producer()
-    return
-  }
+type Step = { label: string; terminal: string | null; target: string; patches: number; image: StandInImage | null }
+type Run = { steps: Step[]; summary: ReturnType<ReturnType<typeof createTerminalStandIn>["finish"]>; code: number; problems: string[] }
+
+/** Plays the producer in `mode` behind a pty and a stand-in terminal; the stand-in's image is hashed at every step. */
+async function runChild(mode: "truth" | "plain" | "partial"): Promise<Run> {
   const dir = mkdtempSync(join(tmpdir(), "vexart-partial-"))
   const log = join(dir, "frames.log")
   writeFileSync(log, "")
   const relay = createTextRelay((text) => process.stdout.write(text))
-  const markers: Array<string | null> = []
+  const markers: Array<{ hash: string | null; patches: number; image: StandInImage | null }> = []
   const hashOf = (id: number | null) => {
     if (id === null) return null
     const image = standin.images.get(id)
@@ -224,7 +190,9 @@ async function main() {
     rejectPatches: probeMode === "refuse",
     reply: (text) => child.terminal?.write(text),
     onMarker: () => {
-      markers.push(hashOf(standin.lastImageId()))
+      const id = standin.lastImageId()
+      const image = id === null ? undefined : standin.images.get(id)
+      markers.push({ hash: hashOf(id), patches: standin.patchCount(), image: keepPixels && image ? { ...image, pixels: image.pixels.slice() } : null })
       child.terminal?.write(DSR_REPLY)
     },
   })
@@ -236,13 +204,14 @@ async function main() {
       ...process.env,
       [CHILD_ENV]: "1",
       [LOG_ENV]: log,
-      VEXART_PARTIAL_EMIT: probeMode === "silent" || probeMode === "refuse" || probeMode === "answer" ? "1" : "force",
+      [MODE_ENV]: mode,
+      VEXART_PARTIAL_EMIT: mode === "partial" ? "1" : "",
       // The presenter, not an env override, picks the layer strategy: keep the engine's own.
       VEXART_GPU_FORCE_LAYER_STRATEGY: "",
     },
   })
   const limit = setTimeout(() => {
-    console.error(`producer still running after ${timeoutSeconds}s: killing it (the steps verified so far are still judged)`)
+    console.error(`${mode} producer still running after ${timeoutSeconds}s: killing it (the steps verified so far are still judged)`)
     child.kill()
   }, timeoutSeconds * 1000)
   const code = await child.exited
@@ -251,30 +220,83 @@ async function main() {
   child.terminal?.close()
   const summary = standin.finish()
   relay.flush()
-
-  const expected = readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => {
-    const [index, label, size, hash] = line.split(" ")
-    return { index: Number(index), label: label!, want: `${size} ${hash}` }
-  })
-  let mismatches = 0
-  expected.forEach((entry, at) => {
-    const got = markers[at]
-    if (got === entry.want) return
-    mismatches++
-    if (mismatches <= 10) console.error(`MISMATCH step ${entry.index} ${entry.label}: terminal image ${got ?? "none"}, full frame ${entry.want}`)
+  const steps = readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line, at) => {
+    const [, label, size, hash] = line.split(" ")
+    const marker = markers[at]
+    return { label: label!, terminal: marker?.hash ?? null, target: `${size} ${hash}`, patches: (marker?.patches ?? 0) - (markers[at - 1]?.patches ?? 0), image: marker?.image ?? null }
   })
   rmSync(dir, { recursive: true, force: true })
   const problems = [...summary.failures]
-  if (code !== 0) problems.push(`producer exited with ${code}`)
-  if (expected.length === 0) problems.push("no steps were verified")
-  if (markers.length !== expected.length) problems.push(`${markers.length} DSR markers for ${expected.length} verified steps`)
+  if (code !== 0) problems.push(`${mode} producer exited with ${code}`)
+  if (steps.length === 0) problems.push(`${mode}: no steps were verified`)
+  if (markers.length !== steps.length) problems.push(`${mode}: ${markers.length} DSR markers for ${steps.length} verified steps`)
+  return { steps, summary, code, problems }
+}
+
+async function main() {
+  if (process.env[CHILD_ENV] === "1") {
+    await producer()
+    return
+  }
+  const truth = truthMode ? await runChild(arg("truth") === "plain" ? "plain" : "truth") : null
+  const partial = await runChild("partial")
+  const problems = [...partial.problems, ...(truth?.problems ?? [])]
+  const report = (kind: string, label: string, got: string | null, want: string, seen: { count: number }, where = "") => {
+    seen.count++
+    if (seen.count <= 10) console.error(`${kind} ${label}: terminal image ${got ?? "none"}, expected ${want}${where}`)
+  }
+  /** Bounding box and count of the pixels two images disagree on (needs --diff). */
+  const whereDiffer = (a: StandInImage | null, b: StandInImage | null) => {
+    if (!a || !b || a.width !== b.width || a.height !== b.height) return ""
+    let x0 = a.width, y0 = a.height, x1 = -1, y1 = -1, count = 0
+    for (let y = 0; y < a.height; y++) for (let x = 0; x < a.width; x++) {
+      const at = (y * a.width + x) * 4
+      if (a.pixels[at] === b.pixels[at] && a.pixels[at + 1] === b.pixels[at + 1] && a.pixels[at + 2] === b.pixels[at + 2] && a.pixels[at + 3] === b.pixels[at + 3]) continue
+      count++
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y)
+    }
+    return ` [${count} px differ within x ${x0}..${x1}, y ${y0}..${y1}]`
+  }
+  // (1) transport integrity: what the stand-in holds equals the target the producer read back.
+  const transport_ = { count: 0 }
+  partial.steps.forEach((step) => step.terminal !== step.target && report("MISMATCH(target)", step.label, step.terminal, step.target, transport_))
+  // (2) damage correctness: the stand-in of the partial run equals the stand-in of a run with no retained state.
+  const differential = { count: 0 }
+  if (truth) {
+    if (truth.steps.length !== partial.steps.length) problems.push(`truth run verified ${truth.steps.length} steps, partial run ${partial.steps.length}`)
+    partial.steps.forEach((step, at) => {
+      const reference = truth.steps[at]
+      if (!reference || reference.label !== step.label) return void problems.push(`step ${at}: labels differ (${reference?.label} vs ${step.label})`)
+      if (reference.terminal !== reference.target) report("TRUTH-INCONSISTENT", step.label, reference.terminal, reference.target, differential)
+      else if (step.terminal !== reference.terminal) report("MISMATCH(truth)", step.label, step.terminal, reference.terminal!, differential, whereDiffer(step.image, reference.image))
+    })
+  }
+  const { summary } = partial
   if (probeMode === "silent" && summary.patches !== 0) problems.push(`a terminal without edit support received ${summary.patches} patches`)
   if (probeMode === "answer" && summary.patches === 0) problems.push("no patch was ever sent: the partial path was not exercised")
   if (probeMode === "refuse" && summary.patchesRefused > 1) problems.push(`${summary.patchesRefused} patches were refused: the mode must stop at the first error`)
-  console.log(`\npartial-equivalence transport=${transport} probe=${probeMode}: ${expected.length} steps compared, ${mismatches} mismatches; ` +
+
+  // Coverage: steps and patches per scenario.
+  const groups = new Map<string, { steps: number; patches: number; sent: number; mismatches: number }>()
+  partial.steps.forEach((step, at) => {
+    const group = step.label.split(":")[0]!
+    const entry = groups.get(group) ?? { steps: 0, patches: 0, sent: 0, mismatches: 0 }
+    entry.steps++
+    entry.patches += step.patches
+    if (step.patches > 0) entry.sent++
+    const reference = truth?.steps[at]
+    if (step.terminal !== step.target || (reference && step.terminal !== reference.terminal)) entry.mismatches++
+    groups.set(group, entry)
+  })
+  if (process.argv.includes("--coverage") || sceneFilter) {
+    console.log("\ncoverage (scenario: steps, steps that sent patches, patches, mismatching steps)")
+    groups.forEach((entry, group) => console.log(`  ${group.padEnd(28)} ${String(entry.steps).padStart(4)} ${String(entry.sent).padStart(4)} ${String(entry.patches).padStart(4)} ${String(entry.mismatches).padStart(4)}`))
+  }
+  console.log(`\npartial-equivalence transport=${transport} probe=${probeMode}: ${partial.steps.length} steps compared, ` +
+    `${transport_.count} target mismatches, ${truth ? `${differential.count} differential mismatches` : "differential check skipped"}; ` +
     `${summary.patches} patches (${summary.patchPixels} px), ${summary.patchesRefused} refused, ${summary.direct.images} images, ${summary.shm.segments} shm segments`)
   problems.forEach((problem) => console.error(`FAIL ${problem}`))
-  process.exitCode = mismatches > 0 || problems.length > 0 ? 1 : 0
+  process.exitCode = transport_.count > 0 || differential.count > 0 || problems.length > 0 ? 1 : 0
 }
 
 await main()
