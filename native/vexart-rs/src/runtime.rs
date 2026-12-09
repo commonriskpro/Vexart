@@ -39,7 +39,10 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
         if app.quit_requested() || crate::host::quit_requested() {
             return Ok(());
         }
-        let timeout = match timers::next_deadline(Instant::now()) {
+        let now = Instant::now();
+        // The nearer of the next timer and the next animation frame.
+        let due = [timers::next_deadline(now), app.next_animation_in(now)].into_iter().flatten().min();
+        let timeout = match due {
             // Round up so a timer is never early.
             Some(d) => (d.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32,
             None => -1,

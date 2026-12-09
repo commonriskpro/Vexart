@@ -1,11 +1,18 @@
 //! Images and canvases.
 //!
-//! An `image(src)` node decodes its file on one worker thread (PNG, JPEG, GIF's first frame):
+//! An `image(src)` node decodes its file on one worker thread (PNG, JPEG and GIF always; WebP,
+//! BMP, ICO and TIFF through the `image-*` cargo features; format is detected from the file's
+//! content, not its extension):
 //! the frame loop never waits for it. When a decode finishes the worker writes a byte to a wake
 //! pipe (the run loop polls it), `App::update` uploads the pixels to the GPU on the main thread,
 //! sets the node's natural size and marks it dirty, so the next frame lays it out and draws it.
 //! The CPU copy of the pixels is dropped right after the upload; textures are shared between
 //! nodes with the same `src` and freed when the last of them goes away.
+//!
+//! A GIF (and, with `image-webp`, a WebP) with several frames animates: every frame is uploaded as
+//! its own texture and `App::update` swaps the shown one when its delay has passed, for every node
+//! showing that file, so nothing is decoded again; the run loop sleeps until the next frame is
+//! due. Animations loop forever. A frame delay under 20 ms plays as 100 ms, as browsers do.
 //!
 //! A `canvas(w, h, draw)` node is the same node with pixels produced by a user callback instead
 //! of a decoder: `draw` runs inside a reactive effect (it re-runs when a signal it read changes),
@@ -15,6 +22,7 @@ use crate::tree::NodeId;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 use vexart_core::{Color, ImageId};
 
 /// How an image fits its layout box.
@@ -226,17 +234,78 @@ pub fn fit_quad(fit: Fit, natural: [f32; 2], bw: f32, bh: f32) -> [f32; 2] {
     }
 }
 
-/// A finished decode: the source and its RGBA pixels with size, or the error.
-pub type Done = (String, std::result::Result<(Vec<u8>, u32, u32), String>);
+/// One decoded frame: straight-alpha RGBA8 pixels of the whole image and how long it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Pixels, `w * h * 4` bytes.
+    pub rgba: Vec<u8>,
+    /// Display time (zero for a still image).
+    pub delay: Duration,
+}
+
+/// A decoded image file: its size and one frame (still) or several (animation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decoded {
+    /// Width in pixels.
+    pub w: u32,
+    /// Height in pixels.
+    pub h: u32,
+    /// At least one frame.
+    pub frames: Vec<Frame>,
+}
+
+/// Most decoded pixel bytes an animation may hold in textures (every frame is resident): a longer
+/// or larger animation shows only its first frame rather than exhaust GPU memory.
+pub const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024;
+
+/// A finished decode: the source and the decoded image, or the error.
+pub type Done = (String, std::result::Result<Decoded, String>);
+
+/// Playback state of an animated file: one texture per frame and the clock they follow.
+pub struct Anim {
+    /// The texture of each frame (`None` without a GPU).
+    pub ids: Vec<Option<ImageId>>,
+    /// Display time of each frame, normalised (never under 20 ms).
+    pub delays: Vec<Duration>,
+    /// When playback started.
+    pub started: Instant,
+    /// The frame the nodes show now.
+    pub shown: usize,
+}
+
+impl Anim {
+    /// The frame that is on at `now`, and the time until the next one is due.
+    pub fn at(&self, now: Instant) -> (usize, Duration) {
+        let total: Duration = self.delays.iter().sum();
+        let into = Duration::from_nanos((now.saturating_duration_since(self.started).as_nanos() % total.as_nanos().max(1)) as u64);
+        let mut start = Duration::ZERO;
+        for (i, d) in self.delays.iter().enumerate() {
+            if into < start + *d {
+                return (i, start + *d - into);
+            }
+            start += *d;
+        }
+        (0, self.delays[0])
+    }
+}
+
+/// Browsers play a GIF frame with a delay under 20 ms (often 0) as 100 ms.
+fn normalise_delay(d: Duration) -> Duration {
+    if d < Duration::from_millis(20) {
+        Duration::from_millis(100)
+    } else {
+        d
+    }
+}
 
 /// A decode request / result between the main thread and the worker.
 struct Job {
     src: String,
 }
 
-struct Decoded {
+struct Reply {
     src: String,
-    result: Result<(Vec<u8>, u32, u32), String>,
+    result: Result<Decoded, String>,
 }
 
 /// Decoded images shared by `src`.
@@ -252,7 +321,7 @@ pub struct Entry {
 /// The decode worker, the `src` -> texture cache and the nodes waiting for a decode.
 pub struct Loader {
     tx: Option<Sender<Job>>,
-    rx: Option<Receiver<Decoded>>,
+    rx: Option<Receiver<Reply>>,
     wake: [i32; 2],
     /// Requests that could not reach a worker, reported as failed decodes by `poll`.
     failed: Vec<Done>,
@@ -260,11 +329,13 @@ pub struct Loader {
     pub cache: HashMap<String, Entry>,
     /// Nodes waiting for the decode of each `src`.
     pub waiting: HashMap<String, Vec<NodeId>>,
+    /// Playback of the animated files in `cache`, by `src`.
+    pub anims: HashMap<String, Anim>,
 }
 
 impl Default for Loader {
     fn default() -> Self {
-        Loader { tx: None, rx: None, wake: [-1, -1], failed: Vec::new(), cache: HashMap::new(), waiting: HashMap::new() }
+        Loader { tx: None, rx: None, wake: [-1, -1], failed: Vec::new(), cache: HashMap::new(), waiting: HashMap::new(), anims: HashMap::new() }
     }
 }
 
@@ -304,7 +375,7 @@ impl Loader {
             self.wake = fds;
         }
         let (jtx, jrx) = channel::<Job>();
-        let (rtx, rrx) = channel::<Decoded>();
+        let (rtx, rrx) = channel::<Reply>();
         let wake_w = self.wake[1];
         let _worker = std::thread::Builder::new()
             .name("vexart-image-decode".into())
@@ -312,7 +383,7 @@ impl Loader {
             .spawn(move || {
                 while let Ok(job) = jrx.recv() {
                     let result = decode_contained(&job.src, decode);
-                    if rtx.send(Decoded { src: job.src, result }).is_err() {
+                    if rtx.send(Reply { src: job.src, result }).is_err() {
                         return;
                     }
                     if wake_w >= 0 {
@@ -374,16 +445,90 @@ impl Drop for Loader {
     }
 }
 
-fn decode(src: &str) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::open(src).map_err(|e| format!("{src}: {e}"))?;
-    let rgba = img.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok((rgba.into_raw(), w, h))
+fn decode(src: &str) -> Result<Decoded, String> {
+    use image::AnimationDecoder;
+    let fail = |e: &dyn std::fmt::Display| format!("{src}: {e}");
+    let reader = image::ImageReader::open(src).map_err(|e| fail(&e))?.with_guessed_format().map_err(|e| fail(&e))?;
+    let format = reader.format();
+    let still = |reader: image::ImageReader<std::io::BufReader<std::fs::File>>| -> Result<Decoded, String> {
+        let rgba = reader.decode().map_err(|e| fail(&e))?.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        Ok(Decoded { w, h, frames: vec![Frame { rgba: rgba.into_raw(), delay: Duration::ZERO }] })
+    };
+    match format {
+        Some(image::ImageFormat::Gif) => {
+            let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(src).map_err(|e| fail(&e))?)).map_err(|e| fail(&e))?;
+            animated(decoder.into_frames(), &fail)
+        }
+        #[cfg(feature = "image-webp")]
+        Some(image::ImageFormat::WebP) => {
+            let decoder = image::codecs::webp::WebPDecoder::new(std::io::BufReader::new(std::fs::File::open(src).map_err(|e| fail(&e))?)).map_err(|e| fail(&e))?;
+            if decoder.has_animation() {
+                animated(decoder.into_frames(), &fail)
+            } else {
+                still(reader)
+            }
+        }
+        _ => still(reader),
+    }
+}
+
+/// Collect the frames of an animation decoder, composited onto a canvas of the full image size.
+fn animated(frames: image::Frames<'_>, fail: &dyn Fn(&dyn std::fmt::Display) -> String) -> Result<Decoded, String> {
+    let mut out: Vec<Frame> = Vec::new();
+    let (mut w, mut h) = (0, 0);
+    for frame in frames {
+        let frame = frame.map_err(|e| fail(&e))?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay = Duration::from_micros(u64::from(num) * 1000 / u64::from(den.max(1)));
+        let (left, top) = (frame.left(), frame.top());
+        let buf = frame.into_buffer();
+        let (fw, fh) = buf.dimensions();
+        if out.is_empty() {
+            (w, h) = (left + fw, top + fh);
+        }
+        let rgba = if (left, top) == (0, 0) && (fw, fh) == (w, h) {
+            buf.into_raw()
+        } else {
+            // A frame smaller than the canvas: composite it over the previous one at its offset.
+            let mut canvas = out.last().map_or_else(|| vec![0u8; w as usize * h as usize * 4], |f| f.rgba.clone());
+            for y in 0..fh.min(h.saturating_sub(top)) {
+                for x in 0..fw.min(w.saturating_sub(left)) {
+                    let px = buf.get_pixel(x, y).0;
+                    if px[3] != 0 {
+                        let o = ((top + y) as usize * w as usize + (left + x) as usize) * 4;
+                        canvas[o..o + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            canvas
+        };
+        out.push(Frame { rgba, delay });
+    }
+    if out.is_empty() {
+        return Err(fail(&"the file has no frames"));
+    }
+    Ok(Decoded { w, h, frames: out })
+}
+
+/// The frames to upload for `d`: all of them when it animates within [`MAX_ANIMATION_BYTES`], else
+/// just the first.
+pub fn playable(d: &Decoded) -> usize {
+    if d.frames.len() > 1 && d.frames.len() * d.w as usize * d.h as usize * 4 <= MAX_ANIMATION_BYTES {
+        d.frames.len()
+    } else {
+        1
+    }
+}
+
+/// A new animation clock over the textures of an animated file.
+pub fn start_animation(ids: Vec<Option<ImageId>>, d: &Decoded, now: Instant) -> Anim {
+    Anim { ids, delays: d.frames.iter().take(playable(d)).map(|f| normalise_delay(f.delay)).collect(), started: now, shown: 0 }
 }
 
 /// Decode with `decode`, and report a panic in it as a failed decode: the worker thread keeps
 /// serving the next request, and the app never sees the image stay pending.
-fn decode_contained(src: &str, decode: impl FnOnce(&str) -> Result<(Vec<u8>, u32, u32), String>) -> Result<(Vec<u8>, u32, u32), String> {
+fn decode_contained(src: &str, decode: impl FnOnce(&str) -> Result<Decoded, String>) -> Result<Decoded, String> {
     crate::term::contain(|| decode(src)).unwrap_or_else(|e| Err(format!("{src}: decoder {e}")))
 }
 
@@ -397,7 +542,7 @@ mod tests {
         let e = r.expect_err("failed");
         assert!(e.contains("a.png") && e.contains("boom"), "{e}");
         // The same worker goes on.
-        assert_eq!(decode_contained("b.png", |_| Ok((vec![1, 2, 3, 4], 1, 1))).expect("ok").1, 1);
+        assert_eq!(decode_contained("b.png", |_| Ok(Decoded { w: 1, h: 1, frames: vec![Frame { rgba: vec![1, 2, 3, 4], delay: Duration::ZERO }] })).expect("ok").w, 1);
     }
 
     #[test]
