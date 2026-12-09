@@ -47,10 +47,36 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
   changes (polled, debounced), stops the app, rebuilds on a normal terminal (compiler errors stay on screen, `dev` keeps
   waiting) and starts it again. The terminal is restored between runs; one Ctrl+C quits the app and `dev`; no process
   of the app's group outlives it.
+- `vexart dev --devtools` also builds the app with `vexart-rs/devtools` and runs it with a devtools socket (below).
+- `vexart inspect <tree|find|state|screenshot|key|type|click|scroll|resize|idle|stats|quit>` inspects and drives a
+  running app from a shell; `vexart mcp` serves the same operations as an MCP server on stdio.
 - `vexart doctor` prints what the terminal and machine support (Kitty graphics, the partial-emission probe verdict,
   SGR-pixel mouse, shared memory, GPU adapter): paste it into bug reports.
 
 There is no `vexart build`: use `cargo build --release`.
+
+## Devtools (feature `devtools`, off by default)
+
+For a developer or an AI agent to see and drive a running app. With the feature on and `VEXART_DEVTOOLS=1` (or a
+socket path) in the environment, `runtime::run` (and `runtime::run_headless`, which needs no terminal) listens on a Unix
+domain socket: mode 0600, created in a directory only the user can enter (`$XDG_RUNTIME_DIR` or `/tmp`, then
+`vexart-<uid>/<pid>.sock`), never TCP. The protocol is one JSON object per line (`{"id":1,"op":"tree"}` ->
+`{"id":1,"ok":true,"result":{...}}`); the operations are listed in the docs of `vexart_rs::devtools`: element tree
+(ids, kind, absolute pixel rectangles, text, focus/hover, key style), find by text, state opted in with
+`devtools::expose("name", || ...)`, PNG screenshot to a path the client chooses, key/type/mouse/wheel/resize injected
+through the same path real input takes, `frame`/`idle` waits, and stats (frame phases, damage, emitted bytes, memory).
+Without the feature none of it is compiled (a test checks the binary has no trace of it) and the run loop is the plain one.
+
+```sh
+vexart dev --devtools          # prints the socket path; then, from another shell:
+vexart inspect tree
+vexart inspect click --text "Click me"
+vexart inspect state count
+vexart inspect screenshot /tmp/now.png
+```
+
+The MCP server (`vexart mcp`, 12 tools) is a ~250-line adapter over the same socket requests: MCP is JSON-RPC over
+stdio and four methods, so it needs no dependency beyond the JSON module the protocol already has.
 
 ## Concepts
 
@@ -87,6 +113,7 @@ allocations, footprint; `--features count-alloc` for allocation counts).
 | `image-tiff` | TIFF decoding | off |
 | `gpu-tests` | tests that need a GPU | off |
 | `count-alloc` | counting allocator and per-frame allocation counters | off |
+| `devtools` | inspect/drive socket for `vexart inspect` and `vexart mcp` | off |
 
 ## Terminal requirements
 

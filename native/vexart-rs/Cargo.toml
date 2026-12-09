@@ -48,6 +48,9 @@ markdown = ["dep:pulldown-cmark"]
 styled = ["headless", "markdown"]
 gpu-tests = [] # run the GPU render test (needs a real adapter)
 count-alloc = [] # a counting global allocator for the benchmark example
+# Inspect and drive a running app over a local Unix socket (`vexart inspect`): element tree, input
+# injection, screenshots, stats. Dev tool: nothing of it is compiled without the feature.
+devtools = []
 
 [[example]]
 name = "dashboard"
@@ -75,6 +78,11 @@ required-features = ["styled", "framework"]
 name = "counter"
 path = "examples/counter.rs"
 required-features = ["styled", "framework"]
+
+[[example]]
+name = "devtools_app"
+path = "examples/devtools_app.rs"
+required-features = ["styled", "devtools"]
 
 [[example]]
 name = "interactive"
@@ -203,3 +211,8 @@ path = "tests/image_formats.rs"
 [[test]]
 name = "editor_handle"
 path = "tests/editor_handle.rs"
+
+[[test]]
+name = "devtools"
+path = "tests/devtools.rs"
+required-features = ["styled", "devtools"]

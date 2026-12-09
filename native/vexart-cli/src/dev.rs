@@ -18,7 +18,7 @@ use std::time::Duration;
 use vexart_rs::term::TermOptions;
 
 pub const USAGE: &str = "\
-Usage: vexart dev [cargo options] [--watch <path>]... [--debounce <ms>] [-- <app arguments>]
+Usage: vexart dev [cargo options] [--watch <path>]... [--debounce <ms>] [--devtools] [-- <app arguments>]
 
 Build the project in the current directory, run it, and rebuild and restart it whenever a `.rs` or
 `.toml` file of the workspace changes. Options before `--` that `dev` does not know go to
@@ -28,6 +28,8 @@ follows `--` goes to the app.
   --watch <path>     also watch this file or directory (any file type; repeatable), for assets
                      compiled in with `include_bytes!` or path dependencies outside the workspace
   --debounce <ms>    wait this long after the last change before rebuilding (default 200)
+  --devtools         build the app with `vexart-rs/devtools` and run it with a devtools socket
+                     (path printed at start, stable across restarts); `vexart inspect` drives it
 
 The terminal is restored before the compiler's output is shown. A build error keeps `dev` waiting
 for the next change; an app that quits (`q`, Ctrl+C) ends `dev`, an app that crashes waits for a
@@ -43,6 +45,7 @@ struct Options {
     app: Vec<String>,
     watch: Vec<PathBuf>,
     debounce: Duration,
+    devtools: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -50,7 +53,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some(at) => (&args[..at], args[at + 1..].to_vec()),
         None => (args, Vec::new()),
     };
-    let mut options = Options { cargo: Vec::new(), app, watch: Vec::new(), debounce: Duration::from_millis(200) };
+    let mut options = Options { cargo: Vec::new(), app, watch: Vec::new(), debounce: Duration::from_millis(200), devtools: false };
     let mut it = before.iter();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -59,6 +62,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         };
         let mut value = |what: &str| inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs {what}"));
         match flag {
+            "--devtools" => options.devtools = true,
             "--watch" => options.watch.push(PathBuf::from(value("a path")?)),
             "--debounce" => {
                 let ms = value("milliseconds")?;
@@ -101,8 +105,12 @@ pub fn run(args: &[String]) -> i32 {
     let mut roots = vec![Root { path: root.clone(), any_file: false }];
     roots.extend(options.watch.iter().map(|path| Root { path: path.clone(), any_file: true }));
     install_signals();
-    let mut dev = Dev { options, roots, tty: Tty::capture() };
+    let socket = vexart_rs::devtools::default_dir().join(format!("dev-{}.sock", std::process::id()));
+    let mut dev = Dev { options, roots, tty: Tty::capture(), socket };
     status(&format!("watching {} (Ctrl+C to quit)", root.display()));
+    if dev.options.devtools {
+        status(&format!("devtools socket: {} (`vexart inspect --socket {0}`)", dev.socket.display()));
+    }
     let code = dev.main_loop();
     dev.tty.reclaim();
     code
@@ -116,6 +124,8 @@ struct Dev {
     options: Options,
     roots: Vec<Root>,
     tty: Tty,
+    /// The devtools socket path the app is told to listen on (stable across restarts).
+    socket: PathBuf,
 }
 
 /// What `build` and `run_app` tell the loop to do next.
@@ -152,6 +162,11 @@ impl Dev {
     fn cargo(&self, subcommand: &str) -> Command {
         let mut cmd = Command::new("cargo");
         cmd.arg(subcommand).args(&self.options.cargo);
+        if self.options.devtools {
+            // The feature of the app's own `vexart-rs` dependency: no change to the project's manifest.
+            cmd.args(["--features", "vexart-rs/devtools"]);
+            cmd.env(vexart_rs::devtools::ENV, &self.socket);
+        }
         cmd
     }
 
@@ -298,6 +313,8 @@ mod tests {
         assert_eq!(o.app, ["--size", "80x24"]);
         assert_eq!(o.watch, [PathBuf::from("assets")]);
         assert_eq!(o.debounce, Duration::from_millis(50));
+        assert!(!o.devtools);
+        assert!(parse(&args(&["--devtools", "--release"])).unwrap().devtools);
         assert!(parse(&args(&["--debounce", "soon"])).is_err());
         assert!(parse(&args(&["--watch"])).is_err());
     }
