@@ -9,10 +9,14 @@
 //! (`Model::bound(sig)` or `sig.into()`) or *controlled* (`Model::controlled(get, on_change)`:
 //! the owner decides; the component only requests changes).
 
+pub mod code;
 pub mod collections;
+pub mod diff;
 pub mod display;
 pub mod editor;
+pub mod form;
 pub mod inputs;
+pub mod markdown;
 pub mod nav;
 pub mod overlays;
 

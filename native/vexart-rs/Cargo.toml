@@ -19,13 +19,17 @@ libc = "0.2"
 # Image decoding (PNG, JPEG, GIF first frame) on a worker thread; pixels go to the GPU and the CPU copy is dropped.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
+# Markdown parsing for the `markdown` feature (CommonMark + GFM tables/strikethrough); no default features.
+pulldown-cmark = { version = "0.10", default-features = false, optional = true }
+
 [dev-dependencies]
 flate2 = "1.1" # the example's PNG writer only; already a vexart-core dependency
 
 [features]
 default = ["styled"]
 headless = []
-styled = ["headless"]
+markdown = ["dep:pulldown-cmark"]
+styled = ["headless", "markdown"]
 gpu-tests = [] # run the GPU render test (needs a real adapter)
 count-alloc = [] # a counting global allocator for the benchmark example
 
@@ -45,4 +49,9 @@ required-features = ["styled"]
 [[test]]
 name = "components_more"
 path = "tests/components_more.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "components_docs"
+path = "tests/components_docs.rs"
 required-features = ["styled"]

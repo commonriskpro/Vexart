@@ -131,7 +131,7 @@ fn test_tabs_switch_by_arrow_and_click_and_rebuild_only_the_active_panel() {
         let s = create_signal(0usize);
         a2.set(Some(s));
         boxed().column().child(tabs(
-            vec![Tab::new("One", || text("first panel").into()), Tab::new("Two", || text("second panel").into()), Tab::new("Three", || text("third").into())],
+            vec![Tab::new("One", || text("first panel")), Tab::new("Two", || text("second panel")), Tab::new("Three", || text("third"))],
             Model::bound(s),
         ))
     });
@@ -209,7 +209,7 @@ fn test_popover_toggles_and_outside_press_closes() {
     let mut a = app(400, 300, move || {
         let s = create_signal(false);
         o2.set(Some(s));
-        boxed().column().child(popover(s, button("Open"), || text("panel body").into()))
+        boxed().column().child(popover(s, button("Open"), || text("panel body")))
     });
     a.update();
     let o = open.get().unwrap();

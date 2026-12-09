@@ -4,6 +4,7 @@
 
 pub mod collections;
 pub mod display;
+pub mod docs;
 pub mod inputs;
 pub mod overlays;
 
@@ -26,5 +27,6 @@ pub(crate) use builders;
 
 pub use collections::*;
 pub use display::*;
+pub use docs::*;
 pub use inputs::*;
 pub use overlays::*;
