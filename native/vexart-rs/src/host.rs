@@ -7,6 +7,17 @@ use std::cell::RefCell;
 
 thread_local! {
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ask the run loop to stop after the current frame (from any handler or timer).
+pub fn request_quit() {
+    QUIT.with(|q| q.set(true));
+}
+
+/// Whether `request_quit` was called.
+pub fn quit_requested() -> bool {
+    QUIT.with(|q| q.get())
 }
 
 fn base64(data: &[u8], out: &mut Vec<u8>) {

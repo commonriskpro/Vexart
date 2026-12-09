@@ -36,7 +36,7 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
     loop {
         app.frame()?;
         crate::host::flush();
-        if app.quit_requested() {
+        if app.quit_requested() || crate::host::quit_requested() {
             return Ok(());
         }
         let timeout = match timers::next_deadline(Instant::now()) {
