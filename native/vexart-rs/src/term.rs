@@ -267,8 +267,17 @@ pub fn watch_resize() -> i32 {
 
 /// Send the DSR status query (`ESC [ 5 n`) and block until the terminal answers `ESC [ 0 n`.
 /// A terminal replies only after parsing everything sent before, so the elapsed time is the
-/// time until the consumer finished the frame. Returns false on EOF or timeout.
+/// time until the consumer finished the frame. Returns false on EOF or timeout. Whatever else
+/// the terminal sent in the meantime is dropped; see [`dsr_roundtrip_observing`].
 pub fn dsr_roundtrip(timeout_ms: i32) -> bool {
+    dsr_roundtrip_observing(timeout_ms, &mut Vec::new())
+}
+
+/// [`dsr_roundtrip`], keeping every byte it read in `input` (the status reply included), so
+/// that a caller driving frames without the run loop can still hand the terminal's other
+/// answers (the partial-emission probe reply, say) to
+/// [`Context::observe_terminal_input`](vexart_core::Context::observe_terminal_input).
+pub fn dsr_roundtrip_observing(timeout_ms: i32, input: &mut Vec<u8>) -> bool {
     let mut out = std::io::stdout();
     if out.write_all(b"\x1b[5n").and_then(|_| out.flush()).is_err() {
         return false;
@@ -284,6 +293,7 @@ pub fn dsr_roundtrip(timeout_ms: i32) -> bool {
         if unsafe { libc::read(0, &mut byte as *mut u8 as *mut _, 1) } != 1 {
             return false;
         }
+        input.push(byte);
         if have == 4 {
             seen.copy_within(1.., 0);
             have = 3;

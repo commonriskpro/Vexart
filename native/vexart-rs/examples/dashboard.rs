@@ -335,6 +335,13 @@ fn main() {
         }
     });
 
+    // The status reply wait reads the terminal's input; the engine must still see what else the
+    // terminal says (the partial-emission probe answer), as the run loop does.
+    let roundtrip = |app: &mut App| {
+        let mut input = Vec::new();
+        assert!(term::dsr_roundtrip_observing(10_000, &mut input), "no status reply");
+        app.core().observe_terminal_input(&input);
+    };
     let ring = app.uses_shm_ring();
     let drain = |app: &App| {
         if !ring {
@@ -350,7 +357,7 @@ fn main() {
     // First frame: process start (after arg parsing) to the first presented frame.
     let first = app.frame().expect("frame").expect("first frame must draw");
     if dsr {
-        assert!(term::dsr_roundtrip(10_000), "no status reply");
+        roundtrip(&mut app);
     }
     drain(&app);
     let startup_ms = t_start.elapsed().as_secs_f64() * 1e3;
@@ -360,7 +367,7 @@ fn main() {
         mutate(&app, n);
         app.frame().expect("frame");
         if dsr {
-            assert!(term::dsr_roundtrip(10_000), "no status reply");
+            roundtrip(&mut app);
         }
         drain(&app);
     }
@@ -395,7 +402,7 @@ fn main() {
                     *acc += a as u64;
                 }
                 if dsr {
-                    assert!(term::dsr_roundtrip(10_000), "no status reply");
+                    roundtrip(&mut app);
                     s_e2e.v.push(t.elapsed().as_secs_f64() * 1e3);
                 }
             }
