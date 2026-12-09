@@ -225,3 +225,16 @@ Route features of the TS router not carried over: `keepAlive` caching of a left 
 left route is always disposed here; keep state in signals owned by an ancestor), per-route
 `loading` and `error` components (Rust views cannot throw; use `use_query` for loading state).
 Added over the TS router: redirects and guards.
+
+## Open work (not done in the performance and memory wave)
+
+* Canvas command set beyond rect, circle and line (bezier, polygon, gradients, glow, nebula,
+  starfield, text, image) and `createParticleSystem` on top of it.
+* Mouse-driven and painted text selection with copy (selection is state only today).
+* Imperative scroll handle (`scrollTo`), `Textarea` custom key bindings and `TextareaHandle`.
+* `onPostScroll` / `useInteractionLayer`: no component here needs them; `El::on_scroll` covers the
+  scroll case.
+* The visual differences of the showcase against the TypeScript render (button widths, ScrollView
+  width and wrapping, code wrapping, separator and glass widths, `&lt;` in markdown, fixed 148 px
+  select, skew) were not compared again in this wave.
+* A layout tree owned by this crate (taffy's traits on `Tree`), see the README's memory section.
