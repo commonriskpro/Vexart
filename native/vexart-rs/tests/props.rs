@@ -1,0 +1,135 @@
+//! Layout-affecting and hit-testing props that need no GPU: borders, margins, size limits,
+//! z-order, overflow hit-testing, ellipsis, opacity.
+
+mod common;
+
+use common::{app, scene_root};
+use vexart_rs::style::*;
+use vexart_rs::{boxed, text, App, NodeId};
+
+fn first_child(app: &App, parent: NodeId) -> NodeId {
+    app.tree().children(parent).next().expect("child")
+}
+
+#[test]
+fn test_border_takes_part_in_layout() {
+    let mut a = app(300, 200, || {
+        boxed().column().align_self(Align::Start).border(Border { width: 4.0, color: rgba(0xffffffff) }).padding(6.0).child(boxed().width(px(50.0)).height(px(20.0)))
+    });
+    a.update();
+    let root = scene_root(&a);
+    let child = first_child(&a, root);
+    assert_eq!(a.tree().rect(child).unwrap()[..2], [10.0, 10.0], "border + padding inset the child");
+    let r = a.tree().rect(root).unwrap();
+    assert_eq!((r[2], r[3]), (70.0, 40.0), "the box grows by its border");
+}
+
+#[test]
+fn test_per_side_borders_inset_only_their_side() {
+    let mut a = app(300, 200, || {
+        boxed()
+            .column()
+            .align_self(Align::Start)
+            .border_left(5.0, rgba(0xff0000ff))
+            .border_bottom(2.0, rgba(0xff0000ff))
+            .child(boxed().width(px(40.0)).height(px(10.0)))
+    });
+    a.update();
+    let root = scene_root(&a);
+    let child = first_child(&a, root);
+    assert_eq!(a.tree().rect(child).unwrap()[..2], [5.0, 0.0]);
+    let r = a.tree().rect(root).unwrap();
+    assert_eq!((r[2], r[3]), (45.0, 12.0));
+}
+
+#[test]
+fn test_margin_min_max_and_align_self() {
+    let mut a = app(300, 200, || {
+        boxed().row().width(px(200.0)).height(px(100.0)).children((
+            boxed().width(px(30.0)).height(px(10.0)).margin(7.0),
+            boxed().grow(1.0).max_width(60.0).height(px(10.0)).align_self(Align::End),
+            boxed().min_width(25.0).height(px(10.0)).align_self(Align::Center),
+        ))
+    });
+    a.update();
+    let kids: Vec<[f32; 4]> = a.tree().children(scene_root(&a)).map(|c| a.tree().rect(c).unwrap()).collect();
+    assert_eq!(kids[0][..2], [7.0, 7.0]);
+    assert_eq!(kids[1][0], 44.0, "after the first box and its margins");
+    assert_eq!(kids[1][2], 60.0, "max width caps the growing box");
+    assert_eq!(kids[1][1], 90.0, "align-self end");
+    assert_eq!(kids[2][2], 25.0, "min width holds an empty box open");
+    assert_eq!(kids[2][1], 45.0, "align-self center");
+}
+
+#[test]
+fn test_overflowing_children_are_hit_but_clipped_ones_are_not() {
+    let mut a = app(400, 300, || {
+        boxed().width(px(400.0)).height(px(300.0)).children((
+            // 50x50 box whose child sits far outside it.
+            boxed().width(px(50.0)).height(px(50.0)).child(boxed().absolute(100.0, 100.0).width(30.0).height(30.0)),
+            // The same with a clip: the child cannot be reached outside the box.
+            boxed().absolute(200.0, 0.0).width(50.0).height(50.0).clip().child(boxed().absolute(60.0, 60.0).width(30.0).height(30.0)),
+        ))
+    });
+    a.update();
+    let hit = a.tree().hit_test(115.0, 115.0).expect("overflowing child is hit");
+    assert_eq!(a.tree().rect(hit).unwrap()[2..], [30.0, 30.0]);
+    let outside = a.tree().hit_test(275.0, 65.0).expect("only the scene is there");
+    assert_eq!(outside, scene_root(&a));
+}
+
+#[test]
+fn test_z_orders_paint_and_hit() {
+    let mut a = app(200, 200, || {
+        boxed().width(px(200.0)).height(px(200.0)).children((
+            boxed().absolute(0.0, 0.0).width(100.0).height(100.0).bg(rgba(0xff0000ff)).z(5),
+            boxed().absolute(50.0, 50.0).width(100.0).height(100.0).bg(rgba(0x0000ffff)),
+        ))
+    });
+    a.build_only();
+    // The higher z paints last although it comes first in tree order.
+    let cmds: Vec<u8> = a.paint().segments().iter().flat_map(|s| s.commands.commands().map(|c| c.instances[16 + 0])).collect();
+    assert_eq!(cmds.len(), 1, "one coalesced batch of two shapes");
+    let hit = a.tree().hit_test(75.0, 75.0).unwrap();
+    assert_eq!(a.tree().rect(hit).unwrap()[..2], [0.0, 0.0], "the red box (z 5) is on top where they overlap");
+    let hit2 = a.tree().hit_test(140.0, 140.0).unwrap();
+    assert_eq!(a.tree().rect(hit2).unwrap()[..2], [50.0, 50.0]);
+}
+
+#[test]
+fn test_ellipsis_truncates_only_text_that_does_not_fit() {
+    let mut a = app(400, 100, || {
+        boxed().column().children((
+            boxed().width(px(80.0)).child(text("a considerably long label").ellipsis(true)),
+            boxed().width(px(300.0)).child(text("short").ellipsis(true)),
+        ))
+    });
+    a.update();
+    let rows: Vec<NodeId> = a.tree().children(scene_root(&a)).collect();
+    let long = first_child(&a, rows[0]);
+    let short = first_child(&a, rows[1]);
+    let cut = a.tree().node(long).unwrap().ext().and_then(|e| e.ellipsized.clone()).expect("truncated");
+    assert!(cut.ends_with('\u{2026}') && cut.len() < "a considerably long label".len(), "{cut:?}");
+    assert!(a.tree().rect(long).unwrap()[2] <= 80.0, "the text box never exceeds its parent");
+    assert!(a.tree().node(short).unwrap().ext().is_none_or(|e| e.ellipsized.is_none()));
+}
+
+#[test]
+fn test_opacity_scales_alpha_of_the_whole_subtree() {
+    let mut a = app(100, 100, || {
+        boxed().width(px(100.0)).height(px(100.0)).opacity(0.5).bg(rgba(0xff0000ff)).child(boxed().width(px(40.0)).height(px(40.0)).bg(rgba(0x00ff00ff)))
+    });
+    a.build_only();
+    let alphas: Vec<f32> = a
+        .paint()
+        .segments()
+        .iter()
+        .flat_map(|s| s.commands.commands())
+        .flat_map(|c| {
+            c.instances.chunks_exact(80).map(|i| f32::from_le_bytes([i[28], i[29], i[30], i[31]])).collect::<Vec<_>>()
+        })
+        .collect();
+    // fill_a is the 8th float of a shape instance.
+    assert_eq!(alphas.len(), 2);
+    assert!(alphas.iter().all(|&v| (v - 0.5).abs() < 0.01), "{alphas:?}");
+}
