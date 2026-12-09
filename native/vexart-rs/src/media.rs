@@ -69,18 +69,21 @@ pub struct ImageData {
     pub id: Option<ImageId>,
     /// Canvas pixels waiting for upload.
     pub pixels: Option<Rc<Vec<u8>>>,
+    /// Counts every texture assigned to the node, so that a texture replaced by another one that
+    /// reuses the same GPU handle is still a change (frame damage compares it).
+    pub(crate) rev: u32,
 }
 
 impl ImageData {
     /// An image loaded from the file `src`.
     pub fn file(src: String, fit: Fit) -> Self {
         let state = if src.is_empty() { State::Empty } else { State::Loading };
-        Self { source: Source::File, src, fit, state, size: [0; 2], id: None, pixels: None }
+        Self { source: Source::File, src, fit, state, size: [0; 2], id: None, pixels: None, rev: 0 }
     }
 
     /// A canvas of `w` x `h` pixels (ready immediately, no pixels yet).
     pub fn canvas(w: u32, h: u32, fit: Fit) -> Self {
-        Self { source: Source::Canvas, src: String::new(), fit, state: State::Ready, size: [w, h], id: None, pixels: None }
+        Self { source: Source::Canvas, src: String::new(), fit, state: State::Ready, size: [w, h], id: None, pixels: None, rev: 0 }
     }
 }
 

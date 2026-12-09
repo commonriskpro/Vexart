@@ -99,6 +99,9 @@ struct Outcome {
 impl App {
     /// Parse terminal input bytes and dispatch the events they contain.
     pub fn feed(&mut self, bytes: &[u8]) {
+        // The terminal's answers to the engine's own queries (partial-emission probe and error
+        // replies) arrive on the same stream; the engine only observes them.
+        self.core.observe_terminal_input(bytes);
         let mut events = std::mem::take(&mut self.inbuf);
         self.parser.feed(bytes, &mut events);
         for input in events.drain(..) {

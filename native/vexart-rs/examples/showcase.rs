@@ -26,7 +26,8 @@ use vexart_rs::term::TermOptions;
 use vexart_rs::theme::{self, radius, space, tok, Theme};
 use vexart_rs::{boxed, host, show, runtime, text, App, AppConfig, El, EventKind, Key, Placement, Presentation};
 
-#[cfg(feature = "count-alloc")]
+// Not under `cfg(test)`: tests/partial_emit.rs includes this file and a binary has one allocator.
+#[cfg(all(feature = "count-alloc", not(test)))]
 #[global_allocator]
 static ALLOC: vexart_rs::alloc_count::Counting = vexart_rs::alloc_count::Counting;
 
@@ -593,9 +594,9 @@ fn view(tab: Signal<usize>, dark: Signal<bool>) -> El {
         .children((header, main, footer))
 }
 
-fn build(w: u32, h: u32, presentation: Presentation) -> (App, Signal<usize>) {
+pub(crate) fn build(w: u32, h: u32, presentation: Presentation, partial_emit: Option<vexart_core::PartialEmit>) -> (App, Signal<usize>) {
     let mut slot = None;
-    let app = App::new(AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation, ..AppConfig::default() }, || {
+    let app = App::new(AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation, partial_emit, ..AppConfig::default() }, || {
         let tab = create_signal(0usize);
         slot = Some(tab);
         view(tab, create_signal(true))
@@ -607,7 +608,7 @@ fn build(w: u32, h: u32, presentation: Presentation) -> (App, Signal<usize>) {
 fn script(dir: &str, bench: bool) {
     std::fs::create_dir_all(dir).unwrap();
     let (w, h) = (1280u32, 800u32);
-    let (mut app, tab) = build(w, h, Presentation::Discard);
+    let (mut app, tab) = build(w, h, Presentation::Discard, None);
     let names = ["inputs", "display", "collections", "code", "overlays", "typography"];
     for (i, n) in names.iter().enumerate() {
         app.in_root(|| tab.set(i));
@@ -673,7 +674,7 @@ fn script(dir: &str, bench: bool) {
     }
 }
 
-fn click(app: &mut App, x: u32, y: u32) {
+pub(crate) fn click(app: &mut App, x: u32, y: u32) {
     for press in [true, false] {
         app.feed(format!("\x1b[<0;{};{}{}", x + 1, y + 1, if press { 'M' } else { 'm' }).as_bytes());
     }
@@ -718,6 +719,6 @@ fn main() {
     if let Some(d) = dir {
         return script(&d, bench);
     }
-    let (mut app, _) = build(0, 0, Presentation::Stdout);
+    let (mut app, _) = build(0, 0, Presentation::Stdout, vexart_core::PartialEmit::from_env());
     runtime::run(&mut app, TermOptions::interactive()).expect("run");
 }

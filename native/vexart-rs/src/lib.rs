@@ -71,6 +71,7 @@
 pub mod app;
 #[cfg(feature = "count-alloc")]
 pub mod alloc_count;
+pub(crate) mod damage;
 pub mod data;
 pub mod debug;
 pub mod dynamic;

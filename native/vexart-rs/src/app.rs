@@ -13,8 +13,8 @@ use crate::ui::El;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
-    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayoutOptions, LoadMode, Output, Radii, Result,
-    RoundedMask, ShmHandle, Sink, TargetId, TransportMode, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LayoutOptions, LoadMode, Output, PartialEmit,
+    PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode, WhiteSpaceMode, WordBreakMode,
 };
 
 /// What `draw` returns to when a surface closes.
@@ -82,6 +82,22 @@ pub struct AppConfig {
     /// Most lines (of `wheel_step` pixels) the wheel may scroll between two frames, like the
     /// TypeScript engine's `scrollSpeed`; `None` accumulates every tick.
     pub scroll_speed: Option<f32>,
+    /// Opt in to partial emission: the frontend works out which pixels changed, recomposes only
+    /// those and sends them to the terminal as Kitty animation-frame patches; a frame where
+    /// nothing changed sends nothing. `None` (the default) presents every frame whole, exactly
+    /// as before. The terminal must confirm support first (see [`PartialEmit`]), and until it
+    /// does, frames stay whole. [`AppConfig::from_env`] reads `VEXART_PARTIAL_EMIT`.
+    pub partial_emit: Option<PartialEmit>,
+}
+
+impl AppConfig {
+    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (`1`,
+    /// `true` or `on` enable partial emission with the capability probe, `force` without it),
+    /// read the way the TypeScript engine's native shim reads it. `AppConfig::default()` never
+    /// reads the environment.
+    pub fn from_env() -> Self {
+        Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
+    }
 }
 
 impl Default for AppConfig {
@@ -97,6 +113,7 @@ impl Default for AppConfig {
             gpu: Gpu::Eager,
             wheel_step: 16.0,
             scroll_speed: None,
+            partial_emit: None,
         }
     }
 }
@@ -122,6 +139,12 @@ pub struct FrameTimes {
     pub glyphs: u32,
     /// Bytes of the encoded frame payload.
     pub payload_bytes: u64,
+    /// How the frame was recomposed when partial emission is on (`None`: it is off, and the
+    /// frame was drawn straight onto the presented target).
+    pub recomposed: Option<Recomposed>,
+    /// Pixels in the damage rectangles handed to the engine (`0` when partial emission is off
+    /// or the damage was not known and the whole target was redone).
+    pub damaged_px: u64,
     /// Allocation calls per phase (layout, build, submit, present); all zero without the
     /// `count-alloc` feature.
     pub allocs: [u32; 4],
@@ -145,6 +168,15 @@ pub struct App {
     draw_spare: DrawSpare,
     pending: Vec<Pending>,
     target: Option<TargetId>,
+    /// With partial emission: the target the scene is painted on each frame (`target` is then
+    /// the retained final target that `Context::recompose` updates and that is emitted).
+    scene: Option<TargetId>,
+    /// Partial emission is on: frames are painted on `scene`, their damage is tracked and
+    /// `target` is recomposed from it.
+    partial: bool,
+    /// Something outside the tree changed what every node paints (fonts): the next frame's
+    /// damage is not known.
+    damage_unknown: bool,
     clear: Color,
     width: u32,
     height: u32,
@@ -177,8 +209,11 @@ impl App {
             transport: config.transport,
             output,
             gpu: config.gpu,
-            ..ContextConfig::default()
+            partial_emit: config.partial_emit,
         })?;
+        let partial = config.partial_emit.is_some();
+        let mut scratch = PaintScratch::default();
+        scratch.set_tracking(partial);
         let mut tree = Tree::new();
         let mut scene = None;
         let root = create_root(|| {
@@ -200,10 +235,13 @@ impl App {
             core,
             tree,
             root: Some(root),
-            scratch: PaintScratch::default(),
+            scratch,
             draw_spare: DrawSpare::default(),
             pending: Vec::new(),
             target: None,
+            scene: None,
+            partial,
+            damage_unknown: true,
             clear: config.clear,
             width: config.width,
             height: config.height,
@@ -331,6 +369,7 @@ impl App {
         }
         if crate::fonts::take_clear() {
             self.tree.reset_text_measures();
+            self.damage_unknown = true;
         }
         self.fix_stale_interaction();
         self.pump_media();
@@ -464,9 +503,23 @@ impl App {
         Ok(t)
     }
 
-    /// Draw the built segments onto the target (no presentation).
+    /// The target the scene is painted on: the presented target itself, or with partial
+    /// emission the separate scene target.
+    fn paint_target(&mut self) -> Result<TargetId> {
+        if !self.partial {
+            return self.ensure_target();
+        }
+        if let Some(t) = self.scene {
+            return Ok(t);
+        }
+        let t = self.core.create_target(self.width, self.height)?;
+        self.scene = Some(t);
+        Ok(t)
+    }
+
+    /// Draw the built segments onto the paint target (no presentation).
     fn draw(&mut self) -> Result<u32> {
-        let main = self.ensure_target()?;
+        let main = self.paint_target()?;
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
         // The bookkeeping vectors live in the app between frames: a frame without surfaces
         // allocates none of them.
@@ -680,7 +733,7 @@ impl App {
         self.tree.finish_frame();
         let t2 = Instant::now();
         let a2 = allocs();
-        let glyphs = self.draw()?;
+        let (glyphs, recomposed, damaged_px) = self.paint_frame()?;
         let t3 = Instant::now();
         let a3 = allocs();
         let payload = self.present()?;
@@ -696,8 +749,50 @@ impl App {
             segments: self.scratch.segments().len() as u32,
             glyphs,
             payload_bytes: payload,
+            recomposed,
+            damaged_px,
             allocs: [(a1 - a0) as u32, (a2 - a1) as u32, (a3 - a2) as u32, (a4 - a3) as u32],
         }))
+    }
+
+    /// Paint the built frame. Without partial emission that is `draw` onto the presented
+    /// target. With it, the frame's damage decides: nothing changed (nothing is drawn or sent),
+    /// the damage is known (the scene is painted whole, and only the damaged rectangles of the
+    /// final target are recomposed from it, which is all the terminal is sent), or it is not
+    /// known (the final target is recomposed whole).
+    ///
+    /// Returns `(glyphs, how it was recomposed, pixels of damage handed to the engine)`.
+    fn paint_frame(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
+        if !self.partial {
+            return Ok((self.draw()?, None, 0));
+        }
+        let mut damage = self.scratch.damage();
+        if std::mem::take(&mut self.damage_unknown) {
+            damage = crate::damage::Damage::Full;
+        }
+        if damage == crate::damage::Damage::Nothing {
+            // Every pixel of the target is what the frame would draw: skip the GPU entirely. The
+            // final target must already exist, it was recomposed by the frame the damage is
+            // relative to.
+            if self.target.is_some() {
+                return Ok((0, Some(Recomposed::Unchanged), 0));
+            }
+            damage = crate::damage::Damage::Full;
+        }
+        let glyphs = self.draw()?;
+        let scene = self.paint_target()?;
+        let target = self.ensure_target()?;
+        let (w, h) = (self.width, self.height);
+        let layers = [LayerQuad::rect(scene, PixelRect::whole(w, h), w, h, 1.0)];
+        let (recomposed, px) = match damage {
+            crate::damage::Damage::Rects => {
+                let rects = self.scratch.damage_rects();
+                let px = rects.iter().map(|r| r.area()).sum();
+                (self.core.recompose(target, &layers, Some(rects))?, px)
+            }
+            _ => (self.core.recompose(target, &layers, None)?, 0),
+        };
+        Ok((glyphs, Some(recomposed), px))
     }
 
     fn present(&mut self) -> Result<u64> {
@@ -725,6 +820,10 @@ impl App {
         if let Some(t) = self.target.take() {
             self.core.destroy_target(t)?;
         }
+        if let Some(t) = self.scene.take() {
+            self.core.destroy_target(t)?;
+        }
+        self.scratch.invalidate_damage();
         self.width = width;
         self.height = height;
         self.tree.apply(self.frame_root, Change::Width(Dim::Px(width as f32)));
@@ -795,6 +894,16 @@ impl App {
     pub fn render_rgba(&mut self) -> Result<Vec<u8>> {
         self.build_only();
         self.draw()?;
+        let target = self.paint_target()?;
+        let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
+        self.core.readback_rgba(target, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// The pixels of the target frames are presented from (the retained final target when
+    /// partial emission is on), as RGBA8, without drawing anything: what the terminal is
+    /// meant to show after the last frame.
+    pub fn presented_rgba(&mut self) -> Result<Vec<u8>> {
         let target = self.ensure_target()?;
         let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
         self.core.readback_rgba(target, &mut pixels)?;

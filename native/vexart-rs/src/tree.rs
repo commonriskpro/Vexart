@@ -595,6 +595,7 @@ impl Tree {
     pub(crate) fn canvas_uploaded(&mut self, id: NodeId, tex: Option<vexart_core::ImageId>) {
         if let Some(img) = self.nodes[id.idx as usize].ext.as_mut().and_then(|e| e.image.as_mut()) {
             img.id = tex;
+            img.rev = img.rev.wrapping_add(1);
         }
         self.mark(id.idx, DIRTY_PAINT);
     }
@@ -621,6 +622,7 @@ impl Tree {
                     img.state = State::Ready;
                     img.size = s;
                     img.id = texture;
+                    img.rev = img.rev.wrapping_add(1);
                 }
                 None => img.state = State::Failed,
             }

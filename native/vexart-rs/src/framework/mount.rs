@@ -69,8 +69,10 @@ pub struct AppOptions {
     /// Probe the terminal for Kitty graphics when the environment does not identify one
     /// (not implemented yet: the field is reserved, the static inference is used).
     pub probe: bool,
-    /// HOOK: partial emission. The shared engine's partial-emission switch is not available on
-    /// this branch; when it lands, `build_app` passes this to the engine context. Ignored today.
+    /// Partial emission (see [`AppConfig::partial_emit`]): `Some(true)` turns it on with the
+    /// terminal capability probe, `Some(false)` keeps every frame whole whatever the
+    /// environment says, and `None` (the default) follows `VEXART_PARTIAL_EMIT`, like the
+    /// TypeScript engine.
     pub partial_emission: Option<bool>,
 }
 
@@ -240,9 +242,12 @@ pub fn build_app(
 ) -> Result<App, MountError> {
     let ctx = AppContext { caps: Rc::new(caps.clone()), options: Rc::new(options.clone()) };
     let transport = transport_mode(options.transport, &caps);
-    // HOOK(partial-emission): `options.partial_emission` goes to the engine context here once the
-    // shared engine exposes it on this branch.
-    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, ..AppConfig::default() };
+    let partial_emit = match options.partial_emission {
+        Some(true) => Some(vexart_core::PartialEmit::default()),
+        Some(false) => None,
+        None => vexart_core::PartialEmit::from_env(),
+    };
+    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, partial_emit, ..AppConfig::default() };
     let theme = options.theme;
     let quit: Rc<Vec<String>> = Rc::new(options.quit.clone());
     let app = App::new(cfg, move || {

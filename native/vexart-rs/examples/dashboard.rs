@@ -14,7 +14,8 @@ use vexart_rs::term::{self, TermGuard};
 use vexart_rs::style::Align;
 use vexart_rs::{boxed, sys, text, App, AppConfig, El, Presentation};
 
-#[cfg(feature = "count-alloc")]
+// Not under `cfg(test)`: tests/partial_emit.rs includes this file and a binary has one allocator.
+#[cfg(all(feature = "count-alloc", not(test)))]
 #[global_allocator]
 static ALLOC: vexart_rs::alloc_count::Counting = vexart_rs::alloc_count::Counting;
 
@@ -34,7 +35,7 @@ fn stretching() -> El {
     boxed().align(Align::Stretch)
 }
 
-const TEXT_LINES: usize = 40;
+pub(crate) const TEXT_LINES: usize = 40;
 const PHRASES: [&str; 5] = [
     "ok",
     "short status line",
@@ -43,12 +44,12 @@ const PHRASES: [&str; 5] = [
     "GET /api/v1/items?limit=50 200 12ms",
 ];
 
-fn line_value(index: usize, version: usize) -> String {
+pub(crate) fn line_value(index: usize, version: usize) -> String {
     format!("{:02} {} #{}", index + 1, PHRASES[index % PHRASES.len()], version)
 }
 
 /// TypeScript `DashboardScene` with `tick` (dashboard-animated).
-fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
+pub(crate) fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
     let now = move || tick.map_or(0, |t| t.get());
     let card_colors = [0x4eaed0ffu32, 0xa78bfaff, 0x34d399ff, 0xfbbf24ff];
     let rows = if height >= 1000 { 18 } else { 8 };
@@ -123,7 +124,7 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
 }
 
 /// TypeScript `TextHeavyScene`.
-fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
+pub(crate) fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
     stretching().width(width as f32).height(height as f32).bg(rgba(0x101014ff)).column().padding(24.0).gap(4.0).children(
         lines.iter().map(|&line| text(move || line.get_clone()).color(rgba(0xd4d4d4ff)).size(14.0)).collect::<Vec<_>>(),
     )
@@ -131,7 +132,7 @@ fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
 
 /// A complex static background (rounded cards with shadows, gradients and text) and one animated
 /// box over it: what a retained layer for the background would save.
-fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
+pub(crate) fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
     let cols = 16usize;
     let rows = 12usize;
     let cell_w = (width as f32 - 20.0) / cols as f32;
@@ -158,7 +159,7 @@ fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
 }
 
 /// A 1000-row list scrolled a few pixels per frame.
-fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
+pub(crate) fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
     stretching()
         .width(width as f32)
         .height(height as f32)
@@ -298,7 +299,8 @@ fn main() {
             height,
             transport: if transport == "direct" { TransportMode::Direct } else { TransportMode::Shm },
             presentation: if stdout_mode { Presentation::Stdout } else { Presentation::Discard },
-            ..AppConfig::default()
+            // VEXART_PARTIAL_EMIT=1|force turns partial emission on (see the README).
+            ..AppConfig::from_env()
         },
         || match scene.as_str() {
             "text-heavy" => {

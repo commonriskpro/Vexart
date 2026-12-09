@@ -22,11 +22,11 @@ const BG: u32 = 0x0a0a0aff;
 const PANEL: u32 = 0x141414ff;
 const LINE: u32 = 0x2a2a2aff;
 
-struct Model {
-    count: Signal<i32>,
-    selected: Signal<usize>,
-    input: Signal<String>,
-    clock: Signal<u32>,
+pub(crate) struct Model {
+    pub(crate) count: Signal<i32>,
+    pub(crate) selected: Signal<usize>,
+    pub(crate) input: Signal<String>,
+    pub(crate) clock: Signal<u32>,
 }
 
 fn item(i: usize, selected: Signal<usize>) -> El {
@@ -84,7 +84,7 @@ fn view(m: &Model) -> El {
         .child(boxed().row().gap(16.0).height(Dim::Pct(100.0)).child(list).child(side))
 }
 
-fn build(config: AppConfig) -> (App, Model) {
+pub(crate) fn build(config: AppConfig) -> (App, Model) {
     let mut slot = None;
     let app = App::new(config, || {
         let m = Model { count: create_signal(0), selected: create_signal(0), input: create_signal(String::new()), clock: create_signal(0) };
@@ -96,7 +96,7 @@ fn build(config: AppConfig) -> (App, Model) {
     (app, slot.unwrap())
 }
 
-fn sgr(button: u32, x: u32, y: u32, press: bool) -> Vec<u8> {
+pub(crate) fn sgr(button: u32, x: u32, y: u32, press: bool) -> Vec<u8> {
     format!("\x1b[<{};{};{}{}", button, x + 1, y + 1, if press { 'M' } else { 'm' }).into_bytes()
 }
 
@@ -143,7 +143,7 @@ fn main() {
             other => panic!("unknown flag {other}"),
         }
     }
-    let (mut app, m) = build(AppConfig::default());
+    let (mut app, m) = build(AppConfig::from_env());
     // No timer unless asked: an idle app must not wake up.
     if tick {
         app.in_root(|| {

@@ -20,6 +20,7 @@
 //!
 //! Opacity is inherited multiplicatively and applied to every colour (shapes, shadows, text).
 
+use crate::damage::{Damage, Fp, Footprints};
 use crate::style::*;
 use crate::tree::{Kind, Node, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
 use vexart_core::{
@@ -224,6 +225,10 @@ pub struct PaintScratch {
     stack: Vec<Surface>,
     /// Surfaces opened this frame (a statistic for tests and benchmarks).
     pub surfaces: u32,
+    /// Record what each draw touches so the frame's damage can be told (see `damage`). Off by
+    /// default: a frame that is always presented whole pays nothing for it.
+    tracking: bool,
+    foot: Footprints,
 }
 
 fn clamp_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
@@ -245,7 +250,64 @@ fn scale_alpha(c: Color, alpha: f32) -> Color {
 /// Largest area (in target areas) an offscreen surface may take.
 const MAX_SURFACE_AREAS: f32 = 4.0;
 
+/// Footprint kinds (seed of the hash, so equal bytes of different kinds differ).
+const FP_TEXT: u64 = 1_000;
+const FP_IMAGE: u64 = 1_001;
+const FP_BACKDROP: u64 = 1_002;
+const FP_POP: u64 = 1_003;
+
 impl PaintScratch {
+    /// Turn damage tracking on or off. While on, every [`build`](Self::build) records the
+    /// footprint of what it draws and [`damage`](Self::damage) compares it with the previous
+    /// build's.
+    pub fn set_tracking(&mut self, on: bool) {
+        if self.tracking != on {
+            self.foot.invalidate();
+        }
+        self.tracking = on;
+    }
+
+    /// Forget the previous frame: the next [`damage`](Self::damage) is [`Damage::Full`].
+    pub(crate) fn invalidate_damage(&mut self) {
+        self.foot.invalidate();
+    }
+
+    /// What changed in the target since the previous tracked build (call once per build).
+    pub(crate) fn damage(&mut self) -> Damage {
+        if !self.tracking {
+            return Damage::Full;
+        }
+        self.foot.finish()
+    }
+
+    /// The damaged rectangles when [`damage`](Self::damage) answered `Rects`.
+    pub(crate) fn damage_rects(&self) -> &[vexart_core::PixelRect] {
+        self.foot.rects()
+    }
+
+    /// `bounds` (absolute) cut to the hardware scissor `sc` of the current surface.
+    fn clip_to_scissor(&self, bounds: [f32; 4], sc: Option<[u32; 4]>) -> [f32; 4] {
+        let Some([x, y, w, h]) = sc else { return bounds };
+        let o = self.surface().org;
+        intersect(bounds, [x as f32 + o[0], y as f32 + o[1], (x + w) as f32 + o[0], (y + h) as f32 + o[1]])
+    }
+
+    /// Record the footprint of the instance just pushed on the open segment, drawn over
+    /// `bounds` (absolute pixels).
+    fn note_last(&mut self, bounds: [f32; 4]) {
+        if !self.tracking {
+            return;
+        }
+        let seg = &self.segs[self.used - 1];
+        let Some((kind, bytes)) = seg.commands.last_instance() else { return };
+        let sc = seg.scissor;
+        let mut h = Fp::new(u64::from(kind));
+        std::hash::Hasher::write(&mut h, bytes);
+        h.fs(&bounds).scissor(sc);
+        let b = self.clip_to_scissor(bounds, sc);
+        self.foot.entry(b, h.done());
+    }
+
     /// The segments of the last build, in draw order.
     pub fn segments(&self) -> &[Segment] {
         &self.segs[..self.used]
@@ -290,6 +352,9 @@ impl PaintScratch {
 
     /// Append an operation segment, then reopen a draw segment under `scissor`.
     fn push_op(&mut self, op: Op, op_scissor: Option<[u32; 4]>, scissor: Option<[u32; 4]>) {
+        if self.tracking {
+            self.note_surface_op(&op, op_scissor);
+        }
         if self.used > 0 && self.segs[self.used - 1].is_empty() {
             let seg = &mut self.segs[self.used - 1];
             seg.op = op;
@@ -300,6 +365,37 @@ impl PaintScratch {
             seg.scissor = op_scissor;
         }
         self.next_slot().scissor = scissor;
+    }
+
+    /// Surfaces fold what is drawn on them into one footprint, the quad they are composited as.
+    fn note_surface_op(&mut self, op: &Op, scissor: Option<[u32; 4]>) {
+        match *op {
+            Op::Push { .. } => self.foot.open(),
+            Op::Pop { corners, radii, filter, opacity } => {
+                // The surface is already closed: `surface()` is the one the quad lands on.
+                let o = self.surface().org;
+                let abs = corners.map(|p| [p[0] + o[0], p[1] + o[1]]);
+                let mut h = Fp::new(FP_POP);
+                for p in abs {
+                    h.fs(&p);
+                }
+                h.fs(&radii).f(opacity).scissor(scissor);
+                match filter {
+                    None => h.u(0),
+                    Some(f) => h.u(1).fs(&[f.blur, f.brightness, f.contrast, f.saturate, f.grayscale, f.invert, f.sepia, f.hue_rotate_deg]),
+                };
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for p in abs {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+                let b = self.clip_to_scissor([x0, y0, x1, y1], scissor);
+                self.foot.close(b, h.done());
+            }
+            Op::Draw | Op::Backdrop { .. } | Op::Image { .. } => {}
+        }
     }
 
     /// The hardware scissor for a visible window in the current surface (`None` when it is the
@@ -336,6 +432,9 @@ impl PaintScratch {
         self.set_surface(None);
         self.occ.reset();
         self.open_segment(None);
+        if self.tracking {
+            self.foot.begin(tw as u32, th as u32);
+        }
         let Some(root) = tree.root() else { return };
         self.paint_node(tree, tree.slot(root), 0.0, 0.0);
     }
@@ -387,11 +486,38 @@ impl PaintScratch {
                     }
                     self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
                     self.occ.mark([lx, ly, lx + w, ly + h]);
+                    if self.tracking {
+                        self.note_text(tree, node, [x, y, w, h], alpha);
+                    }
                 }
             }
             Kind::Box | Kind::Image => self.paint_box(tree, idx, node, x, y, w, h),
         }
         self.alpha = saved_alpha;
+    }
+
+    /// Footprint of a text node drawn in `rect` (`[x, y, w, h]`, absolute).
+    fn note_text(&mut self, tree: &Tree, node: &Node, rect: [f32; 4], alpha: f32) {
+        let ts = &node.tstyle;
+        let content: &str = match node.ext().and_then(|e| e.ellipsized.as_deref()) {
+            Some(s) => s,
+            None => &node.text,
+        };
+        let [x, y, w, h] = rect;
+        let mut hash = Fp::new(FP_TEXT);
+        hash.fs(&[x, y, w, h, alpha, ts.size, ts.line_px()]).color(node.eff_text_color());
+        hash.u(u64::from(ts.weight)).u(u64::from(ts.italic)).u(ts.align as u64).u(u64::from(ts.no_wrap()));
+        std::hash::Hasher::write(&mut hash, tree.families[ts.family as usize].as_bytes());
+        std::hash::Hasher::write(&mut hash, content.as_bytes());
+        let sc = self.cur().scissor;
+        hash.scissor(sc);
+        // Glyphs reach past the line box (descenders, italic overhang, side bearings), and text
+        // that does not wrap runs on past its box when it is wider than it.
+        let pad = (ts.size * 0.5).ceil() + 1.0;
+        let over = if ts.no_wrap() && node.tcache.nat_w.is_finite() { (node.tcache.nat_w - w).max(0.0) } else { 0.0 };
+        let bounds = [x - pad - over, y - pad, x + w + pad + over, y + h + pad];
+        let b = self.clip_to_scissor(bounds, sc);
+        self.foot.entry(b, hash.done());
     }
 
     /// The pixel bounds of a node's own visual (shadows and glow included) in absolute pixels.
@@ -608,6 +734,14 @@ impl PaintScratch {
         let radius = radii.iter().copied().fold(0.0, f32::max);
         let sc = self.scissor_of(self.clip);
         let rect = [x - s.org[0], y - s.org[1], w, h];
+        if self.tracking {
+            // The revision tells a texture re-uploaded under a recycled id from the same one.
+            let mut hs = Fp::new(FP_IMAGE);
+            std::hash::Hash::hash(&tex, &mut hs);
+            hs.u(u64::from(img.rev)).fs(&[x, y, w, h, fit[0], fit[1], radius, self.alpha]).scissor(sc);
+            let b = self.clip_to_scissor([x, y, x + w, y + h], sc);
+            self.foot.entry(b, hs.done());
+        }
         self.push_op(Op::Image { rect, image: tex, fit, radius, opacity: self.alpha }, sc, sc);
     }
 
@@ -624,6 +758,12 @@ impl PaintScratch {
             return;
         }
         let sc = self.scissor_of(self.clip);
+        if self.tracking {
+            let mut hs = Fp::new(FP_BACKDROP);
+            hs.fs(&[x0, y0, x1, y1]).fs(&radii).fs(&[filter.blur, filter.brightness, filter.contrast, filter.saturate, filter.grayscale, filter.invert, filter.sepia, filter.hue_rotate_deg]).scissor(sc);
+            let b = self.clip_to_scissor([x0 + s.org[0], y0 + s.org[1], x1 + s.org[0], y1 + s.org[1]], sc);
+            self.foot.entry_reading_below(b, hs.done());
+        }
         self.push_op(Op::Backdrop { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32, radii, filter }, sc, sc);
     }
 
@@ -677,6 +817,7 @@ impl PaintScratch {
                 emulated_clip: false,
             })
             .expect("no emulated clip requested");
+        self.note_last([x, y, x + w, y + h]);
     }
 
     /// A stroked (outline only) rounded rectangle; the stroke is inside the rectangle.
@@ -706,6 +847,7 @@ impl PaintScratch {
                 emulated_clip: false,
             })
             .expect("no emulated clip requested");
+        self.note_last([x, y, x + w, y + h]);
     }
 
     fn push_box(&mut self, node: &Node, x: f32, y: f32, w: f32, h: f32) {
@@ -747,6 +889,7 @@ impl PaintScratch {
                 offset: [sh.dx, sh.dy],
                 blur,
             });
+            self.note_last([left, top, right, bottom]);
         }
         if let Some(g) = node.eff_glow() {
             let color = scale_alpha(g.color, alpha);
@@ -755,6 +898,7 @@ impl PaintScratch {
                 self.order(x - r, y - r, x + w + r, y + h + r);
                 let rect = self.rect(x - r, y - r, w + 2.0 * r, h + 2.0 * r);
                 self.cur().commands.push_glow(&vexart_core::Glow { rect, color, intensity: g.intensity });
+                self.note_last([x - r, y - r, x + w + r, y + h + r]);
             }
         }
         self.order(foot[0], foot[1], foot[2], foot[3]);
@@ -784,6 +928,7 @@ impl PaintScratch {
                 GradientKind::Conic(start) => Gradient::Conic { rect, size, radius: rad, from, to, start_angle: start.to_radians() },
             };
             self.cur().commands.push_gradient(&gradient);
+            self.note_last([x, y, x + w, y + h]);
             if let Some(r) = masked {
                 self.end_clip_surface(r, window);
             }
@@ -808,6 +953,7 @@ impl PaintScratch {
                     emulated_clip: false,
                 })
                 .expect("no emulated clip requested");
+            self.note_last([x, y, x + w, y + h]);
         }
         if has_border && !uniform_border {
             // Per-side borders are plain bars along the sides, inside the box.

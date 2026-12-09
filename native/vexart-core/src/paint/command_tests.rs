@@ -145,3 +145,17 @@ fn test_clear_keeps_allocations() {
     assert_eq!(buffer.staged_bytes(), 0);
     assert_eq!(buffer.staging.capacity(), capacity);
 }
+
+#[test]
+fn test_last_instance_is_the_most_recent_appended_instance() {
+    let mut buffer = CommandBuffer::new();
+    assert_eq!(buffer.last_instance(), None);
+    let stride = crate::wire::stride_of(1);
+    // Two instances of one kind coalesce into one batch: the last one is the second.
+    let wire = graph(&[(1, [filled(stride, 1), filled(stride, 2)].concat())]);
+    buffer.decode(&wire).unwrap();
+    let (kind, bytes) = buffer.last_instance().unwrap();
+    assert_eq!(kind, 1);
+    assert_eq!(bytes.len(), stride);
+    assert!(bytes.iter().all(|&b| b == 2));
+}
