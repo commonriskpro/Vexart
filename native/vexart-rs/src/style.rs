@@ -130,7 +130,7 @@ pub struct Glow {
 }
 
 /// A 2D transform of a box and its subtree about `origin` (fractions of the box; `0.5` is the
-/// centre): scale, then rotate, then translate. Layout uses the untransformed box; hit-testing maps
+/// centre): skew, then scale, then rotate, then translate. Layout uses the untransformed box; hit-testing maps
 /// the pointer back through the inverse, so a box is hit where it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
@@ -138,18 +138,20 @@ pub struct Transform {
     pub scale: [f32; 2],
     /// Degrees, clockwise.
     pub rotate: f32,
+    /// Shear in degrees along x and y, applied before the scale (the TypeScript `skewX` / `skewY`).
+    pub skew: [f32; 2],
     pub origin: [f32; 2],
 }
 
 impl Default for Transform {
     fn default() -> Self {
-        Self { translate: [0.0; 2], scale: [1.0; 2], rotate: 0.0, origin: [0.5; 2] }
+        Self { translate: [0.0; 2], scale: [1.0; 2], rotate: 0.0, skew: [0.0; 2], origin: [0.5; 2] }
     }
 }
 
 impl Transform {
     pub fn is_identity(&self) -> bool {
-        self.translate == [0.0; 2] && self.scale == [1.0; 2] && self.rotate == 0.0
+        self.translate == [0.0; 2] && self.scale == [1.0; 2] && self.rotate == 0.0 && self.skew == [0.0; 2]
     }
 }
 

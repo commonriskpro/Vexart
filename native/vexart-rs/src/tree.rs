@@ -1533,7 +1533,13 @@ impl Tree {
                 if t.scale[0] == 0.0 || t.scale[1] == 0.0 {
                     return None;
                 }
-                (cx + rx / t.scale[0], cy + ry / t.scale[1])
+                let (sx, sy) = (rx / t.scale[0], ry / t.scale[1]);
+                let (kx, ky) = (t.skew[0].to_radians().tan(), t.skew[1].to_radians().tan());
+                let det = 1.0 - kx * ky;
+                if det.abs() < 1e-6 {
+                    return None;
+                }
+                (cx + (sx - kx * sy) / det, cy + (sy - ky * sx) / det)
             }
             None => (px, py),
         };

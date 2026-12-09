@@ -210,6 +210,28 @@ fn test_hit_testing_follows_the_transform() {
 }
 
 #[test]
+fn test_hit_testing_follows_a_skew() {
+    use vexart_rs::Transform;
+    let mut a = app(200, 100, || {
+        boxed().width(px(200.0)).height(px(100.0)).child(
+            boxed()
+                .absolute(70.0, 40.0)
+                .width(px(60.0))
+                .height(px(20.0))
+                // tan(45) = 1: x moves by the distance from the centre line (y - 50).
+                .transform(Some(Transform { skew: [45.0, 0.0], ..Transform::default() })),
+        )
+    });
+    a.update();
+    let target = a.tree().children(scene_root(&a)).next().unwrap();
+    // Above the centre line the box leans left, below it right.
+    assert_eq!(a.tree().hit_test(75.0, 41.0), Some(target), "inside, leaning left at the top");
+    assert_ne!(a.tree().hit_test(127.0, 41.0), Some(target), "the unskewed top right corner is gone");
+    assert_eq!(a.tree().hit_test(127.0, 59.0), Some(target), "leaning right at the bottom");
+    assert_ne!(a.tree().hit_test(73.0, 59.0), Some(target), "the unskewed bottom left corner is gone");
+}
+
+#[test]
 fn test_max_lines_clamps_the_height_and_ends_the_last_line_in_an_ellipsis() {
     let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
     let mut a = app(100, 300, move || boxed().column().width(px(100.0)).children((text(long).max_lines(2), text(long))));

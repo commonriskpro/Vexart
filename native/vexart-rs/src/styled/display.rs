@@ -127,8 +127,10 @@ pub fn card_description(t: impl IntoReactive<String>) -> El {
     text(t).color(tok(|t| t.muted_foreground)).size(font::SM)
 }
 
+/// The card body. Like the TypeScript `VoidCardContent` it is a plain (row) box that shrinks to its
+/// content, so a single child (usually a column) decides its width; use `.column()` on a child to stack.
 pub fn card_content(children: impl IntoChildren) -> El {
-    boxed().column().padding_xy(space::S6, 0.0).children(children)
+    boxed().padding_xy(space::S6, 0.0).children(children)
 }
 
 pub fn card_footer(children: impl IntoChildren) -> El {

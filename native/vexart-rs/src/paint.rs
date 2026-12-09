@@ -491,7 +491,9 @@ impl PaintScratch {
             let c = [rect[0] + rect[2] * t.origin[0], rect[1] + rect[3] * t.origin[1]];
             let (sin, cos) = t.rotate.to_radians().sin_cos();
             for p in &mut corners {
-                let (dx, dy) = ((p[0] - c[0]) * t.scale[0], (p[1] - c[1]) * t.scale[1]);
+                let (kx, ky) = (t.skew[0].to_radians().tan(), t.skew[1].to_radians().tan());
+                let (ox, oy) = (p[0] - c[0], p[1] - c[1]);
+                let (dx, dy) = ((ox + kx * oy) * t.scale[0], (ky * ox + oy) * t.scale[1]);
                 p[0] = c[0] + dx * cos - dy * sin + t.translate[0];
                 p[1] = c[1] + dx * sin + dy * cos + t.translate[1];
             }
