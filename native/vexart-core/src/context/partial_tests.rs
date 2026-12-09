@@ -4,7 +4,7 @@
 //! must equal a full readback of the final target, byte for byte.
 
 use super::*;
-use crate::composite::{ImageQuad, LayerQuad, PixelRect};
+use crate::composite::{DamagePolicy, ImageQuad, LayerQuad, PixelRect};
 use crate::error::Error;
 use crate::kitty::partial::{probe_image_id, PartialEmit, PartialStatus};
 use crate::kitty::writer::test_sink::TestSink;
@@ -277,11 +277,15 @@ impl Scene {
 }
 
 fn context(mode: TransportMode, probe: bool) -> Option<(Context, TestSink)> {
+    context_with(mode, probe, DamagePolicy::default())
+}
+
+fn context_with(mode: TransportMode, probe: bool, policy: DamagePolicy) -> Option<(Context, TestSink)> {
     let sink = TestSink::default();
     let config = ContextConfig {
         output: Output::Writer(Box::new(sink.clone())),
         transport: mode,
-        partial_emit: Some(PartialEmit { probe, ..PartialEmit::default() }),
+        partial_emit: Some(PartialEmit { probe, policy }),
         ..ContextConfig::default()
     };
     match Context::new(config) {
@@ -323,7 +327,11 @@ fn assert_same(terminal: &Terminal, expected: &[u8], frame: usize) {
 }
 
 fn run_sequence(mode: TransportMode, seed: u64, frames: usize, big_every: usize) {
-    let Some((mut context, sink)) = context(mode, false) else { return };
+    run_sequence_with(mode, seed, frames, big_every, DamagePolicy::default());
+}
+
+fn run_sequence_with(mode: TransportMode, seed: u64, frames: usize, big_every: usize, policy: DamagePolicy) {
+    let Some((mut context, sink)) = context_with(mode, false, policy) else { return };
     let mut scene = Scene::new(&mut context);
     let mut terminal = Terminal::default();
     let mut rng = Rng(seed);
@@ -365,6 +373,25 @@ fn test_patched_image_equals_full_readback_direct() {
 fn test_patched_image_equals_full_readback_shm() {
     let _lock = serial();
     run_sequence(TransportMode::Shm, 0xd1b5_4a32_d192_ed03, 120, 0);
+}
+
+/// A threshold of one pixel reads every rectangle of a frame on its own, however close: the
+/// per-rectangle readback path must give the same image as the one-box path.
+#[test]
+fn test_rects_read_back_one_by_one_equal_the_full_readback() {
+    let policy = DamagePolicy { split_readback_pixels: 1, ..DamagePolicy::default() };
+    run_sequence_with(TransportMode::Direct, 0x51ed_2701_aa55_c0de, 120, 0, policy);
+    let _lock = serial();
+    run_sequence_with(TransportMode::Shm, 0x0ddb_a11_5eed_f00d, 120, 0, policy);
+}
+
+/// More rectangles than the SHM ring has slots could never be sent in one frame: shared
+/// memory plans at most `SHM_RING_SLOTS` of them, and never falls back for want of a slot.
+#[test]
+fn test_shm_never_plans_more_rectangles_than_ring_slots() {
+    let _lock = serial();
+    let policy = DamagePolicy { max_rects: 8, split_readback_pixels: 1, ..DamagePolicy::default() };
+    run_sequence_with(TransportMode::Shm, 0x77aa_55cc_1234_9876, 120, 0, policy);
 }
 
 #[test]
@@ -501,4 +528,18 @@ fn test_readback_reports_its_own_stats() {
     assert_eq!(stats.draw_calls, 1);
     assert_eq!(stats.primitives, W * H);
     assert!(stats.gpu_time_us > 0 && stats.cpu_time_us >= stats.gpu_time_us, "{stats:?}");
+}
+
+/// `ContextConfig::default()` is a pure value: the environment is read only by the explicit
+/// `from_env`, so a library embedder is never switched into the experimental mode by a
+/// variable it did not set itself.
+#[test]
+fn test_default_config_ignores_the_environment_and_from_env_reads_it() {
+    let _lock = serial();
+    std::env::set_var("VEXART_PARTIAL_EMIT", "force");
+    let default = ContextConfig::default().partial_emit;
+    let from_env = ContextConfig::from_env().partial_emit;
+    std::env::remove_var("VEXART_PARTIAL_EMIT");
+    assert!(default.is_none());
+    assert_eq!(from_env.map(|config| config.probe), Some(false));
 }

@@ -88,11 +88,38 @@ pub struct DamagePolicy {
     /// emitted instead: past this point the readback, compression and terminal-side upload
     /// of the patches approach a full frame's cost and a single full transmit is simpler.
     pub max_area_percent: u8,
+    /// Pixels of waste (the box around the rectangles minus the rectangles) above which each
+    /// rectangle is read back on its own instead of reading the box. A readback has a fixed
+    /// cost (about 0.55 ms: submit, map, wait) and a per-pixel one (about 0.8 ns); the box wins
+    /// while the gap is cheaper than another readback. Measured on a 1920x1080 target with
+    /// `examples/partial_sweep.rs`: two rectangles read as one box up to a waste of about 1.4M
+    /// pixels, one by one beyond ~1.5M.
+    pub split_readback_pixels: u32,
 }
 
 impl Default for DamagePolicy {
     fn default() -> Self {
-        Self { max_rects: 3, max_area_percent: 50 }
+        Self { max_rects: 3, max_area_percent: 50, split_readback_pixels: 1_500_000 }
+    }
+}
+
+/// How the pixels of a frame's patches are read from the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadbackPlan {
+    /// One readback of the bounding box of all rectangles.
+    Union(PixelRect),
+    /// One readback per rectangle.
+    PerRect,
+}
+
+/// Choose between reading the box around `rects` and reading each of them (`rects` is non-empty).
+pub(crate) fn plan_readback(rects: &[PixelRect], policy: DamagePolicy) -> ReadbackPlan {
+    let bounds = rects.iter().skip(1).fold(rects[0], |all, rect| all.union(rect));
+    let waste = bounds.area().saturating_sub(rects.iter().map(PixelRect::area).sum());
+    if rects.len() > 1 && waste > u64::from(policy.split_readback_pixels) {
+        ReadbackPlan::PerRect
+    } else {
+        ReadbackPlan::Union(bounds)
     }
 }
 
@@ -255,7 +282,17 @@ impl DamageLedger {
 mod tests {
     use super::*;
 
-    const POLICY: DamagePolicy = DamagePolicy { max_rects: 3, max_area_percent: 50 };
+    const POLICY: DamagePolicy = DamagePolicy { max_rects: 3, max_area_percent: 50, split_readback_pixels: 1_500_000 };
+
+    #[test]
+    fn test_readback_reads_the_box_around_close_rects_and_each_of_distant_ones() {
+        let near = [PixelRect::new(0, 0, 100, 50), PixelRect::new(120, 0, 100, 50)];
+        assert_eq!(plan_readback(&near, POLICY), ReadbackPlan::Union(PixelRect::new(0, 0, 220, 50)));
+        let far = [PixelRect::new(0, 0, 100, 50), PixelRect::new(1800, 1000, 100, 50)];
+        assert_eq!(plan_readback(&far, POLICY), ReadbackPlan::PerRect);
+        let single = [PixelRect::new(5, 5, 1000, 700)];
+        assert_eq!(plan_readback(&single, POLICY), ReadbackPlan::Union(single[0]));
+    }
 
     fn covers(rects: &[PixelRect], original: &[PixelRect]) -> bool {
         original.iter().all(|piece| {
@@ -304,7 +341,7 @@ mod tests {
             PixelRect::new(1000, 600, 200, 200),
             PixelRect::new(1700, 900, 100, 100),
         ];
-        let DamagePlan::Rects(rects) = plan_damage(&input, 1920, 1080, DamagePolicy { max_rects: 3, max_area_percent: 90 })
+        let DamagePlan::Rects(rects) = plan_damage(&input, 1920, 1080, DamagePolicy { max_rects: 3, max_area_percent: 90, ..DamagePolicy::default() })
         else {
             panic!("expected rects")
         };
