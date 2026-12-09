@@ -35,6 +35,23 @@ fn main() {
 
 This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks the button.
 
+## Starting a project: the `vexart` tool
+
+`native/vexart-cli` builds the `vexart` binary (`cargo run --release -p vexart-cli -- <command>`, or
+`cargo install --path native/vexart-cli`):
+
+- `vexart new <name>` (alias `create`) writes a project from `examples/template_app` whose `Cargo.toml` depends on
+  `vexart-rs` by path (the checkout `vexart` was built from), or `--path <checkout>`, `--git <url> [--branch b]`,
+  `--version <req>`. The dependency line carries a comment with the crates.io form to switch to once published.
+- `vexart dev [cargo options] [-- app args]` runs the project and, whenever a `.rs` or `.toml` file of the workspace
+  changes (polled, debounced), stops the app, rebuilds on a normal terminal (compiler errors stay on screen, `dev` keeps
+  waiting) and starts it again. The terminal is restored between runs; one Ctrl+C quits the app and `dev`; no process
+  of the app's group outlives it.
+- `vexart doctor` prints what the terminal and machine support (Kitty graphics, the partial-emission probe verdict,
+  SGR-pixel mouse, shared memory, GPU adapter): paste it into bug reports.
+
+There is no `vexart build`: use `cargo build --release`.
+
 ## Concepts
 
 - **El**: a builder for one node (`boxed()`, `text()`, `image()`). Style methods take plain
