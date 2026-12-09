@@ -279,6 +279,8 @@ pub struct TextStyle {
     /// Single-line text wider than its box ends in an ellipsis instead of overflowing.
     /// Implies `nowrap`.
     pub ellipsis: bool,
+    /// Wrapped text clamped to this many lines, the last ending in an ellipsis (0: no limit).
+    pub max_lines: u16,
 }
 
 impl Default for TextStyle {
@@ -293,6 +295,7 @@ impl Default for TextStyle {
             nowrap: false,
             line_height: 0.0,
             ellipsis: false,
+            max_lines: 0,
         }
     }
 }

@@ -354,6 +354,11 @@ impl El {
         self.prop(v, |e, v| e.tstyle.ellipsis = v, Change::TextEllipsis)
     }
 
+    /// Wrapped text limited to `n` lines, the last ending in an ellipsis (0: no limit).
+    pub fn max_lines(self, n: impl IntoReactive<u16>) -> Self {
+        self.prop(n, |e, v| e.tstyle.max_lines = v, Change::TextMaxLines)
+    }
+
     /// A ring around the border box while the node has keyboard focus (drawn outside the box,
     /// no layout effect).
     pub fn focus_ring(mut self, color: Color, width: f32, offset: f32) -> Self {

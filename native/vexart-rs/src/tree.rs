@@ -55,6 +55,7 @@ pub enum Change {
     Z(i32),
     Passthrough(bool),
     TextEllipsis(bool),
+    TextMaxLines(u16),
     /// The source file of an image node.
     ImageSrc(String),
     ImageFit(Fit),
@@ -94,6 +95,7 @@ impl Change {
                 | Change::TextItalic(_)
                 | Change::TextNoWrap(_)
                 | Change::TextEllipsis(_)
+                | Change::TextMaxLines(_)
                 | Change::Border(_)
                 | Change::BorderSides(_)
                 | Change::Margin(_)
@@ -398,7 +400,7 @@ impl Tree {
         node.flags = 0;
         node.ext = None;
         node.reach = [0.0; 4];
-        if kind == Kind::Text && node.tstyle.ellipsis {
+        if kind == Kind::Text && (node.tstyle.ellipsis || node.tstyle.max_lines > 0) {
             node.flags |= FLAG_ELLIPSIS;
             self.ellipsis.push(idx);
         }
@@ -807,6 +809,15 @@ impl Tree {
                 }
                 changed
             }
+            Change::TextMaxLines(v) => {
+                let changed = replace(&mut node.tstyle.max_lines, v);
+                node.tcache = TextCache::EMPTY;
+                if v > 0 && node.flags & FLAG_ELLIPSIS == 0 {
+                    node.flags |= FLAG_ELLIPSIS;
+                    self.ellipsis.push(idx);
+                }
+                changed
+            }
             Change::Scrollbar(v) => replace(&mut node.style.scrollbar, v),
             Change::TextColor(v) => replace(&mut node.tstyle.color, v),
             Change::TextAlign(v) => replace(&mut node.tstyle.align, v),
@@ -1184,9 +1195,10 @@ impl Tree {
         if r[0] > r[2] { [0.0; 4] } else { r }
     }
 
-    /// Recompute the truncated text of every `ellipsis` text node whose width changed (after a
-    /// layout pass). `measure(node, families, text)` is the width of `text` in the node's font.
-    pub fn resolve_ellipsis(&mut self, measure: &mut dyn FnMut(&Node, &[String], &str) -> f32) {
+    /// Recompute the truncated text of every `ellipsis` / `max_lines` text node whose width
+    /// changed (after a layout pass). `measure(node, families, text, wrap)` is the `(width,
+    /// height)` of `text` in the node's font on one line (`wrap` `None`) or wrapped at `wrap`.
+    pub fn resolve_ellipsis(&mut self, measure: &mut dyn FnMut(&Node, &[String], &str, Option<f32>) -> (f32, f32)) {
         let mut list = std::mem::take(&mut self.ellipsis);
         list.sort_unstable();
         list.dedup();
@@ -1196,7 +1208,8 @@ impl Tree {
             if !node.alive || node.flags & FLAG_ELLIPSIS == 0 {
                 return false;
             }
-            if !node.tstyle.ellipsis {
+            let lines = node.tstyle.max_lines;
+            if !node.tstyle.ellipsis && lines == 0 {
                 self.nodes[idx as usize].flags &= !FLAG_ELLIPSIS;
                 if let Some(e) = self.nodes[idx as usize].ext.as_mut() {
                     e.ellipsized = None;
@@ -1208,10 +1221,17 @@ impl Tree {
             if node.tcache.ell_for == width || node.tcache.nat_w.is_nan() {
                 return true;
             }
-            let fits = node.tcache.nat_w <= width + 0.5;
+            // One line (`ellipsis`, or a single-line clamp) compares widths; several lines compare
+            // the wrapped height with the clamp.
+            let wrap = (!node.tstyle.ellipsis && lines > 1).then_some(width);
+            let cap = f32::from(lines.max(1)) * node.tstyle.line_px();
+            let fits = match wrap {
+                None => node.tcache.nat_w <= width + 0.5,
+                Some(w) => node.tcache.nat_w <= w + 0.5 || measure(node, &self.families, &node.text, Some(w)).1 <= cap + 0.5,
+            };
             let mut cut = None;
             if !fits {
-                // Longest prefix (in chars) whose width plus the ellipsis fits.
+                // Longest prefix (in chars) that, with the ellipsis, still fits.
                 let ends: Vec<usize> = node.text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(node.text.len())).collect();
                 let (mut lo, mut hi) = (0usize, ends.len());
                 while lo < hi {
@@ -1219,7 +1239,9 @@ impl Tree {
                     scratch.clear();
                     scratch.push_str(&node.text[..ends[mid - 1]]);
                     scratch.push('\u{2026}');
-                    if measure(node, &self.families, &scratch) <= width {
+                    let (w, h) = measure(node, &self.families, &scratch, wrap);
+                    let ok = if wrap.is_some() { h <= cap + 0.5 } else { w <= width };
+                    if ok {
                         lo = mid;
                     } else {
                         hi = mid - 1;

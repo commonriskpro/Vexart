@@ -270,7 +270,7 @@ impl App {
         }
         if ran {
             self.tree.update_reach();
-            self.tree.resolve_ellipsis(&mut |node, families, text| text_width(core, node, families, text));
+            self.tree.resolve_ellipsis(&mut |node, families, text, wrap| text_extent(core, node, families, text, wrap));
         }
         (applied, ran)
     }
@@ -725,6 +725,7 @@ pub fn measure_text(
         };
         return taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(nat_h) };
     }
+    let cap = if ts.max_lines > 0 { f32::from(ts.max_lines) * lh } else { f32::INFINITY };
     let (w, h) = match limit.filter(|&l| !nowrap && l >= 0.0 && nat_w > l + 0.5) {
         Some(limit) => {
             if node.tcache.lim != limit {
@@ -735,15 +736,16 @@ pub fn measure_text(
                 node.tcache.lim_w = m.total_width.ceil().min(limit);
                 node.tcache.lim_h = m.total_height;
             }
-            (node.tcache.lim_w, node.tcache.lim_h)
+            (node.tcache.lim_w, node.tcache.lim_h.min(cap))
         }
-        None => (nat_w, nat_h),
+        None => (nat_w, nat_h.min(cap)),
     };
     taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
 }
 
-/// Width of `text` in the node's font on one line.
-fn text_width(core: &mut Context, node: &Node, families: &[String], text: &str) -> f32 {
+/// `(width, height)` of `text` in the node's font: on one line when `wrap` is `None`, else
+/// wrapped at `wrap` pixels.
+fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str, wrap: Option<f32>) -> (f32, f32) {
     let ts = &node.tstyle;
     let mut names = [""; 8];
     let mut count = 0;
@@ -751,8 +753,13 @@ fn text_width(core: &mut Context, node: &Node, families: &[String], text: &str) 
         names[count] = f;
         count += 1;
     }
-    let options = LayoutOptions { italic: ts.italic, white_space: WhiteSpaceMode::NoWrap, word_break: WordBreakMode::Normal };
-    core.layout_measure(text, &names[..count], ts.size, ts.line_px(), 1.0e6, ts.weight, options, None).map_or(0.0, |m| m.total_width.ceil())
+    let options = LayoutOptions {
+        italic: ts.italic,
+        white_space: if wrap.is_some() { WhiteSpaceMode::Normal } else { WhiteSpaceMode::NoWrap },
+        word_break: WordBreakMode::Normal,
+    };
+    core.layout_measure(text, &names[..count], ts.size, ts.line_px(), wrap.unwrap_or(1.0e6), ts.weight, options, None)
+        .map_or((0.0, 0.0), |m| (m.total_width.ceil(), m.total_height))
 }
 
 impl Drop for App {

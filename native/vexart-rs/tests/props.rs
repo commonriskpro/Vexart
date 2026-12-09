@@ -214,3 +214,19 @@ fn test_hit_testing_follows_the_transform() {
     assert_ne!(a.tree().hit_test(25.0, 50.0), Some(target), "where it used to be");
     assert_ne!(a.tree().hit_test(98.0, 50.0), Some(target), "shrunk by the scale");
 }
+
+#[test]
+fn test_max_lines_clamps_the_height_and_ends_the_last_line_in_an_ellipsis() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
+    let mut a = app(100, 300, move || boxed().column().width(px(100.0)).children((text(long).max_lines(2), text(long))));
+    a.update();
+    let kids: Vec<_> = a.tree().children(scene_root(&a)).collect();
+    let (clamped, free) = (kids[0], kids[1]);
+    let lh = 17.0; // 14 px * 1.2 rounded up
+    let h = a.tree().rect(clamped).unwrap()[3];
+    assert_eq!(h, 2.0 * lh, "two lines");
+    assert!(a.tree().rect(free).unwrap()[3] > 3.0 * lh, "the unclamped text is taller");
+    let cut = a.tree().node(clamped).unwrap().ext().and_then(|e| e.ellipsized.clone()).expect("truncated text");
+    assert!(cut.ends_with('\u{2026}') && cut.len() < long.len() && long.starts_with(cut.trim_end_matches('\u{2026}')), "{cut:?}");
+    assert!(a.tree().node(free).unwrap().ext().and_then(|e| e.ellipsized.as_ref()).is_none());
+}
