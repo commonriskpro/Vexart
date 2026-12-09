@@ -15,7 +15,7 @@ Since then the native side was restructured:
 
 - `native/vexart-core`: the engine as a safe Rust library (owned `Context`, typed zero-copy `CommandBuffer`, typed parameters; the wire format is only a codec at the edge).
 - `native/libvexart`: only the C ABI shim the TypeScript engine loads over `bun:ffi`.
-- `native/vexart-rs`: a pure-Rust frontend (arena node tree, taffy layout, `sycamore-reactive` signals, builder API) that calls `vexart-core` in-process. On the `feat/rs-parity` branch it is extended with grid layout, effects, images, input and focus, portals, animations, headless and styled components, and a router/app layer. On the branch this document was written on, `vexart-rs` is the earlier prototype (flexbox only, `dashboard`, `interactive` and `memprobe` examples).
+- `native/vexart-rs`: a pure-Rust frontend (arena node tree, taffy layout, `sycamore-reactive` signals, builder API) that calls `vexart-core` in-process. It has grid layout, effects, images, input and focus, portals, animations, headless and styled components, and a router/app layer (integrated from the `feat/rs-parity` branch). Usage and status: [native/vexart-rs/README.md](../../native/vexart-rs/README.md); export-by-export comparison with the TypeScript packages: [native/vexart-rs/PARITY.md](../../native/vexart-rs/PARITY.md); overview: [docs/RUST-FRONTEND.md](../RUST-FRONTEND.md).
 
 ## Why DEC-014's cost does not apply
 
@@ -67,13 +67,13 @@ Limits of this evidence:
 
 The Rust frontend is EXPERIMENTAL. Its API is not stable, it is not published, and `vexart-rs` has `publish = false`. Validation so far: its test suite and the benchmarks above; the owner manually validated the interactive example in Ghostty. Nothing else has been validated on a real terminal. The opt-in partial-emission mode (`VEXART_PARTIAL_EMIT=1`, Kitty `a=f` patches) exists on the `perf/partial-emission` branch and is NOT validated on a real terminal.
 
-It leaves EXPERIMENTAL only when all of these hold (proposed):
+It leaves EXPERIMENTAL only when all of these hold (proposed). Current state of each, as of the integration of `feat/rs-parity` (2026-12-09):
 
-1. Real-terminal validation matrix passed and recorded for Kitty, Ghostty, WezTerm and tmux, per transport the frontend claims.
-2. A conformance suite of scenes rendered by both frontends, with documented, bounded differences.
-3. CI runs the Rust tests. At the time of writing the only workflow using cargo (`.github/workflows/build-native.yml`) builds release artifacts and does not run `cargo test`.
-4. An API stability review of the public Rust surface.
-5. User documentation for the Rust frontend.
+1. Real-terminal validation matrix passed and recorded for Kitty, Ghostty, WezTerm and tmux, per transport the frontend claims. *Status: not done* (only the interactive example in Ghostty, manually).
+2. A conformance suite of scenes rendered by both frontends, with documented, bounded differences. *Status: exists* as `native/vexart-rs/tests/scene_parity.rs` (scene conformance against the TypeScript output with bounded, documented differences). Whether the bounds are acceptable is the owner's call.
+3. CI runs the Rust tests. *Status: not done.* At the time of writing the only workflow using cargo (`.github/workflows/build-native.yml`) builds release artifacts and does not run `cargo test`.
+4. An API stability review of the public Rust surface. *Status: not done.* Rustdoc for the public surface is complete, which is a precondition, not the review.
+5. User documentation for the Rust frontend. *Status: written* (`native/vexart-rs/README.md`, `docs/RUST-FRONTEND.md`, complete rustdoc); the TypeScript surface comparison in `native/vexart-rs/PARITY.md` lists 160 done, 5 partial, 2 missing and 20 n/a exports. Not yet reviewed by the owner.
 
 ## Points awaiting owner confirmation
 

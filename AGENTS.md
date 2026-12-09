@@ -55,7 +55,10 @@ DEC-016 (proposed, awaiting owner confirmation; see
 records `native/vexart-rs` as an experimental second frontend over the same
 `vexart-core`. It does not reverse DEC-014, shares no scene graph with the
 TypeScript frontend, and does not guarantee pixel-identical output. Do not change
-TypeScript-path output for its sake.
+TypeScript-path output for its sake. Rust-frontend references:
+[native/vexart-rs/README.md](native/vexart-rs/README.md) (usage, status, measurements),
+[native/vexart-rs/PARITY.md](native/vexart-rs/PARITY.md) (export-by-export comparison with the
+TypeScript packages) and [docs/RUST-FRONTEND.md](docs/RUST-FRONTEND.md) (overview).
 
 ## Critical runtime invariant
 
