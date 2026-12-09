@@ -202,6 +202,10 @@ pub struct Node {
     pub(crate) reach: [f32; 4],
     /// Layout rectangle relative to the parent, snapped to whole pixels (`round_pass`).
     rl: [f32; 4],
+    /// Unrounded absolute `[x, y, w, h]` the last `round_pass` saw (NaN: never), and whether
+    /// the node is on the path from a node marked for layout (`round_pass` descends there).
+    ab: [f32; 4],
+    on_path: bool,
     /// The box size `reach` was computed for (NaN: never), and whether something below this
     /// node changed layout since (see `update_reach`).
     reach_size: [f32; 2],
@@ -425,6 +429,8 @@ impl Tree {
                     flags: 0,
                     reach: [0.0; 4],
                     rl: [0.0; 4],
+                    ab: [f32::NAN; 4],
+                    on_path: true,
                     fx: None,
                     reach_size: [f32::NAN; 2],
                     reach_stale: true,
@@ -1164,7 +1170,23 @@ impl Tree {
     /// leaves, which are floored (Yoga floors the position of measured leaves, so a label
     /// centred in an odd-sized box sits one pixel higher, not lower); its size is the difference
     /// of its rounded absolute edges, so neighbours share exact boundaries.
+    ///
+    /// Incremental: a node is visited when its parent was visited and either it is on the path
+    /// from a node marked for layout to the root (`on_path`) or its unrounded absolute box
+    /// differs from the one last seen. A node that kept its box keeps its subtree's layout (a
+    /// layout depends on the box and on the dirty nodes below, which are on the path), so a
+    /// one-leaf change costs the children of the nodes on its path, not the whole tree.
     fn round_pass(&mut self) {
+        for i in 0..self.dirty_nodes.len() {
+            let mut cur = self.dirty_nodes[i];
+            if self.nodes[cur as usize].dirty & DIRTY_LAYOUT == 0 {
+                continue;
+            }
+            while cur != NONE {
+                self.nodes[cur as usize].on_path = true;
+                cur = self.nodes[cur as usize].parent;
+            }
+        }
         let mut work = std::mem::take(&mut self.round_stack);
         work.clear();
         work.push((self.root, 0.0f32, 0.0f32));
@@ -1172,12 +1194,18 @@ impl Tree {
             let node = &self.nodes[idx as usize];
             let l = self.taffy.layout(node.taffy).expect("layout");
             let (x, y) = (ax + l.location.x, ay + l.location.y);
+            let ab = [x, y, l.size.width, l.size.height];
+            let descend = idx == self.root || node.on_path || node.ab != ab;
             let snap: fn(f32) -> f32 = if node.kind == Kind::Text { f32::floor } else { f32::round };
             let rl = [snap(l.location.x), snap(l.location.y), (x + l.size.width).round() - x.round(), (y + l.size.height).round() - y.round()];
             let node = &mut self.nodes[idx as usize];
             node.rl = rl;
-            for &c in &self.nodes[idx as usize].children {
-                work.push((c, x, y));
+            node.ab = ab;
+            node.on_path = false;
+            if descend {
+                for &c in &self.nodes[idx as usize].children {
+                    work.push((c, x, y));
+                }
             }
         }
         self.round_stack = work;

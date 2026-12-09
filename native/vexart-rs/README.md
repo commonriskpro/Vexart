@@ -133,21 +133,50 @@ own copy of the style (552 bytes), its layout cache (408) and two layouts (184).
 | 9,998 | 3260 -> 2915 | 79.5 -> 72.0 | n/a | 18.3 -> 17.6 | 60.8 -> 42.5 |
 | 99,983 | 2542 -> 2280 | 245.4 -> 253.4 | 376 -> 305 | 70.4 -> 58.9 | 381.9 -> 203.9 |
 
-(Footprint at 100k went up 3 % while heap and RSS went down 10 % and 19 %: not explained; the
-number is reproducible.) Frame times of the scale probe, p50 ms (before -> now), producer only:
+Footprint at 100k (245 -> 253 MB while heap and RSS fell): not a regression. Footprint is the
+heap (2351 B x 99,983 nodes = 235 MB) plus about 22 MB of fixed GPU and driver state, and the two
+runs now reproduce at 255 to 257 MB. The older baseline reported *less* footprint than its own
+live heap (2542 B x 99,983 = 254 MB against 245 MB), which is only possible when the OS had
+compressed part of the heap at the time of that measurement (`phys_footprint` counts compressed
+pages at their compressed size), so the baseline number was the outlier; the heap bytes are the
+reliable series. Heap per node is 2312 B at this tip (2351 after the first frame; +21 B from the
+incremental-rounding fields below).
+
+Frame times of the scale probe, p50 ms, producer only (`layout` is the layout pass inside it):
 
 | Nodes | one text change | one paint change | hover | scroll | full relayout (root width) |
 |---|---|---|---|---|---|
-| 9,998 | 2.74 -> 2.30 | 1.47 -> 1.46 | 1.46 -> 1.46 | 1.46 -> 1.45 | 4.09 -> 3.84 |
-| 99,983 | 14.2 -> 9.2 | 1.47 -> 1.48 | 1.45 -> 1.47 | 1.45 -> 1.46 | 30.4 -> 27.7 |
+| 9,998 before | 2.25 (layout 0.63) | 1.44 | 1.41 | 1.42 | 3.28 (1.57) |
+| 9,998 now | 1.68 (0.12) | 1.44 | 1.43 | 1.43 | 2.54 (0.99) |
+| 99,983 before | 9.55 (7.66) | 1.46 | 1.43 | 1.43 | 18.7 (16.9) |
+| 99,983 now | 3.43 (1.61) | 1.43 | 1.40 | 1.42 | 12.9 (11.1) |
 
 A paint-only change (hover, colour, scroll) never runs layout (0.001 ms) and costs the same at
-100 and 100,000 nodes: the paint walk only visits what is visible. A one-leaf text change is
-linear in the siblings along its path: `Tree::update_reach` was a whole-tree walk and is now
-incremental (it took half of the layout time at 100k); what remains is taffy's `round_layout`
-over every node (5.8 ms at 100k) and its flex pass over a 10k-row container. Removing that
-needs the layout tree owned by this crate (taffy's traits implemented on `Tree`: no per-node
-`taffy::Style` copy, about 600 bytes a node less, and rounding of only the changed subtrees).
+100 and 100,000 nodes: the paint walk only visits what is visible.
+
+### Layout tree ownership (decision)
+
+The measured cost of a one-leaf text change at 100k nodes was 7.7 ms of layout, of which 6.0 ms
+was `round_pass` (our own pixel snapping, a walk over every node). That part did not need a tree
+owned by this crate: `round_pass` is now incremental. A node is visited when its parent was
+visited and it is on the path from a node marked for layout to the root, or its unrounded
+absolute box differs from the one last seen (`Node::ab`, 16 bytes, plus a flag). A layout depends
+only on a node's box and on the dirty nodes below it, so a node that kept its box keeps its
+subtree's layout. The text change fell from 7.7 to 1.6 ms of layout (9.5 to 3.4 ms a frame), the
+full relayout from 16.9 to 11.1 ms. `tests/props.rs` checks every node rectangle against a fresh
+layout after each of eight changes (and fails if the path rule is removed).
+
+Implementing taffy's low-level traits (`LayoutPartialTree`, `CacheTree`, the flex / grid / block
+container traits) on `Tree` was evaluated and **not done**. What it would still buy: about 550
+bytes a node (taffy's copy of the style, 552 B, would be computed on demand from `Style`) and
+the removal of the second tree. What it costs: taffy's traits make the node store, the child
+lists, the cache and the style views all ours to implement for three layout algorithms, the
+`adapt_to_parent` rules (which rewrite a child's taffy style from its parent's) would have to
+move into the style view, and the ellipsis/measure and grid-area paths all talk to
+`TaffyTree` directly. That is a rewrite of the layout core with no change in what the user sees,
+and the remaining time cost it targeted (rounding) is gone. Per node, the heap is 2.3 KB of
+which the layout style and cache are about 1 KB: worth doing when memory per node becomes the
+limit (a 1M-node scene), not before.
 
 ### Class mapper
 

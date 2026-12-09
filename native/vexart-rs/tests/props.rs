@@ -5,7 +5,7 @@ mod common;
 
 use common::{app, scene_root};
 use vexart_rs::style::*;
-use vexart_rs::{boxed, text, App, NodeId};
+use vexart_rs::{boxed, text, App, El, NodeId};
 
 fn first_child(app: &App, parent: NodeId) -> NodeId {
     app.tree().children(parent).next().expect("child")
@@ -341,4 +341,57 @@ fn test_release_pointer_ends_the_capture_before_the_button_goes_up() {
     }
     assert_eq!(drags.get(), 2, "the third move is no longer routed as a drag");
     app.feed(&common::sgr(0, 45, 10, false));
+}
+
+/// Every node rectangle of the scene, in tree order.
+fn rects(app: &App) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    let mut stack = vec![app.frame_root()];
+    while let Some(id) = stack.pop() {
+        out.push(app.tree().rect(id).expect("live"));
+        let kids: Vec<NodeId> = app.tree().children(id).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+#[test]
+fn test_incremental_rounding_matches_a_fresh_layout_after_every_change() {
+    use vexart_rs::reactive::{create_signal, Signal};
+    // Fractional widths make the rounding of the nodes after the changed one depend on the sum.
+    let widths = [33.3f32, 41.7, 12.2, 90.9, 25.5, 7.7];
+    let scene = move |w: [Box<dyn Fn() -> f32>; 6], t: [Box<dyn Fn() -> String>; 6]| {
+        let rows: Vec<El> = w
+            .into_iter()
+            .zip(t)
+            .map(|(w, t)| boxed().row().width(move || px(w())).height(px(40.0)).child(text(t)).child(boxed().column().child(text("tail")).child(boxed().height(px(3.4)))))
+            .collect();
+        boxed().column().width(px(300.0)).children(rows)
+    };
+    let sigs: std::rc::Rc<std::cell::RefCell<Option<([Signal<f32>; 6], [Signal<usize>; 6])>>> = Default::default();
+    let held = sigs.clone();
+    let mut inc = app(300, 300, move || {
+        let s: [Signal<f32>; 6] = std::array::from_fn(|i| create_signal(widths[i]));
+        let n: [Signal<usize>; 6] = std::array::from_fn(|i| create_signal(i + 1));
+        *held.borrow_mut() = Some((s, n));
+        scene(std::array::from_fn(|i| Box::new(move || s[i].get()) as _), std::array::from_fn(|i| Box::new(move || "ab ".repeat(n[i].get())) as _))
+    });
+    inc.frame().expect("frame");
+    let (s, n) = sigs.borrow().expect("signals");
+    let mut cur_w = widths;
+    let mut cur_n = [1usize, 2, 3, 4, 5, 6];
+    let steps: [(usize, f32, usize); 8] = [(2, 55.3, 3), (0, 10.1, 9), (5, 80.8, 1), (3, 3.3, 2), (1, 41.7, 7), (4, 120.4, 4), (2, 12.2, 3), (0, 33.3, 1)];
+    for (i, w, k) in steps {
+        s[i].set(w);
+        n[i].set(k);
+        cur_w[i] = w;
+        cur_n[i] = k;
+        inc.frame().expect("frame");
+        let (cw, cn) = (cur_w, cur_n);
+        let mut fresh = app(300, 300, move || {
+            scene(std::array::from_fn(|i| Box::new(move || cw[i]) as _), std::array::from_fn(|i| Box::new(move || "ab ".repeat(cn[i])) as _))
+        });
+        fresh.frame().expect("frame");
+        assert_eq!(rects(&inc), rects(&fresh), "after changing row {i}");
+    }
 }

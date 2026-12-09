@@ -235,5 +235,5 @@ Added over the TS router: redirects and guards.
 * Remaining layout and paint differences against the TypeScript render are listed with the scene
   table in the README (overflowing rows shrink text differently: Flexily shrinks to zero, taffy to
   min-content).
-* A layout tree owned by this crate (taffy's traits on `Tree`), see the README's memory section.
+* A layout tree owned by this crate (taffy's traits on `Tree`): evaluated and not done, see the README's "Layout tree ownership" (rounding was made incremental instead).
 * One `App` per thread: the hooks and the theme are thread-local signals tied to the first app.
