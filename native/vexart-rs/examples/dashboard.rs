@@ -299,7 +299,7 @@ fn main() {
             height,
             transport: if transport == "direct" { TransportMode::Direct } else { TransportMode::Shm },
             presentation: if stdout_mode { Presentation::Stdout } else { Presentation::Discard },
-            // VEXART_PARTIAL_EMIT=1|force turns partial emission on (see the README).
+            // Partial emission follows VEXART_PARTIAL_EMIT: on by default, 0|false|off opt out, force skips the probe.
             ..AppConfig::from_env()
         },
         || match scene.as_str() {

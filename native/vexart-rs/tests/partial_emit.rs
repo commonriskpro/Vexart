@@ -401,6 +401,71 @@ fn test_partial_emission_is_off_by_default_and_frames_are_drawn_on_the_presented
     assert_eq!(times.damaged_px, 0);
 }
 
+/// Frames whose damage is past the policy's threshold are painted straight onto the presented
+/// target (no scene target, no recomposition), and the frame after one is a patch again, not a
+/// whole recomposition. Across every transition between the two paths the presented target is
+/// byte-identical to the mode off.
+#[test]
+fn test_whole_and_patched_frames_interleave_byte_identically() {
+    use vexart_rs::{boxed, px, rgba, text};
+    let (w, h) = (320u32, 200u32);
+    let run = |partial: bool| {
+        fresh(move || {
+            let cell = std::cell::Cell::new(None::<(Signal<u32>, Signal<u32>)>);
+            let mut app = App::new(config(w, h, partial), || {
+                let (wash, tick) = (create_signal(0u32), create_signal(0u32));
+                cell.set(Some((wash, tick)));
+                boxed()
+                    .column()
+                    .width(px(w as f32))
+                    .height(px(h as f32))
+                    .bg(move || rgba(0x102030ff + wash.get() * 0x01010100))
+                    .padding(8.0)
+                    .child(boxed().width(px(90.0)).height(px(24.0)).bg(move || rgba(0xaa5500ff ^ (tick.get() * 0x00030100))).child(text(move || format!("n {}", tick.get())).size(14.0)))
+            })
+            .expect("adapter");
+            let (wash, tick) = cell.get().unwrap();
+            let mut run = Run::default();
+            run.step(&mut app);
+            // Small, small, whole-screen, small, small, whole, whole, small, whole, small.
+            for (i, big) in [false, false, true, false, false, true, true, false, true, false].into_iter().enumerate() {
+                app.in_root(|| if big { wash.set(i as u32 + 1) } else { tick.set(i as u32 + 1) });
+                run.step(&mut app);
+            }
+            run
+        })
+    };
+    let (full, part) = (run(false), run(true));
+    assert_same("interleave", w, &full, &part);
+    use Recomposed::{Damaged as D, Full as F};
+    let expected: Vec<_> = [F, D, D, F, D, D, F, F, D, F, D].into_iter().map(Some).collect();
+    assert_eq!(part.kinds, expected, "damaged: {:?}", part.damaged);
+}
+
+/// The environment decides for `AppConfig::from_env`: on by default behind the probe, `force`
+/// without it, `0|false|off` opt out. `AppConfig::default()` never reads it. (The one test of
+/// this binary that touches the environment.)
+#[test]
+fn test_from_env_turns_partial_emission_on_by_default() {
+    let read = |value: Option<&str>| {
+        match value {
+            Some(value) => std::env::set_var("VEXART_PARTIAL_EMIT", value),
+            None => std::env::remove_var("VEXART_PARTIAL_EMIT"),
+        }
+        (AppConfig::default().partial_emit, AppConfig::from_env().partial_emit)
+    };
+    let (default, unset) = read(None);
+    assert!(default.is_none(), "the pure default stays off");
+    assert_eq!(unset, Some(PartialEmit::default()), "unset: on, behind the probe");
+    assert_eq!(read(Some("1")).1, Some(PartialEmit::default()));
+    assert_eq!(read(Some("force")).1.map(|p| p.probe), Some(false));
+    for off in ["0", "false", "off"] {
+        let (default, opted_out) = read(Some(off));
+        assert!(default.is_none() && opted_out.is_none(), "{off}");
+    }
+    std::env::remove_var("VEXART_PARTIAL_EMIT");
+}
+
 #[test]
 fn test_a_frame_that_repaints_the_same_pixels_recomposes_nothing() {
     use vexart_rs::{boxed, px, rgba};
