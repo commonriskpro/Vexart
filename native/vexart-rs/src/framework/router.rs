@@ -104,6 +104,8 @@ pub struct Route {
     load: Option<Loader>,
 }
 
+type LoadFn<T> = Arc<dyn Fn(&Params) -> Result<T, String> + Send + Sync>;
+type Ready<T> = Rc<dyn Fn(RouteProps, Rc<T>) -> El>;
 type ErrorView = Rc<dyn Fn(RouteProps, &crate::error::ErrorInfo, crate::error::Retry) -> El>;
 /// A loader waiting for the route's loading view, to become the route's view.
 type Loader = Box<dyn FnOnce(Option<View>) -> View>;
@@ -258,8 +260,8 @@ fn compile_segs(pattern: &str) -> Vec<(Seg, String)> {
 
 /// The view of a loader route: the loading view until the worker thread answers, then `ready`.
 fn loaded_view<T: Send + 'static>(
-    loader: Arc<dyn Fn(&Params) -> Result<T, String> + Send + Sync>,
-    ready: Rc<dyn Fn(RouteProps, Rc<T>) -> El>,
+    loader: LoadFn<T>,
+    ready: Ready<T>,
     loading: Option<View>,
 ) -> View {
     Rc::new(move |props: RouteProps| {

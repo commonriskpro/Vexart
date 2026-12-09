@@ -502,13 +502,13 @@ impl El {
     }
 
     /// Whitespace handling: wrap at spaces (default), never wrap (`NoWrap`, also `PRE`) or wrap
-    /// keeping runs of spaces (`PreWrap`). See [`WhiteSpace`](crate::style::WhiteSpace).
+    /// keeping runs of spaces (`PreWrap`). See [`WhiteSpace`].
     pub fn white_space(self, v: impl IntoReactive<crate::style::WhiteSpace>) -> Self {
         self.prop(v, |e, v| e.tstyle.white_space = v, Change::TextWhiteSpace)
     }
 
     /// Where wrapping text may break inside a word: `Normal` (only a too-long word is broken),
-    /// `KeepAll` (never) or `BreakAll` (anywhere). See [`WordBreak`](crate::style::WordBreak).
+    /// `KeepAll` (never) or `BreakAll` (anywhere). See [`WordBreak`].
     pub fn word_break(self, v: impl IntoReactive<crate::style::WordBreak>) -> Self {
         self.prop(v, |e, v| e.tstyle.word_break = v, Change::TextWordBreak)
     }

@@ -258,7 +258,7 @@ const FP_POP: u64 = 1_003;
 
 impl PaintScratch {
     /// Turn damage tracking on or off. While on, every [`build`](Self::build) records the
-    /// footprint of what it draws and [`damage`](Self::damage) compares it with the previous
+    /// footprint of what it draws and `damage` compares it with the previous
     /// build's.
     pub fn set_tracking(&mut self, on: bool) {
         if self.tracking != on {
