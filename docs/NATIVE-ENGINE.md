@@ -1,6 +1,10 @@
-# Native WGPU Boundary, Pipelines & Transport Architecture
+# Native Engine: WGPU Pipelines, Compositing & Kitty Transport
 
-The native runtime is two crates: `native/vexart-core` (the engine, a Rust library with a deliberately small public API) and `native/libvexart` (only the C ABI over it). They compile to a single C dynamic library (`libvexart.dylib` on macOS, `libvexart.so` on Linux, and `vexart.dll` on Windows). It is driven by WGPU 29.0.1, exposing low-level GPU rendering, compositing, MSDF vector typography, GPU resource budgeting, and high-performance Kitty protocol presentation over `bun:ffi`.
+> Trimmed after DEC-017: the C ABI (`libvexart`, 50 `vexart_*` exports), the `bun:ffi` bridge and the
+> TypeScript frontend were removed; their sections are gone (they are in git history at `0b1c4cc`, file
+> `docs/packages/native-wgpu-boundary.md`). What remains describes the engine crate `native/vexart-core`.
+
+The engine is `native/vexart-core`, a Rust library with a deliberately small public API, driven by WGPU 29: low-level GPU rendering, compositing, MSDF vector typography, GPU resource budgeting and Kitty graphics presentation. Its frontend is `native/vexart-rs`, which calls it in process.
 
 ---
 
@@ -9,50 +13,25 @@ The native runtime is two crates: `native/vexart-core` (the engine, a Rust libra
 Vexart operates entirely headlessly—it does not create a native OS window or display surface. All GPU operations render into offscreen `wgpu::Texture` targets formatted as `Rgba8Unorm`.
 
 ### 1.1 Owned `Context`
-All native state belongs to one `vexart_core::Context` (`native/vexart-core/src/context/`): the `PaintContext` (WGPU device, pipelines, targets, images, texture pool), the font system and MSDF atlas, and the Kitty/SHM transport (mode, frame caches, zlib workers, SHM segments, output writer). Its safe methods return `Result<T, vexart_core::Error>` (a typed enum with real messages; the numeric C codes exist only in `libvexart/src/ffi/status.rs`), handles are `Copy` newtypes with private fields (`TargetId`, `ImageId`, `ShmHandle`, `FontHandle`; `from_raw`/`raw` are `#[doc(hidden)]` for the C boundary), and there are no raw pointers, C flag words or packed arrays in the public API.
+All native state belongs to one `vexart_core::Context` (`native/vexart-core/src/context/`): the `PaintContext` (WGPU device, pipelines, targets, images, texture pool), the font system and MSDF atlas, and the Kitty/SHM transport (mode, frame caches, zlib workers, SHM segments, output writer). Its safe methods return `Result<T, vexart_core::Error>` (a typed enum with real messages), handles are `Copy` newtypes with private fields (`TargetId`, `ImageId`, `ShmHandle`, `FontHandle`), and there are no raw pointers, flag words or packed arrays in the public API.
 
-`Context::new(ContextConfig { budget_bytes, transport: TransportMode, output: Output::{Stdout, Writer, Discard}, gpu: Gpu::{Eager, Lazy} })` builds one. `Gpu::Lazy` creates the device on the first GPU method (the C ABI uses it); `Gpu::Eager` fails in `new` when there is no adapter. `Context::render_to_rgba` renders a `CommandBuffer` on a throwaway target and returns pixels, for tests and offline rendering.
+`Context::new(ContextConfig { budget_bytes, transport: TransportMode, output: Output::{Stdout, Writer, Discard}, gpu: Gpu::{Eager, Lazy} })` builds one. `Gpu::Lazy` creates the device on the first GPU method ; `Gpu::Eager` fails in `new` when there is no adapter. `Context::render_to_rgba` renders a `CommandBuffer` on a throwaway target and returns pixels, for tests and offline rendering.
 
-**Painting.** A frontend builds a `CommandBuffer` with typed pushes (`push_shape_rect`, `push_glow`, `push_gradient`, `push_shadow`, `push_scissor`; semantic types `Color`, `Rect`, `Radii`, `Gradient`...). Consecutive pushes of one kind coalesce into one batch, like the TypeScript `GeometryStream`, and `Context::submit(target, &CommandBuffer)` draws it. The wire format is only a codec at the edge: `CommandBuffer::decode` reads TypeScript bytes (`Context::dispatch` is decode into a context-owned scratch buffer plus submit, with the same rejection, skip and truncation rules), and `encode_wire` writes them. The `#[repr(C)]` instance structs are crate-private. `wire::KINDS` is the single kind/stride table; `native/vexart-core/wire/wire-layout.json` and `golden-vectors.json` are generated and compared by Rust tests (`cargo test -p vexart-core wire::layout_tests`, regenerate with `VEXART_UPDATE_WIRE=1`) and checked from the TypeScript side by `packages/engine/src/ffi/wire-layout.test.ts`.
+**Painting.** A frontend builds a `CommandBuffer` with typed pushes (`push_shape_rect`, `push_glow`, `push_gradient`, `push_shadow`, `push_scissor`; semantic types `Color`, `Rect`, `Radii`, `Gradient`...). Consecutive pushes of one kind coalesce into one batch, and `Context::submit(target, &CommandBuffer)` draws it. The packed wire format is a codec at the edge, kept after DEC-017 although the TypeScript encoder that produced it is gone (whether to keep it is an open owner decision): `CommandBuffer::decode` reads packed bytes (`Context::dispatch` is decode into a context-owned scratch buffer plus submit, with the same rejection, skip and truncation rules), and `encode_wire` writes them. The `#[repr(C)]` instance structs are crate-private. `wire::KINDS` is the single kind/stride table; `native/vexart-core/wire/wire-layout.json` and `golden-vectors.json` are generated and compared by Rust tests (`cargo test -p vexart-core wire::layout_tests`, regenerate with `VEXART_UPDATE_WIRE=1`).
 
-**Compositing and text.** Typed parameters replace float/word arrays: `LoadMode::{Load, Clear(Color)}`, `BackdropFilter` (NaN means absent, as TypeScript sends it), `RoundedMask { radii: Radii, region: Option<Rect> }`, `ClippedRegion`, `ImageQuad` and `LayerQuad` (same `repr(C)` layout as the 48- and 56-byte wire records, so `composite_layers` views the caller's bytes without copying; the shim copies only when they are misaligned), `TextRun` with `render_text_batch(&[TextRun])` (the VXTX bytes decode into the same runs via `decode_text_batch`), `TransportMode`, `ShmMode`. Presentation methods return `NativePresentationStats` by value.
+**Compositing and text.** Typed parameters replace float/word arrays: `LoadMode::{Load, Clear(Color)}`, `BackdropFilter` (NaN means absent), `RoundedMask { radii: Radii, region: Option<Rect> }`, `ClippedRegion`, `ImageQuad` and `LayerQuad` (same `repr(C)` layout as the 48- and 56-byte wire records, so `composite_layers` views the caller's bytes without copying), `TextRun` with `render_text_batch(&[TextRun])` (packed VXTX bytes decode into the same runs via `decode_text_batch`), `TransportMode`, `ShmMode`. Presentation methods return `NativePresentationStats` by value.
 
-`Context` has two consumers: the C ABI below (for the TypeScript engine) and, in-process with no FFI, the experimental pure-Rust frontend `native/vexart-rs` (DEC-016, proposed; see [decision](../decisions/DEC-016-pure-rust-frontend.md)).
+`Context::reset` keeps the context object but releases the GPU, SHM segments and zlib workers.
 
-The C ABI is a thin layer over it: each `vexart_*` export parses its arguments, locks the single global `Mutex<Option<Context>>` in `ffi/mod.rs`, calls one `Context` method, and maps `Error` to the existing `i32` code and last-error message (`ffi/status.rs`, with tests pinning every code). The shim also owns the word-to-type conversions: layout flag words, transport mode words, the `load_mode == 0` clear rule, mask mode words and the packed float arrays. Create/destroy keep the `CONTEXT_REF_COUNT` semantics; destroying the last reference calls `Context::reset`, which keeps the context object but releases the GPU, SHM segments and zlib workers.
+Still process-wide, by nature: the SHM name counters and orphan reaper, the text-run atlas id counter, and the weak registry that lets the `atexit`/panic hook unlink SHM segments without taking a context lock.
 
-Still process-wide, by nature: the FFI last-error thread-local, `CONTEXT_REF_COUNT` and the global `Context`, the SHM name counters and orphan reaper, the text-run atlas id counter, and the weak registry that lets the `atexit`/panic hook unlink SHM segments without taking the context lock.
-
-Teardown order (`Context` drop, also run by `reset`): paint context (warm-up thread joined first, then targets/images/pipelines, device last), atlas, then transport (SHM segments unlinked, frame caches cleared, zlib workers joined). Lock order: global context lock, then the per-context SHM mutex, then the pipeline `OnceLock`; the warm-up thread takes none of the first two.
+Teardown order (`Context` drop, also run by `reset`): paint context (warm-up thread joined first, then targets/images/pipelines, device last), atlas, then transport (SHM segments unlinked, frame caches cleared, zlib workers joined). `Context` methods take `&mut self`, so there is no interior locking; the only lock beneath a `Context` is the SHM state mutex, then the pipeline `OnceLock`, and the warm-up thread takes neither of the first two.
 
 ### 1.2 Poison-Resistant Mutex Recovery (`lock_or_recover`)
 If an operation encounters an internal panic while holding a lock, standard Rust mutexes poison their state, normally causing subsequent calls to crash. Vexart recovers automatically:
 ```rust
 pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-```
-
-### 1.3 Panic Guard (`ffi_guard!`) & Error Thread-Local
-Rust unwinding across `extern "C"` triggers undefined behavior in C ABI runtimes. Every FFI entry point is wrapped in `ffi_guard!`:
-```rust
-macro_rules! ffi_guard {
-    ($body:block) => {{
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || $body)) {
-            Ok(code) => code,
-            Err(payload) => {
-                let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
-                    (*s).to_string()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "unknown panic payload".to_string()
-                };
-                $crate::ffi::error::set_last_error(format!("panic: {msg}"));
-                $crate::ffi::panic::ERR_PANIC
-            }
-        }
-    }};
 }
 ```
 
@@ -87,13 +66,13 @@ Vexart implements exactly 21 GPU pipeline command kinds indexed in `native/vexar
 | **20** | `shadow` | `shadow.wgsl` | **80B** (`BridgeShadowInstance`) | Analytic Gaussian drop and inset shadows |
 
 > **Prohibition Invariant (`cmd_kind` 9 & 10)**:
-> In `paint::dispatch` (`native/vexart-core/src/paint/mod.rs`), `cmd_kind` 9 (`image`) and 10 (`image_transform`) are **strictly prohibited** in the direct render graph buffer. If encountered, dispatch immediately aborts with an error. Image layers are managed exclusively through native compositing operations (`vexart_composite_render_image_layer` and `vexart_composite_render_image_transform_layer`) to preserve correct z-ordering and target lifecycle.
+> In `paint::dispatch` (`native/vexart-core/src/paint/mod.rs`), `cmd_kind` 9 (`image`) and 10 (`image_transform`) are **strictly prohibited** in the direct render graph buffer. If encountered, dispatch immediately aborts with an error. Image layers are managed exclusively through the compositing operations (`Context::composite_*` image layer methods) to preserve correct z-ordering and target lifecycle.
 
 ---
 
 ## 3. Wire Format & Binary Command Protocol
 
-Commands are transferred from TypeScript to Rust via a contiguous packed memory buffer passed by pointer (`buf_ptr: *const u8`, `buf_len: u32`).
+Packed command buffers are a contiguous byte buffer (`CommandBuffer::encode_wire` writes it, `CommandBuffer::decode` reads it).
 
 ### 3.1 16-Byte Wire Header
 Every command buffer begins with a 16-byte fixed header:
@@ -167,107 +146,6 @@ To prevent high-water mark bloat from permanently hoarding VRAM:
 
 ---
 
-## 5. Complete C FFI Export Signatures (Exactly 50 Functions)
-
-Native C API exports are declared `#[no_mangle] pub extern "C"` or `#[no_mangle] pub unsafe extern "C"`. There are exactly 50 functions exported across all native subsystems:
-
-### 5.1 Library Version & Lifecycle (3 Functions)
-```rust
-pub extern "C" fn vexart_version() -> u32
-pub unsafe extern "C" fn vexart_context_create(opts_ptr: *const u8, opts_len: u32, out_ctx: *mut u64) -> i32
-pub extern "C" fn vexart_context_destroy(ctx: u64) -> i32
-```
-
-### 5.2 Paint & Command Dispatch (3 Functions)
-```rust
-pub unsafe extern "C" fn vexart_paint_dispatch(ctx: u64, target: u64, buf_ptr: *const u8, buf_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_paint_upload_image(ctx: u64, rgba_ptr: *const u8, rgba_len: u32, width: u32, height: u32, flags: u32, out_handle: *mut u64) -> i32
-pub extern "C" fn vexart_paint_remove_image(ctx: u64, image: u64) -> i32
-```
-
-### 5.3 Composite Targets & Operations (13 Functions)
-```rust
-pub unsafe extern "C" fn vexart_composite_target_create(ctx: u64, width: u32, height: u32, out_target: *mut u64) -> i32
-pub extern "C" fn vexart_composite_target_destroy(ctx: u64, target: u64) -> i32
-pub extern "C" fn vexart_composite_target_begin_layer(ctx: u64, target: u64, clear_color: u32, flags: u32) -> i32
-pub extern "C" fn vexart_composite_target_end_layer(ctx: u64, target: u64) -> i32
-pub extern "C" fn vexart_composite_target_set_scissor(ctx: u64, target: u64, x: u32, y: u32, w: u32, h: u32) -> i32
-pub extern "C" fn vexart_composite_target_reset_scissor(ctx: u64, target: u64) -> i32
-pub extern "C" fn vexart_composite_render_image_layer(ctx: u64, target: u64, image: u64, x: f32, y: f32, w: f32, h: f32, flags: u32, opacity_u32: u32) -> i32
-pub unsafe extern "C" fn vexart_composite_render_image_transform_layer(ctx: u64, target: u64, image: u64, matrix_ptr: *const f32, flags: u32) -> i32
-pub unsafe extern "C" fn vexart_composite_update_uniform(_ctx: u64, target: u64, source_target: u64, params_ptr: *const u8, clear_rgba: u32) -> i32
-pub unsafe extern "C" fn vexart_composite_copy_region_to_image(ctx: u64, target: u64, x: u32, y: u32, w: u32, h: u32, out_image: *mut u64) -> i32
-pub unsafe extern "C" fn vexart_composite_image_filter_backdrop(ctx: u64, target: u64, params_ptr: *const u8, params_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect(ctx: u64, target: u64, rect_ptr: *const f32, radii_ptr: *const f32) -> i32
-pub unsafe extern "C" fn vexart_composite_image_mask_rounded_rect_region(_ctx: u64, image: u64, rect_ptr: *const u8, out_image: *mut u64) -> i32
-```
-
-### 5.4 Composite Readback Operations (2 Functions)
-```rust
-pub unsafe extern "C" fn vexart_composite_readback_rgba(ctx: u64, target: u64, out_ptr: *mut u8, out_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_composite_readback_region_rgba(_ctx: u64, target: u64, rect_ptr: *const u8, dst: *mut u8, dst_cap: u32, stats_out: *mut FrameStats) -> i32
-```
-
-### 5.5 Text & MSDF Typography (4 Functions)
-```rust
-pub extern "C" fn vexart_font_init() -> i32
-pub unsafe extern "C" fn vexart_font_query(families_ptr: *const u8, families_len: u32, weight: u16, italic: u32, out_handle: *mut u64) -> i32
-pub unsafe extern "C" fn vexart_font_render_text(ctx: u64, target: u64, text_ptr: *const u8, text_len: u32, params_ptr: *const u8, params_len: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_font_measure(text_ptr: *const u8, text_len: u32, families_ptr: *const u8, families_len: u32, font_size: f32, weight: u16, italic: u32, out_w: *mut f32, out_h: *mut f32) -> i32
-```
-
-### 5.6 Kitty Presentation & Transport (13 Functions)
-```rust
-pub unsafe extern "C" fn vexart_kitty_emit_frame_with_stats(ctx: u64, target: u64, image_id: u32, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_owned(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_frame_shm_ring(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
-pub unsafe extern "C" fn vexart_kitty_delete_layer(ctx: u64, image_id: u32, stats_out: *mut u32) -> i32
-pub extern "C" fn vexart_kitty_set_transport(ctx: u64, mode: u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_shm_prepare(name_ptr: *const u8, name_len: u32, data_ptr: *const u8, data_len: u32, mode: u32, out_handle: *mut u64) -> i32
-pub extern "C" fn vexart_kitty_shm_release(handle: u64, unlink_flag: u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_frame(ctx: u64, target: u64, params_ptr: *const u8, params_len: u32, out_handle: *mut u64, stats_out: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_emit_placeholder_shm_ring(/* see native/libvexart/src/ffi/kitty.rs */) -> i32
-pub extern "C" fn vexart_kitty_shm_is_consumed(handle: u64) -> i32
-pub extern "C" fn vexart_kitty_shm_is_drained() -> i32
-pub extern "C" fn vexart_kitty_shm_cleanup_all() -> i32
-pub extern "C" fn vexart_kitty_delete_placeholder(ctx: u64, image_id: u32) -> i32
-```
-
-### 5.7 Native Retained Layer Registry (5 Functions)
-```rust
-pub unsafe extern "C" fn vexart_layer_upsert(ctx: u64, key_ptr: *const u8, key_len: u32, desc_ptr: *const u8, desc_len: u32, out_ptr: *mut u8) -> i32
-pub unsafe extern "C" fn vexart_layer_reuse(ctx: u64, layer_handle: u64, frame: u64, out_image_id: *mut u32) -> i32
-pub unsafe extern "C" fn vexart_layer_remove(ctx: u64, layer_handle: u64, out_image_id: *mut u32) -> i32
-pub extern "C" fn vexart_layer_clear(ctx: u64) -> i32
-pub unsafe extern "C" fn vexart_layer_present_dirty(ctx: u64, layer_handle: u64, frame: u64, out_image_id: *mut u32) -> i32
-```
-
-### 5.8 GPU Resource Manager & Image Assets (5 Functions)
-```rust
-pub unsafe extern "C" fn vexart_resource_get_stats(ctx: u64, buf_ptr: *mut u8, buf_len: u32, stats_out: *mut u32) -> i32
-pub extern "C" fn vexart_resource_set_budget(ctx: u64, budget_mb: u32) -> i32
-pub unsafe extern "C" fn vexart_image_asset_register(current_frame: u64, key_ptr: *const u8, key_len: u32, rgba_ptr: *const u8, rgba_len: u32, meta_ptr: *const u8, out_handle: *mut u64) -> i32
-pub extern "C" fn vexart_image_asset_touch(current_frame: u64, handle: u64) -> i32
-pub extern "C" fn vexart_image_asset_release(handle: u64) -> i32
-```
-
-### 5.9 Error Diagnostics (2 Functions)
-```rust
-pub extern "C" fn vexart_get_last_error_length() -> u32
-pub extern "C" fn vexart_copy_last_error(dst: *mut u8, cap: u32) -> u32
-```
-
-### 5.10 Partial Emission (4 Functions)
-```rust
-pub unsafe extern "C" fn vexart_composite_recompose(ctx: u64, target: u64, items: *const u8, count: u32, rects: *const u32, rect_count: u32, out_kind: *mut u32) -> i32
-pub extern "C" fn vexart_kitty_set_partial_emit(ctx: u64, flags: u32, max_rects: u32, max_area_percent: u32) -> i32
-pub unsafe extern "C" fn vexart_kitty_partial_observe_input(ctx: u64, bytes: *const u8, len: u32) -> i32
-pub extern "C" fn vexart_kitty_partial_status(ctx: u64) -> i32
-```
-See section 6.5. These are additive: the 51 exports above are unchanged.
-
----
-
 ## 6. Kitty Protocol Transports
 
 Vexart outputs graphics through four specialized transport channels:
@@ -288,6 +166,8 @@ Highest throughput transport on Linux/macOS:
 - **Panic Cleanup**: Registers a global emergency unwinding hook that invokes `cleanup_all()` on the ring buffer to unlink all active shared memory segments upon unexpected crashes.
 
 ### 6.3 Tmux Unicode Placeholder Transport & Double-Buffering
+> tmux is out of scope after DEC-017: the engine code below still exists in `vexart-core`, no frontend drives it and nothing tests it end to end.
+
 Enables full-resolution graphics inside tmux 3.4+:
 1. **DCS Passthrough**: Graphics control APCs are wrapped inside tmux device control strings: `\x1bPtmux;\x1b\x1b_G...;\x1b\x1b\\\x1b\\`.
 2. **Double-Buffering (`a=f` / `a=a`)**: Frame image buffers are preloaded with `a=f` (frame upload) and committed synchronously via placement actions (`a=a`), eliminating display flicker during redraws.
@@ -297,11 +177,10 @@ Enables full-resolution graphics inside tmux 3.4+:
 ### 6.5 Partial (dirty-region) emission — default on, probe-gated
 
 **Status.** On by default (owner decision, 2026-12-09) for everything that reads its configuration from the
-environment: the TypeScript engine (through `libvexart`, whose contexts are built from `ContextConfig::from_env()`),
-`AppConfig::from_env()` / `build_app` in the Rust frontend. It is used while the damaged area is at most 50 % of the
+environment: `ContextConfig::from_env()` and, in the Rust frontend, `AppConfig::from_env()` / `build_app`. It is used while the damaged area is at most 50 % of the
 target; above that the frame goes out whole. `VEXART_PARTIAL_EMIT=0` (`false`, `off`) opts out and the emission is then
 byte-identical to the whole-frame path described above. It was validated by the owner on Ghostty 1.4.0 (probe
-`a=f SUPPORTED`, visual check, the Rust showcase) and against a protocol stand-in (`scripts/terminal-standin.ts`). It has
+`a=f SUPPORTED`, visual check, the Rust showcase) and against the protocol stand-in of the `bench` example. It has
 NOT been tested on Kitty or WezTerm: what protects them is the runtime capability probe (no answer: whole frames, for
 the session) and the rejection fallback (an error reply to a patch: whole frames for the session, and the terminal's image is repaired by a whole frame). It is never armed inside tmux.
 
@@ -309,7 +188,7 @@ the session) and the rejection fallback (an error reply to a patch: whole frames
 > never displayed. A terminal can answer `OK` and still fail to repaint a *displayed* image after an
 > in-place edit, and the mode would then be armed with a frozen or stale screen. No program can see what
 > the terminal draws; only a person can. On a terminal that has not been looked at, run
-> `bun --conditions=browser scripts/partial-visual-check.tsx` there and compare it with `--mode=full`; if it misbehaves,
+> a Rust example there (see below) and compare it with `VEXART_PARTIAL_EMIT=0`; if it misbehaves,
 > `VEXART_PARTIAL_EMIT=0` is the way out.
 
 **What it does.** Instead of reading back and transmitting the whole final frame, the engine keeps the final
@@ -326,15 +205,13 @@ every edit batch is bracketed by synchronized updates (`CSI ? 2026 h/l`) where t
 without 2026 shows the rectangles in order, each internally consistent.
 
 **Enabling and opting out.** One parsing rule, applied by `PartialEmit::from_env` (Rust: `ContextConfig::from_env`,
-`AppConfig::from_env`, the framework's `build_app`) and by `partialEmitMode` in `packages/engine/src/ffi/partial-emit.ts`
-(the TypeScript shim): unset, empty, `1`, `true`, `on` (and any value not listed here), in any case, mean ON with the probe;
+`AppConfig::from_env`, the framework's `build_app`) : unset, empty, `1`, `true`, `on` (and any value not listed here), in any case, mean ON with the probe;
 `0`, `false`, `off` mean OFF; `force` means ON without the probe (only where edits are known to work).
 - `ContextConfig::default()` and `AppConfig::default()` are pure and leave the mode OFF, deliberately: they are what
   headless tests and embedders with an `Output::Writer`/`Output::Discard` sink use, which have no terminal to answer
   the probe and must not be sent probe bytes or change behaviour behind their backs. `from_env()` is what an
   application that presents to a real terminal calls. An embedder opts in with
   `ContextConfig { partial_emit: Some(PartialEmit::default()), .. }` or `Context::set_partial_emit`.
-- TypeScript: `setPartialEmit(ctx, { enabled })` from `packages/engine/src/ffi/partial-emit.ts` (internal) overrides the environment.
 - Tests and scripts that are about whole frames pin `VEXART_PARTIAL_EMIT=0` explicitly.
 - `VEXART_KITTY_ANIMATION=1` (the whole-frame animation path) is ignored while this mode is on; combine it with `VEXART_PARTIAL_EMIT=0`.
 - Not supported: a cell-coordinate mouse fallback. The engines use SGR-Pixel mouse reporting only (owner decision, 2026-12-09).
@@ -361,9 +238,7 @@ painted on a scene target and the retained final target is updated with `Context
 the mode off and declared with `Context::mark_composed`, so it costs what a whole frame costs, allocates no scene target, and the next
 frame can be a patch without an extra whole recomposition. The frontend forwards terminal input to `observe_terminal_input`. A frame
 whose footprints did not change draws and sends nothing. `native/vexart-rs/tests/partial_emit.rs` checks the retained target against a full
-repaint, including across transitions between the two paths. The TypeScript compositor has no scene target (the final target is composed
-from the retained layer targets either way), so a whole recomposition there is the same work as the ordinary path; it recomposes by damage only once
-the mode is armed.
+repaint, including across transitions between the two paths.
 
 **Automatic fallbacks (a full frame is sent, never a wrong image):** first frame; resize or a new target; image id
 change; no patch base after a failed or partial write; the terminal has not answered the capability probe;
@@ -376,23 +251,20 @@ are not lost.
 
 **Validation commands for a real terminal (Ghostty, Kitty, WezTerm):**
 ```bash
-bun --conditions=browser scripts/kitty-animation-probe.ts   # protocol probe
-bun --conditions=browser run scripts/frame-breakdown.tsx --consumer=auto --transport=shm --scenarios=dirty-region,text-heavy,dashboard-animated   # auto = the real terminal you run it in
-bun --conditions=browser scripts/partial-equivalence.tsx --transport=shm   # stand-in equivalence (no terminal needed)
-bun --conditions=browser scripts/partial-visual-check.tsx --mode=partial   # LOOK at it: moving box, counter, hover; legend says what correct/frozen/stale look like
-bun --conditions=browser scripts/partial-visual-check.tsx --mode=full      # the reference (VEXART_PARTIAL_EMIT=0)
-cargo run --release -p vexart-rs --example showcase                       # the Rust frontend, default mode
+cargo run --release -p vexart-rs --example showcase      # the Rust frontend, default mode
+cargo run --release -p vexart-rs --example interactive   # moving elements, hover
+VEXART_PARTIAL_EMIT=0 cargo run --release -p vexart-rs --example interactive   # the whole-frame reference
 ```
 Look for tearing, frozen output or stale rectangles while the scene animates, and compare against `VEXART_PARTIAL_EMIT=0`.
-The script prints the mode's status on exit. Run it directly in the terminal (not through tmux, which is never patched).
+Run it directly in the terminal (not through tmux, which is never patched).
 
 ---
 
 ## 7. Unified Resource Management & MSDF Atlas Engine
 
 ### 7.1 Unified `ResourceManager`
-Native GPU assets are monitored under a global memory cap in `native/libvexart/src/resource/mod.rs`:
-- **Default Budget**: **512 MB** (`DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024`), configurable via `vexart_resource_set_budget` (enforced minimum: 32 MB).
+Native GPU assets are monitored under a global memory cap in `native/vexart-core/src/context/mod.rs` (`ResourceStats`):
+- **Default Budget**: **512 MB** (`DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024`), configurable through `ContextConfig::budget_bytes` (enforced minimum: 32 MB, `MIN_BUDGET_BYTES`).
 - **Three Priority Tiers**:
   1. `Visible`: Touched in the active frame; strictly protected from eviction.
   2. `Recent`: Active within the last 5 seconds; candidate for eviction under heavy memory pressure.
