@@ -49,7 +49,7 @@ pub enum Op {
     /// Finish the surface and composite it into the previous one as the quad `corners`
     /// (top-left, top-right, bottom-right, bottom-left, in that surface's pixels), optionally
     /// rounded by `radius` and filtered first.
-    Pop { corners: [[f32; 2]; 4], radii: [f32; 4], filter: Option<BackdropFilter> },
+    Pop { corners: [[f32; 2]; 4], radii: [f32; 4], filter: Option<BackdropFilter>, opacity: f32 },
     /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
     Backdrop { x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter },
     /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
@@ -375,11 +375,18 @@ impl PaintScratch {
             // Culling is exact only without a transform (a transformed box can land elsewhere).
             return;
         }
-        // Self-effect surface: a transform or filter acts on the node and its whole subtree.
-        let effect = if transformed || filtered { self.begin_effect_surface(node, [x, y, w, h], visual) } else { None };
-        if effect.is_some() {
+        // A box with children and an opacity below one fades as a group (like CSS): its subtree is
+        // painted at full strength on a surface that is composited back at that opacity.
+        let grouped = style.opacity < 1.0 && !node.children.is_empty();
+        // Self-effect surface: a transform, filter or group opacity acts on the node and its subtree.
+        let mut effect = if transformed || filtered || grouped { self.begin_effect_surface(node, [x, y, w, h], visual) } else { None };
+        if let Some(e) = effect.as_mut() {
             let s = self.surface();
             self.clip = [s.org[0], s.org[1], s.org[0] + s.w, s.org[1] + s.h];
+            if grouped {
+                e.opacity = self.alpha;
+                self.alpha = 1.0;
+            }
         }
 
         if let Some(b) = style.backdrop {
@@ -495,14 +502,14 @@ impl PaintScratch {
         }
         self.push_op(Op::Push { w: sw as u32, h: sh as u32 }, parent_scissor, None);
         self.enter_surface([x0, y0], sw, sh);
-        Some(EffectSurface { corners, filter: node.style.filter })
+        Some(EffectSurface { corners, filter: node.style.filter, opacity: 1.0 })
     }
 
     fn end_effect_surface(&mut self, e: EffectSurface, outer_clip: [f32; 4]) {
         self.leave_surface();
         self.clip = outer_clip;
         let sc = self.scissor_of(outer_clip);
-        self.push_op(Op::Pop { corners: e.corners, radii: [0.0; 4], filter: e.filter }, sc, sc);
+        self.push_op(Op::Pop { corners: e.corners, radii: [0.0; 4], filter: e.filter, opacity: e.opacity }, sc, sc);
     }
 
     /// Open a surface for the content of a rounded clipping box (its own paint is already in the
@@ -531,7 +538,7 @@ impl PaintScratch {
         self.clip = window;
         let corners = child.map(|p| [p[0] - parent.org[0], p[1] - parent.org[1]]);
         let sc = self.scissor_of(window);
-        self.push_op(Op::Pop { corners, radii, filter: None }, sc, sc);
+        self.push_op(Op::Pop { corners, radii, filter: None, opacity: 1.0 }, sc, sc);
     }
 
     /// The picture of an image or canvas node, fitted into its box.
@@ -853,6 +860,8 @@ impl PaintScratch {
 struct EffectSurface {
     corners: [[f32; 2]; 4],
     filter: Option<BackdropFilter>,
+    /// Group opacity the surface is composited back with.
+    opacity: f32,
 }
 
 pub(crate) const SCROLLBAR_THICK: f32 = 3.0;

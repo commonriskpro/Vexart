@@ -328,6 +328,9 @@ impl Default for Tree {
     }
 }
 
+/// Text measurement callback: `(node, families, text, wrap width)` to `(width, height)`.
+pub type TextMeasure<'a> = dyn FnMut(&Node, &[String], &str, Option<f32>) -> (f32, f32) + 'a;
+
 impl Tree {
     pub fn new() -> Self {
         Self {
@@ -1198,7 +1201,7 @@ impl Tree {
     /// Recompute the truncated text of every `ellipsis` / `max_lines` text node whose width
     /// changed (after a layout pass). `measure(node, families, text, wrap)` is the `(width,
     /// height)` of `text` in the node's font on one line (`wrap` `None`) or wrapped at `wrap`.
-    pub fn resolve_ellipsis(&mut self, measure: &mut dyn FnMut(&Node, &[String], &str, Option<f32>) -> (f32, f32)) {
+    pub fn resolve_ellipsis(&mut self, measure: &mut TextMeasure) {
         let mut list = std::mem::take(&mut self.ellipsis);
         list.sort_unstable();
         list.dedup();

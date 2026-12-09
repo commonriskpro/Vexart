@@ -456,7 +456,7 @@ impl App {
                 run.scissor = None;
                 run.size = (w, h);
             }
-            Op::Pop { corners, radii, filter } => {
+            Op::Pop { corners, radii, filter, opacity } => {
                 let child = run.target;
                 self.core.end_layer(child)?;
                 let size = run.size;
@@ -471,7 +471,7 @@ impl App {
                 let uniform = radii.iter().all(|&r| r == radii[0]);
                 let quad = ImageQuad {
                     corners: [ndc(corners[0]), ndc(corners[1]), ndc(corners[3]), ndc(corners[2])],
-                    opacity: 1.0,
+                    opacity,
                     fit: [0.0; 2],
                     radius: if uniform { radii[0] } else { 0.0 },
                 };

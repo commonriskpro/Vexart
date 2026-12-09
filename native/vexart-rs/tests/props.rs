@@ -119,19 +119,13 @@ fn test_opacity_scales_alpha_of_the_whole_subtree() {
     let mut a = app(100, 100, || {
         boxed().width(px(100.0)).height(px(100.0)).opacity(0.5).bg(rgba(0xff0000ff)).child(boxed().width(px(40.0)).height(px(40.0)).bg(rgba(0x00ff00ff)))
     });
-    a.build_only();
-    let alphas: Vec<f32> = a
-        .paint()
-        .segments()
-        .iter()
-        .flat_map(|s| s.commands.commands())
-        .flat_map(|c| {
-            c.instances.chunks_exact(80).map(|i| f32::from_le_bytes([i[28], i[29], i[30], i[31]])).collect::<Vec<_>>()
-        })
-        .collect();
-    // fill_a is the 8th float of a shape instance.
-    assert_eq!(alphas.len(), 2);
-    assert!(alphas.iter().all(|&v| (v - 0.5).abs() < 0.01), "{alphas:?}");
+    // The subtree is a group: painted opaque on a surface, composited back at half strength, so
+    // the child shows 50% green (not green over a 50% red parent).
+    let px = a.render_rgba().unwrap();
+    let at = |x: usize, y: usize| &px[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4];
+    let (child, parent) = (at(20, 20), at(80, 80));
+    assert!(child[0] < 8 && (child[1] as i32 - 128).abs() <= 4, "child {child:?}");
+    assert!(parent[1] < 8 && (parent[0] as i32 - 128).abs() <= 4, "parent {parent:?}");
 }
 
 mod grid {
