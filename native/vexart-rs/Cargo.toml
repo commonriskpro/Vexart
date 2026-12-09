@@ -133,3 +133,8 @@ required-features = ["styled", "framework"]
 name = "classbench"
 path = "examples/classbench.rs"
 required-features = ["framework"]
+
+[[test]]
+name = "fonts"
+path = "tests/fonts.rs"
+required-features = ["headless"]

@@ -295,6 +295,9 @@ impl App {
             let (n, ran) = self.update();
             return (applied + n, ran);
         }
+        if crate::fonts::take_clear() {
+            self.tree.reset_text_measures();
+        }
         self.fix_stale_interaction();
         self.pump_media();
         let core = &mut self.core;

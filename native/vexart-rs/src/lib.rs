@@ -34,6 +34,7 @@ pub mod debug;
 pub mod dynamic;
 pub mod events;
 pub mod extmarks;
+pub mod fonts;
 pub mod hooks;
 pub mod host;
 pub mod grid;

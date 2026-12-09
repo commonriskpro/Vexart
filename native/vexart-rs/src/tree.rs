@@ -750,6 +750,19 @@ impl Tree {
         }
     }
 
+    /// Forget every cached text measurement and lay out again (`clearTextCache`).
+    pub(crate) fn reset_text_measures(&mut self) {
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].alive || self.nodes[i].kind != Kind::Text {
+                continue;
+            }
+            self.nodes[i].tcache = TextCache::EMPTY;
+            let taffy = self.nodes[i].taffy;
+            self.taffy.mark_dirty(taffy).expect("taffy mark_dirty");
+            self.mark(i as u32, DIRTY_LAYOUT | DIRTY_PAINT);
+        }
+    }
+
     /// Repaint the next frame even if no node changed.
     pub fn mark_all_paint(&mut self) {
         self.paint_dirty = true;

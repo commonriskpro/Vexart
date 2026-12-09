@@ -170,13 +170,13 @@ API is one call, not a tree of JSX parts.
 | debugStatsLine | `debug::stats_line` | done |
 | getImageCacheStats | `App::image_cache_stats` | done |
 | CanvasContext | `media::Pixmap` | partial: rect, circle, line, blend; missing bezier, polygon, gradients, glow, nebula, starfield, text, image commands |
-| clearFontRegistry | none | missing: the native engine has no font registration API (system fonts only); needs a `vexart-core` change |
-| clearTextCache | none | missing: same reason |
-| getFont | `Context::query_font` (core) | partial: not re-exported |
+| clearFontRegistry | `fonts::clear_font_registry` | done (in TypeScript the registry is a frontend table of descriptors too; the engine only resolves system fonts by family name, so no native API was needed) |
+| clearTextCache | `fonts::clear_text_cache` | done (drops every node's cached text measure; the next frame lays text out again) |
+| getFont | `fonts::get_font` | done |
 | measureText | `App::measure_text` | done |
 | measureTextWidth | `App::measure_text` (`.0`) | done |
-| registerFont | none | missing: see clearFontRegistry |
-| unregisterFont | none | missing: see clearFontRegistry |
+| registerFont | `fonts::register_font` + `El::font_id` | done (`font_id` copies the descriptor when the element is built; pass a closure to follow a signal) |
+| unregisterFont | `fonts::unregister_font` | done |
 | createParticleSystem | none | missing: particles are a TS canvas helper; a particle emitter needs the canvas commands above |
 | ExtmarkManager | `extmarks::ExtmarkManager` | done |
 | ErrorBoundary | none | missing: Rust has no exceptions; a failing builder panics (the terminal is restored by the panic hook) |
