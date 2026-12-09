@@ -16,7 +16,7 @@
 //! 2. **Panics (only where unwinding is enabled).** Rust has no exceptions: a panic is contained
 //!    by `catch_unwind`, which only works when the program is built with `panic = "unwind"`
 //!    (the default). **The workspace this crate lives in sets `panic = "abort"` for `--release`**
-//!    (the `libvexart` C ABI needs it), and under `abort` a panic ends the process before any
+//!    (set for the `libvexart` C ABI, removed in DEC-017, whose callers cannot survive unwinding; the reason is gone and the setting is unchanged), and under `abort` a panic ends the process before any
 //!    catch can run. [`CAN_CONTAIN_PANICS`] reports which one you got; an application that
 //!    depends on `vexart-rs` from its own workspace chooses its own profile and gets unwinding
 //!    unless it opts into `abort`. With `abort` the boundary still handles every `Result`

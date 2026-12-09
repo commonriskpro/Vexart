@@ -209,7 +209,7 @@ impl ShmLease {
 }
 
 impl Transport {
-    /// A transport writing to stdout (the FFI default).
+    /// A transport writing to stdout (the default).
     pub(crate) fn new() -> Self {
         Self::with_writer(stdout_sink())
     }
@@ -289,7 +289,7 @@ impl Transport {
     /// Emit a complete frame with native stats output.
     ///
     /// Populates `stats` whenever the readback itself succeeded, even when the write
-    /// failed, exactly as the C ABI always did.
+    /// failed.
     pub(crate) fn emit_frame_with_stats(
         &mut self,
         pctx: &mut PaintContext,
@@ -583,8 +583,7 @@ impl Transport {
         }
     }
 
-    /// Emit a region patch (Kitty animation frame protocol `a=f`). Not reachable from a C
-    /// export; kept and covered by tests as the region-update building block.
+    /// Emit a region patch (Kitty animation frame protocol `a=f`). Not reachable from the public API; kept and covered by tests as the region-update building block.
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn emit_region_rgba_with_stats(
         &mut self,

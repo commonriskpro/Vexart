@@ -88,6 +88,7 @@ impl ReadbackPath {
 ///
 /// # Safety
 /// `dst` must be valid for `dst_cap` bytes.
+#[cfg(test)]
 pub(crate) fn readback_full(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

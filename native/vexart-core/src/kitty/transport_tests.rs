@@ -517,7 +517,7 @@ fn test_shm_owned_transfer_never_skips_and_invalidates_digest() {
 
 // ── NativePresentationStats struct tests (task 1.3) ────────────────────
 
-/// Stats struct must be exactly 96 bytes for stable FFI across versions.
+/// Stats struct must be exactly 96 bytes for a stable layout across versions.
 /// Layout: v1 64 bytes + phase-10 4×u64 native transfer metrics.
 #[test]
 fn test_native_presentation_stats_size() {

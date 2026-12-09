@@ -1,6 +1,6 @@
 // native/vexart-core/src/paint/ts_oracle.rs
-// Test-only transliteration of the TypeScript packer (`gpu-pack.ts` and the
-// `GeometryStream` in `gpu-composite-ops.ts`): byte offsets, f64 arithmetic rounded to
+// Test-only transliteration of the retired TypeScript packer (its `gpu-pack.ts` and
+// `GeometryStream`, last in commit 0b1c4cc): byte offsets, f64 arithmetic rounded to
 // f32 on write, the same has_fill/has_stroke rules, the same run coalescing. It shares no
 // code with `shapes.rs`, so a test that compares the two checks the typed path against the
 // format the TypeScript engine really emits.

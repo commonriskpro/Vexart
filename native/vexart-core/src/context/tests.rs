@@ -220,7 +220,7 @@ fn test_contexts_own_separate_shm_rings() {
     assert!(!segment_exists(&second_name));
 }
 
-// ─── State the C ABI cannot observe ──────────────────────────────────────────
+// ─── State the public API cannot observe ──────────────────────────────────────────
 // Each test drives the safe API and then inspects the paint context's tables directly.
 
 #[test]

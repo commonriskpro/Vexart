@@ -1,5 +1,4 @@
-// Typed parameters of the compositing operations. Plain Rust values: the C ABI packs the
-// same fields into float/word arrays and the shim converts at its boundary.
+// Typed parameters of the compositing operations. Plain Rust values.
 
 use crate::composite::damage::PixelRect;
 use crate::context::TargetId;
@@ -120,7 +119,7 @@ pub struct ImageQuad {
 
 /// One source target and the quad it is drawn with, for `Context::composite_layers`.
 ///
-/// Same `repr(C)` layout as the 56-byte batch item the C ABI exchanges.
+/// `repr(C)`, 56 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct LayerQuad {

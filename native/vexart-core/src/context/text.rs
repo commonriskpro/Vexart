@@ -249,23 +249,6 @@ impl Context {
         self.text.fonts()
     }
 
-    /// The cached outcome of a fallback-face lookup for exactly this (codepoint, weight,
-    /// italic): `None` if that request was never made, `Some(None)` for a negative entry,
-    /// `Some(Some(id))` for the face it resolved (an opaque, comparable identifier).
-    /// Lets the FFI tests observe which style a call asked for without depending on the
-    /// installed fonts. Test support only; not API.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn cached_fallback_face(
-        &mut self,
-        codepoint: char,
-        weight: u16,
-        italic: bool,
-    ) -> Option<Option<String>> {
-        let entry = self.text.fonts().fallback_entry(codepoint, weight, italic)?;
-        Some(entry.map(|face| format!("{face:?}")))
-    }
-
     /// Number of font faces on this system (scans the system fonts on first use).
     pub fn font_count(&mut self) -> usize {
         self.text.fonts().face_count()

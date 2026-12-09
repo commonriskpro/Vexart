@@ -1,5 +1,9 @@
 # TypeScript surface vs `vexart-rs`
 
+> **Historical checklist.** The TypeScript frontend was removed (DEC-017, last commit with it: `0b1c4cc`), so this
+> file compares `vexart-rs` against an API that no longer exists in the tree. It is kept as a record of which
+> features the Rust frontend covers; the package paths named below are in git history, not on disk.
+
 Every *value* export (functions, classes, constants) of `@vexart/headless` `public.ts`,
 `@vexart/styled` `public.ts`, `@vexart/engine` `public.ts` and `@vexart/app` `public.ts`, with its
 Rust equivalent. Type-only exports are not listed one by one: each maps to the Rust type of the
@@ -256,7 +260,7 @@ the like) have no Rust counterpart: functions returning `El` replace them.
   `RouterProvider`, `Page`, the theme-token resolver hooks): the language already provides them.
 * `useInteractionLayer` (see its row).
 * Cross-pixel parity with the TypeScript render is not a goal (DEC-016): `scene_parity` owns Rust
-  snapshots; the TypeScript goldens remain an optional cross-check.
+  snapshots (the TypeScript goldens were removed with the TypeScript frontend).
 
 ## Open work
 

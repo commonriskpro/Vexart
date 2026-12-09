@@ -1,5 +1,5 @@
 // native/vexart-core/src/types.rs
-// `#[repr(C)]` stat records the C ABI hands to callers (layout is part of the contract).
+// `#[repr(C)]` stat records returned to callers (the layout is fixed and versioned).
 
 /// Per-frame GPU statistics returned by paint and composite calls.
 #[repr(C)]
@@ -18,7 +18,7 @@ pub struct FrameStats {
 /// Native presentation statistics — filled by `vexart_kitty_emit_frame_with_stats`
 /// and related native presentation exports.
 ///
-/// Versioned struct for FFI stability. Total size: 96 bytes.
+/// Versioned `repr(C)` struct. Total size: 96 bytes.
 /// Phase 2b: version=1, mode/transport are u32 enum values.
 /// Phase 10: version=2 adds native compression/SHM payload breakdown.
 ///

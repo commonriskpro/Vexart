@@ -1,57 +1,34 @@
 name: CI
 
+# GitHub Actions is currently disabled for this repository; this file is ready for when it is enabled.
+# There is no release automation (DEC-017).
+
 on:
   push:
     branches: ["main"]
+  pull_request:
 
 jobs:
-  typecheck:
-    name: TypeScript & Architecture
-    runs-on: ubuntu-latest
+  rust:
+    name: Test and lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+      # rust-toolchain.toml pins the toolchain; rustup installs it on first use.
+      - name: Show toolchain
+        run: rustup show
 
-      - name: Install JS deps
-        run: bun install --frozen-lockfile
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
 
-      - name: TypeScript Typecheck
-        run: bun run typecheck
+      - name: Test
+        run: cargo test --workspace
 
-      - name: Verify Generated Types & API Freshness
-        run: bun run types:check
-
-      - name: Architectural Boundaries Lint
-        run: bun run lint:boundaries
-
-  dist-smoke:
-    name: Distribution Bundle & Dual Barrel Smoke
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install JS deps
-        run: bun install --frozen-lockfile
-
-      - name: Build Distribution Bundle
-        run: VEXART_ALLOW_NO_NATIVE=1 bun run build:dist
-        env:
-          VEXART_ALLOW_NO_NATIVE: "1"
-
-      - name: Dual-Barrel Universal Reconciler Test
-        run: bun --conditions=browser test --preload ./solid-plugin.ts scripts/consumer/dual-barrel.test.ts
-
-      - name: Consumer Types Smoke Test
-        run: bunx tsc --noEmit --strict scripts/consumer/types-smoke.ts
-
+      - name: Clippy
+        run: cargo clippy --workspace --all-features

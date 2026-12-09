@@ -2,7 +2,7 @@
 //! outlets, redirects, guards, not-found and lazy construction (only the matched chain of
 //! routes has a tree; leaving a route drops its nodes and its reactive scope).
 //!
-//! The TypeScript router (`packages/app/src/router/router.tsx`) keeps a flat route list where
+//! The removed TypeScript router kept a flat route list where
 //! every route names its layout components. Here routes nest instead: a [`Route`] may carry a
 //! layout and child routes, and the layout receives an *outlet* element where the matched
 //! child appears. Switching between siblings rebuilds only the outlet, so the layout (a sidebar,
