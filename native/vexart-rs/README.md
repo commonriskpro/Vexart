@@ -178,6 +178,20 @@ and the remaining time cost it targeted (rounding) is gone. Per node, the heap i
 which the layout style and cache are about 1 KB: worth doing when memory per node becomes the
 limit (a 1M-node scene), not before.
 
+### Final guard (producer-only, `--output discard`)
+
+Dashboard 1920x1080, shm transport, 400 frames after 40 warm-up, p50 ms of the frame, four
+interleaved runs of the starting tip `c022614` and of this tip (release builds, bench lock held,
+load average 2.3 to 3.3, so these are shared-machine numbers and say nothing end to end):
+
+| | total | layout | build | submit | present | allocs / frame | footprint |
+|---|---|---|---|---|---|---|---|
+| `c022614` | 1.634 to 1.644 | 0.030 | 0.006 | 0.074 | 1.52 to 1.53 | 223.1 | 42 MB |
+| this tip | 1.637 to 1.643 | 0.029 | 0.006 | 0.074 | 1.52 to 1.53 | 223.1 | 42 MB |
+
+Footprint under a pty at 1280x800, idle: counter 28 MB and 28 MB, showcase 31 to 32 MB and 32 MB.
+Release example binaries: counter 4,231,968 and 4,232,016 bytes, showcase 4,977,840 and 4,994,432.
+
 ### Class mapper
 
 `El::class` on a 12-token string (`examples/classbench.rs`): typed builder 52 ns per node and one
@@ -186,7 +200,6 @@ hover state box are allocated per node); parsed for the first time 868 ns and 9 
 
 ## Known gaps against the TypeScript frontend
 
-Particles, canvas commands beyond rect, circle and
-line, painted and mouse-driven text selection, plugins, `keepAlive` routes, tmux placeholder
-transport, hot reload. Full list with reasons: [PARITY.md](PARITY.md). Relation to the
+Plugins, `keepAlive` routes, tmux placeholder transport, hot reload, `TextareaHandle`,
+multi-node and wrapped-line text selection, more than one `App` per thread. Full list with reasons: [PARITY.md](PARITY.md). Relation to the
 TypeScript frontend: [docs/RUST-FRONTEND.md](../../docs/RUST-FRONTEND.md).
