@@ -94,6 +94,44 @@ impl Context {
     ///
     /// The target's damage ledger records what changed; the next `emit_*` of the target sends
     /// exactly that as patches (or a full frame when patching is not possible).
+    ///
+    /// # Using it from a frontend
+    ///
+    /// Each frame, work out which pixels of the final target differ from the previous frame
+    /// (for each layer that moved, appeared, vanished or repaired: its old and new boxes grown
+    /// by whatever it paints beyond them, such as a shadow or glow; for every layer that samples
+    /// what is below it, its own box whenever damage reaches what it samples; where two layers
+    /// swapped their stacking order, the part where they overlap) and pass them as
+    /// [`PixelRect`]s. Pass `None` on the first frame, after a resize and whenever the damage
+    /// is not known: that is always correct, only slower. Under-reporting is the one error that
+    /// shows (stale pixels), over-reporting only costs time. Forward everything read from the
+    /// terminal to [`Context::observe_terminal_input`] so the capability probe is answered.
+    /// The mode is opt-in (see `ContextConfig::partial_emit` and `ContextConfig::from_env`).
+    ///
+    /// ```no_run
+    /// use vexart_core::{Context, ContextConfig, LayerQuad, PartialEmit, PixelRect, Result};
+    ///
+    /// # fn frame(sprite_old: PixelRect, sprite_new: PixelRect) -> Result<()> {
+    /// let mut ctx = Context::new(ContextConfig { partial_emit: Some(PartialEmit::default()), ..ContextConfig::default() })?;
+    /// let (w, h) = (1280, 720);
+    /// let background = ctx.create_target(w, h)?;
+    /// let sprite = ctx.create_target(64, 64)?;
+    /// let screen = ctx.create_target(w, h)?;
+    /// // ... paint `background` and `sprite` with begin_layer / submit / end_layer ...
+    ///
+    /// let layers = |at: PixelRect| [
+    ///     LayerQuad::rect(background, PixelRect::whole(w, h), w, h, 1.0),
+    ///     LayerQuad::rect(sprite, at, w, h, 1.0),
+    /// ];
+    /// // First frame: damage unknown, so the whole target is composed and sent.
+    /// ctx.recompose(screen, &layers(sprite_old), None)?;
+    /// ctx.emit_frame(screen, 1)?;
+    /// // Next frame: the sprite moved, so its old and new boxes changed and nothing else did.
+    /// ctx.recompose(screen, &layers(sprite_new), Some(&[sprite_old, sprite_new]))?;
+    /// ctx.emit_frame(screen, 1)?; // a patch of the two boxes, not a full frame
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn recompose(
         &mut self,
         target: TargetId,
@@ -101,7 +139,7 @@ impl Context {
         damage: Option<&[PixelRect]>,
     ) -> Result<Recomposed> {
         let usable = self.transport.partial.enabled() && self.transport.partial.status() != PartialStatus::Rejected;
-        let policy = self.transport.partial.policy();
+        let policy = self.transport.damage_policy();
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         let (width, height, retained) = {
             let record = paint.targets.get(target.0).ok_or(Error::InvalidHandle)?;
