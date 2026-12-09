@@ -333,6 +333,12 @@ target's pixel coordinates; pass `None` when unknown. Forward everything read fr
 `Context::observe_terminal_input` (observation only; handle the bytes as before). Anything else that writes the
 target (`begin_layer`, `dispatch`, ...) invalidates the retained state, and the next frame is whole.
 
+The Rust frontend (`native/vexart-rs`) is such a frontend: with `AppConfig::partial_emit` (or `VEXART_PARTIAL_EMIT` through
+`AppConfig::from_env()`, or `AppOptions::partial_emission`) it paints each frame on a scene target, derives the damage from the
+footprints of what it drew (see `native/vexart-rs/src/damage.rs`), recomposes the retained final target with
+`Context::recompose` and forwards terminal input to `observe_terminal_input`. A frame whose footprints did not change draws
+and sends nothing. `native/vexart-rs/tests/partial_emit.rs` checks the retained target against a full repaint.
+
 **Automatic fallbacks (a full frame is sent, never a wrong image):** first frame; resize or a new target; image id
 change; no patch base after a failed or partial write; the terminal has not answered the capability probe;
 total damage over `max_area_percent` (default 50%); damage that does not merge into `max_rects` (default 3)

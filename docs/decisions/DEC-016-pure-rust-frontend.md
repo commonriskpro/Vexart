@@ -23,15 +23,24 @@ DEC-014 rejected a design whose scene and layout state lived on one side of a la
 
 ## Evidence (measured, with its limits)
 
-End to end behind the stand-in consumer, `dashboard` scene animated at 1920x1080, 3 interleaved runs, medians, machine load average 4 to 6, 2026-12-08:
+End to end behind the stand-in consumer, `dashboard` scene animated at 1920x1080, 3 interleaved runs, medians, machine load average 1.7 to 4, first measured 2026-12-08 and refreshed 2026-12-09 (e2e rows; the RSS and startup rows are from 2026-12-08):
 
 | Metric | TypeScript frontend | Rust frontend |
 |---|---|---|
-| e2e p50, shm | 4.87 ms | 3.27 ms |
-| e2e p50, direct | 9.54 ms | 8.21 ms |
+| e2e p50, shm | 4.10 ms (was 4.87) | 2.70 ms (was 3.27) |
+| e2e p50, direct | 8.54 ms (was 9.54) | 7.24 ms (was 8.21) |
 | Steady RSS, shm | 176 MB | 31 MB |
 | Steady RSS, direct | 192 MB | 37 MB |
 | Startup (1 frame, producer only) | ~187 ms | ~94 ms |
+
+Partial emission (opt-in, `VEXART_PARTIAL_EMIT`; Rust frontend integrated 2026-12-09, same conditions, e2e p50 ms, whole -> partial; details in `native/vexart-rs/README.md`):
+
+| Scene | TypeScript shm | Rust shm | TypeScript direct | Rust direct |
+|---|---|---|---|---|
+| dashboard (about 45 % of pixels change) | 4.10 -> 4.21 | 2.70 -> 3.07 | 8.54 -> 8.69 | 7.24 -> 7.59 |
+| text-heavy (one line of 40 changes) | 3.53 -> 1.56 | 2.47 -> 1.00 | 8.30 -> 1.85 | 7.25 -> 1.53 |
+
+Partial emission helps when little changes and costs 0.1 to 0.4 ms (and 5 to 20 MB on the Rust side) when most of the frame changes. It is not validated on a real terminal.
 
 Later findings (2026-12-09): the TypeScript peak RSS includes a 45 to 50 MB transient from JavaScriptCore's DFG compiling Flexily's `layoutNode`, which the Rust frontend does not have (Rust peak RSS 44 to 46 MB). The Rust frontend idles at 30 to 32 MB and 0% CPU. Of a 1.65 ms producer frame, about 0.12 ms is frontend work and about 1.53 ms is readback plus Kitty encoding, shared by both frontends.
 
@@ -65,7 +74,7 @@ Limits of this evidence:
 
 ## Status and exit criteria
 
-The Rust frontend is EXPERIMENTAL. Its API is not stable, it is not published, and `vexart-rs` has `publish = false`. Validation so far: its test suite and the benchmarks above; the owner manually validated the interactive example in Ghostty. Nothing else has been validated on a real terminal. The opt-in partial-emission mode (`VEXART_PARTIAL_EMIT=1`, Kitty `a=f` patches) exists on the `perf/partial-emission` branch and is NOT validated on a real terminal.
+The Rust frontend is EXPERIMENTAL. Its API is not stable, it is not published, and `vexart-rs` has `publish = false`. Validation so far: its test suite and the benchmarks above; the owner manually validated the interactive example in Ghostty. Nothing else has been validated on a real terminal. The opt-in partial-emission mode (`VEXART_PARTIAL_EMIT=1`, Kitty `a=f` patches) works in both frontends (the Rust one tracks damage itself and is checked byte for byte against a full repaint by `native/vexart-rs/tests/partial_emit.rs`) and is NOT validated on a real terminal.
 
 It leaves EXPERIMENTAL only when all of these hold (proposed). Current state of each, as of the integration of `feat/rs-parity` (2026-12-09):
 

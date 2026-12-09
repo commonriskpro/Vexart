@@ -114,6 +114,70 @@ container (its item and line lists): the dashboard changes 18 widths a frame. Be
 `vexart-core` cost 127 to 218 allocations a hover frame (font face lookup, family lists, line
 vectors per measure); it is 15 to 21 now (`query_face` memoised, scratch buffers kept).
 
+### Partial emission (opt-in)
+
+`AppConfig::partial_emit` (or `VEXART_PARTIAL_EMIT=1|force` through `AppConfig::from_env()`, or
+`AppOptions::partial_emission`) makes the frontend send only what changed. A frame is still painted
+whole, on a scene target; the paint walk records the *footprint* of every draw (pixel bounds with
+shadow, glow, ring and text overhang, plus a hash of the exact instance bytes, scissor, text and
+style), the target is cut into 32 px tiles that each keep an order-dependent hash of the footprints over
+them, and the tiles whose hash changed are the damage. That damage goes to `Context::recompose`
+(`Full`, `Nothing`, or `Rects`), and the engine reads back and sends only those rectangles as Kitty
+`a=f` patches. A frame whose footprints did not change draws nothing and sends nothing. Moves,
+removals, restyles, stacking order, portals, scroll, transforms, filters and backdrop filters are all
+covered because the old and new footprints are both in the tiles; a backdrop filter folds a digest of
+the tiles under it into its own hash, and a surface (transform, rounded clip, group opacity) is one
+footprint, its composited quad. Default frames are unchanged (the field is `None`). The terminal must
+answer the capability probe first (`force` skips it); until then, and in tmux, frames stay whole.
+
+`tests/partial_emit.rs` runs the dashboard scenes, `interactive`, `showcase` and an effects stress scene
+(shadow, glow, rotation, filter, group opacity, rounded scroll clip, canvas, z-order flips, hidden nodes,
+backdrop blur) once with whole frames and once partially and requires the presented target to be
+byte-identical after every step (with the probe disabled; a mutation that shrinks a footprint makes
+it fail). It also checks that an unchanged frame writes nothing and a change writes `a=f` patches.
+
+Measured on 2026-12-09 on an Apple Silicon Mac (Metal), release build, 1920x1080, 300 frames after 40
+warm-up, three interleaved runs, medians (the runs agreed within 2 %), `VEXART_PARTIAL_EMIT=force`
+(no probe), load average 1.7 to 4.2, other work on the machine. Producer only (`--output discard`,
+`count-alloc` binary, so the allocation column is exact):
+
+| Scene, transport | whole p50 / p95 ms | partial p50 / p95 ms | allocs / frame | footprint MB | payload B / frame |
+|---|---|---|---|---|---|
+| dashboard (about 45 % of the pixels change), direct | 1.75 / 1.80 | 2.11 / 2.15 | 247 -> 297 | 47 -> 59 | 204,821 (whole in both: over the 50 % policy limit once merged) |
+| text-heavy (one of 40 lines changes), direct | 1.41 / 1.52 | 1.04 / 1.15 | 137 -> 226 | 48 -> 70 | 250,542 -> 11,418 |
+| heavy-bg (a few cells change), direct | 2.51 / 2.56 | 1.92 / 1.99 | 604 -> 678 | 59 -> 75 | 332,588 -> 6,270 |
+| dashboard, shm | 1.64 / 1.71 | 1.99 / 2.06 | 223 -> 273 | 42 -> 53 | 8,294,400 (both) |
+| text-heavy, shm | 1.40 / 1.47 | 1.48 / 1.55 | 123 -> 185 | 43 -> 59 | 8,294,400 (both) |
+
+Limits of the producer-only rows: with `--output discard` the shm transport uses a private segment per
+frame (`emit_frame_shm_owned`), which the engine never patches, so the shm rows show only the cost of
+partial mode (about 0.1 to 0.35 ms: the scene target, the footprint hashing, the recomposition and the
+patch base the engine keeps) and none of the benefit. The shm benefit needs a consumer draining the ring,
+which is the end-to-end table. The extra memory is the scene target (8 MB) plus the engine's patch base.
+
+End to end behind the stand-in consumer (`scripts/terminal-standin.ts` on a pty: a stand-in, not a
+terminal; it reads and unlinks shm segments and inflates direct images, and answers the DSR query after
+each frame), same scenes, p50 / p95 ms from the start of the frame until the consumer has processed
+it; TypeScript rows are `scripts/frame-breakdown.tsx --consumer=builtin` with `VEXART_PARTIAL_EMIT=1`
+for the partial column (`dashboard-1080p-animated`, `text-heavy-40`):
+
+| Scene, transport | Rust whole | Rust partial | TypeScript whole | TypeScript partial |
+|---|---|---|---|---|
+| dashboard, shm | 2.70 / 3.13 | 3.07 / 3.47 | 4.10 / 4.80 | 4.21 / 4.88 |
+| dashboard, direct | 7.24 / 7.46 | 7.59 / 7.75 | 8.54 / 8.97 | 8.69 / 9.26 |
+| text-heavy, shm | 2.47 / 2.88 | 1.00 / 1.12 | 3.53 / 4.27 | 1.56 / 2.26 |
+| text-heavy, direct | 7.25 / 7.61 | 1.53 / 1.83 | 8.30 / 8.76 | 1.85 / 2.61 |
+| heavy-bg, shm | 3.40 / 3.82 | 1.87 / 1.95 | n/a | n/a |
+| heavy-bg, direct | 9.84 / 10.07 | 2.10 / 2.19 | n/a | n/a |
+
+Rust RSS at the end of the run, whole -> partial: dashboard 32 -> 33 MB shm, 37 -> 38 direct; text-heavy
+33 -> 37 shm, 38 -> 44 direct. What this does and does not say: partial emission pays when little of the
+screen changes (1.8 to 4.7 times less end-to-end time on the small-change scenes, and 95 to 98 % fewer bytes on direct),
+costs 0.1 to 0.4 ms when most of it changes each frame (the dashboard), and costs 5 to 20 MB. The stand-in
+is not a terminal: no real terminal was measured, and the mode is NOT validated on a real terminal
+(`docs/packages/native-wgpu-boundary.md` has the commands to do so). One machine, one scene family, a
+shared machine.
+
 ### Memory
 
 Footprint (`phys_footprint`) under a pty at 1280x800 with shared-memory transport, idle: counter

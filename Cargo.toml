@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 edition = "2021"
 rust-version = "1.95.0"
-license-file = "LICENSE"                # dual-license: see docs/PRD.md §10.1 / DEC-003
+license-file = "LICENSE"                # dual-license: see LICENSE (DEC-003; the PRD was removed, `git show 7689ee5^:docs/PRD.md`)
 authors = ["Vexart Founder"]
 repository = "https://github.com/vexart/vexart"
 publish = false                          # native crates ship through npm platform packages
