@@ -19,6 +19,10 @@ struct Timer {
 struct Timers {
     list: Vec<Timer>,
     next: u64,
+    /// Timers whose callback is running right now (they are out of `list` meanwhile) and the
+    /// ones among them cleared by their own callback or by another timer.
+    running: Vec<u64>,
+    cleared: Vec<u64>,
 }
 
 thread_local! {
@@ -51,7 +55,13 @@ pub fn set_interval(period: Duration, f: impl FnMut() + 'static) -> TimerId {
 }
 
 pub fn clear_timer(id: TimerId) {
-    TIMERS.with(|t| t.borrow_mut().list.retain(|x| x.id != id.0));
+    TIMERS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.list.retain(|x| x.id != id.0);
+        if t.running.contains(&id.0) {
+            t.cleared.push(id.0);
+        }
+    });
 }
 
 pub fn timer_count() -> usize {
@@ -70,12 +80,21 @@ pub fn run_due(now: Instant) -> usize {
         let due = TIMERS.with(|t| {
             let mut t = t.borrow_mut();
             let at = t.list.iter().position(|x| x.due <= now)?;
-            Some(t.list.remove(at))
+            let timer = t.list.remove(at);
+            t.running.push(timer.id);
+            Some(timer)
         });
         let Some(mut timer) = due else { return ran };
         ran += 1;
         (timer.callback)();
-        if let Some(period) = timer.every {
+        let cleared = TIMERS.with(|t| {
+            let mut t = t.borrow_mut();
+            t.running.retain(|&r| r != timer.id);
+            let was = t.cleared.contains(&timer.id);
+            t.cleared.retain(|&c| c != timer.id);
+            was
+        });
+        if let (Some(period), false) = (timer.every, cleared) {
             // Next run after this one finished; skip missed periods instead of bursting.
             let next = timer.due + period;
             timer.due = if next > now { next } else { now + period };

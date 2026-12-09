@@ -13,6 +13,7 @@ pub mod alloc_count;
 pub mod dynamic;
 pub mod events;
 pub mod input;
+pub mod anim;
 pub mod interact;
 pub mod media;
 pub mod paint;

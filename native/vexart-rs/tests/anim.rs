@@ -1,0 +1,71 @@
+//! Transitions and springs: they move a bound property, and leave no timer behind once settled.
+
+mod common;
+
+use common::{app, scene_root};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use vexart_rs::anim::{create_spring, create_transition, Animation, Easing, SpringConfig, TransitionConfig};
+use vexart_rs::style::*;
+use vexart_rs::{boxed, timers};
+
+fn pump(a: &mut vexart_rs::App, ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+    a.in_root(|| timers::run_due(Instant::now()));
+    a.update();
+}
+
+fn slot() -> Rc<RefCell<Option<Animation>>> {
+    Rc::new(RefCell::new(None))
+}
+
+#[test]
+fn test_transition_moves_a_bound_property_then_leaves_no_timer() {
+    let s = slot();
+    let s2 = s.clone();
+    let mut a = app(100, 100, move || {
+        let anim = create_transition(0.0, TransitionConfig { duration: Duration::from_millis(60), easing: Easing::Linear, ..Default::default() });
+        *s2.borrow_mut() = Some(anim.clone());
+        boxed().width(px(10.0)).height(px(10.0)).bg(rgba(0xffffffff)).opacity(move || anim.get())
+    });
+    let anim = s.borrow().clone().unwrap();
+    a.update();
+    assert_eq!(timers::timer_count(), 0, "idle before the first target");
+    a.in_root(|| anim.set(1.0));
+    assert_eq!(timers::timer_count(), 1);
+    pump(&mut a, 20);
+    let mid = anim.get_untracked();
+    assert!(mid > 0.0 && mid < 1.0, "in flight: {mid}");
+    pump(&mut a, 80);
+    assert_eq!(anim.get_untracked(), 1.0);
+    assert_eq!(timers::timer_count(), 0, "settled: the tick timer is gone");
+}
+
+#[test]
+fn test_spring_settles_on_its_target() {
+    let s = slot();
+    let s2 = s.clone();
+    let mut a = app(50, 50, move || {
+        let anim = create_spring(0.0, SpringConfig { stiffness: 600.0, damping: 40.0, ..Default::default() });
+        *s2.borrow_mut() = Some(anim);
+        boxed()
+    });
+    let anim = s.borrow().clone().unwrap();
+    a.in_root(|| anim.set(10.0));
+    let t0 = Instant::now();
+    while anim.is_animating() && t0.elapsed() < Duration::from_secs(3) {
+        pump(&mut a, 16);
+    }
+    assert_eq!(anim.get_untracked(), 10.0);
+    assert_eq!(timers::timer_count(), 0);
+}
+
+#[test]
+fn test_easing_curves_hit_their_ends() {
+    for e in [Easing::Linear, Easing::EaseIn, Easing::EaseOut, Easing::EaseInOut, Easing::EaseInOutCubic, Easing::EaseOutQuart, Easing::CubicBezier(0.4, 0.0, 0.2, 1.0)] {
+        assert!(e.apply(0.0).abs() < 1e-3, "{e:?} starts at 0");
+        assert!((e.apply(1.0) - 1.0).abs() < 1e-3, "{e:?} ends at 1");
+    }
+    assert!(Easing::EaseOut.apply(0.5) > 0.5 && Easing::EaseIn.apply(0.5) < 0.5);
+}
