@@ -29,8 +29,7 @@ import {
 export const width = 640
 export const height = 360
 
-const BACKGROUND = [10, 10, 10, 255]
-const CARD = [23, 23, 23, 255]
+const BACKGROUND = [9, 9, 11, 255] // #09090b, the void theme background token
 const PANEL_COLOR = 0x121212ff
 const MUTED_COLOR = 0x262626ff
 const SUCCESS = [22, 101, 52, 255]
@@ -177,6 +176,11 @@ function App(props: AppProps = {}) {
               placement="bottom"
               offset={8}
               width={190}
+              // A modal popover (the default) pushes a focus scope and puts a
+              // full-screen pointer backdrop under itself, which would make the
+              // keyboard dialog trigger and the hover tooltip unreachable while
+              // it stays open for the final frame.
+              modal={false}
               trigger={<PopoverTrigger onActivate={() => setPopoverOpen(!popoverOpen())} onLayout={setPopoverTrigger} />}
             >
               <box direction="column" gap={8}>
@@ -288,12 +292,6 @@ export function renderVariant(sceneOptions: StyledOverlaySceneOptions, options?:
         assert.equal(probe.popoverOpen(), true, "styled popover did not open")
       }
 
-      // Hover is a real mouse transition; keep the pointer on the trigger so
-      // the styled tooltip remains visible in the final frame.
-      const tooltip = probe.tooltipTrigger
-      if (!tooltip) throw new Error("styled tooltip trigger layout was not captured")
-      await pointerMove(tooltip.x + 24, tooltip.y + 16)
-
       // Open the styled dialog with a real keyboard activation and close it
       // with Escape. The final signal proves the component unmounted and the
       // engine focus returned to its trigger.
@@ -314,6 +312,12 @@ export function renderVariant(sceneOptions: StyledOverlaySceneOptions, options?:
         await frame()
       }
 
+      // Hover is a real mouse transition; keep the pointer on the trigger so
+      // the styled tooltip remains visible in the final frame.
+      const tooltip = probe.tooltipTrigger
+      if (!tooltip) throw new Error("styled tooltip trigger layout was not captured")
+      await pointerMove(tooltip.x + 24, tooltip.y + 16)
+
       if (!sceneOptions.disableToast) probe.toaster.toast({ message: "Saved", variant: "success", duration: 0 })
       await frame()
     },
@@ -325,6 +329,23 @@ export function renderVariant(sceneOptions: StyledOverlaySceneOptions, options?:
 function pixel(frame: RenderToBufferResult, x: number, y: number) {
   const index = (y * frame.width + x) * 4
   return frame.pixels.slice(index, index + 4)
+}
+
+/**
+ * Tooltip and toast surfaces use the Void glass gradient over a dark panel: a
+ * blue-tinted near-black (b - r of 4..10, r <= 40), which neither the neutral
+ * panels (b == r) nor the app background (b - r == 2) match.
+ */
+function countGlass(frame: RenderToBufferResult, left: number, top: number, right: number, bottom: number) {
+  let count = 0
+  for (let y = top; y < bottom; y++) {
+    for (let x = left; x < right; x++) {
+      const sample = pixel(frame, x, y)
+      const tint = sample[2] - sample[0]
+      if (sample[0] <= 40 && tint >= 4 && tint <= 10) count++
+    }
+  }
+  return count
 }
 
 function countColor(
@@ -374,7 +395,7 @@ export function verifyVariant(frame: RenderToBufferResult, options: StyledOverla
 
   // Tooltip has its own right-hand surface outside the popover's bounds.
   if (!options.disableTooltip) {
-    assert.ok(countColor(frame, CARD, 450, 145, 620, 205) > 500, "styled tooltip surface is missing")
+    assert.ok(countGlass(frame, 452, 150, 620, 205) > 500, "styled tooltip surface is missing")
   }
 
   // The success status is the post-Escape dialog state and proves the modal
@@ -386,7 +407,7 @@ export function verifyVariant(frame: RenderToBufferResult, options: StyledOverla
   // Styled toasts are bottom-right aligned; check both the card surface and
   // the bottom-left edge remains the app background.
   if (!options.disableToast) {
-    assert.ok(countColor(frame, CARD, 380, 250, 625, 350) > 2_000, "styled toast card is missing from bottom-right")
+    assert.ok(countGlass(frame, 380, 290, 625, 350) > 2_000, "styled toast card is missing from bottom-right")
   }
   assert.deepEqual(pixel(frame, 20, 340), new Uint8Array(BACKGROUND), "toast/card overflow reached bottom-left edge")
 }
