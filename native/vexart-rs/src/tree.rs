@@ -22,6 +22,20 @@ pub struct NodeId {
     gen: u32,
 }
 
+impl NodeId {
+    /// The handle as one number (slot in the low half, generation in the high half): a stable
+    /// name for tools that talk about nodes from outside the process.
+    pub fn to_raw(self) -> u64 {
+        (u64::from(self.gen) << 32) | u64::from(self.idx)
+    }
+
+    /// The handle [`to_raw`](Self::to_raw) produced. A number that names no live node is
+    /// rejected by [`Tree::node`] like any stale handle.
+    pub fn from_raw(raw: u64) -> NodeId {
+        NodeId { idx: raw as u32, gen: (raw >> 32) as u32 }
+    }
+}
+
 /// A change of one property of one node. Small and `'static`, so a reactive effect can queue it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {

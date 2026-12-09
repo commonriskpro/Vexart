@@ -74,6 +74,8 @@ pub mod alloc_count;
 pub(crate) mod damage;
 pub mod data;
 pub mod debug;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 pub mod dynamic;
 pub mod error;
 pub mod events;

@@ -1,0 +1,36 @@
+//! Without the `devtools` feature none of the server is compiled in: an app built without it carries
+//! no trace of the socket (the environment variable that turns it on is not even in the binary),
+//! while the same app built with it does (so the check is not vacuous).
+
+use std::process::Command;
+
+/// Build `example` (optionally with `devtools`) and return its bytes.
+fn build(example: &str, features: Option<&str>) -> Vec<u8> {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().and_then(|d| d.parent()).unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["build", "-p", "vexart-rs", "--example", example]);
+    if let Some(f) = features {
+        cargo.args(["--features", f]);
+    }
+    if profile.file_name().is_some_and(|n| n == "release") {
+        cargo.arg("--release");
+    }
+    assert!(cargo.status().unwrap().success(), "building {example}");
+    std::fs::read(profile.join("examples").join(example)).unwrap()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn an_app_built_without_the_feature_has_no_devtools_code() {
+    // Both builds happen in one test: they share the example's output path, so they must not interleave.
+    let without = build("counter", None);
+    assert!(!contains(&without, b"VEXART_DEVTOOLS"), "no devtools code without the feature");
+    let with = build("devtools_app", Some("devtools"));
+    assert!(contains(&with, b"VEXART_DEVTOOLS"), "the feature compiles the server in");
+    // The check above must not be an accident of one binary being a different program.
+    assert!(!contains(&without, b"vexart-devtools-socket") && !contains(&without, b"vexart: devtools not started"));
+}

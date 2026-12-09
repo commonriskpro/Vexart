@@ -5,7 +5,9 @@
 
 mod dev;
 mod doctor;
+mod inspect;
 mod job;
+mod mcp;
 mod new;
 mod watch;
 
@@ -17,6 +19,8 @@ Usage: vexart <command> [options]
 Commands:
   new <name>     create a new app from the template (alias: create)
   dev [-- args]  run the app in the current project; rebuild and restart it when sources change
+  inspect <cmd>  inspect and drive a running app (tree, find, click, key, type, screenshot, stats)
+  mcp            serve the inspect operations as an MCP server on stdio
   doctor         report the terminal's graphics, mouse and shared-memory support and the GPU
 
 Options:
@@ -56,6 +60,10 @@ fn run(args: &[String]) -> i32 {
         "new" | "create" => new::run(rest),
         "dev" if wants_help(rest) => help(dev::USAGE),
         "dev" => dev::run(rest),
+        "inspect" if wants_help(rest) => help(inspect::USAGE),
+        "inspect" => inspect::run(rest),
+        "mcp" if wants_help(rest) => help(mcp::USAGE),
+        "mcp" => mcp::run(rest),
         "doctor" if wants_help(rest) => help(doctor::USAGE),
         "doctor" => doctor::run(rest),
         "build" => {
