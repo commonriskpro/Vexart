@@ -511,6 +511,7 @@ impl App {
 
     /// Composite `child` onto `parent` after running `filter` on its pixels and rounding it with
     /// per-corner `mask` radii (the pipeline's own radius is a single value).
+    #[allow(clippy::too_many_arguments)]
     fn composite_processed(&mut self, parent: TargetId, child: TargetId, size: (u32, u32), quad: &ImageQuad, filter: Option<BackdropFilter>, mask: Option<[f32; 4]>, keep: &mut Vec<vexart_core::ImageId>) -> Result<()> {
         let image = self.core.copy_region_to_image(child, 0, 0, size.0, size.1)?;
         let mut current = image;
