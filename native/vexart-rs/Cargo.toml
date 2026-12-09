@@ -51,6 +51,8 @@ count-alloc = [] # a counting global allocator for the benchmark example
 # Inspect and drive a running app over a local Unix socket (`vexart inspect`): element tree, input
 # injection, screenshots, stats. Dev tool: nothing of it is compiled without the feature.
 devtools = []
+# `persist(key, signal)`: values that survive the restart of `vexart dev --keep-state`. Dev tool; off by default.
+hot-restart = []
 
 [[example]]
 name = "dashboard"
@@ -216,3 +218,8 @@ path = "tests/editor_handle.rs"
 name = "devtools"
 path = "tests/devtools.rs"
 required-features = ["styled", "devtools"]
+
+[[test]]
+name = "persist"
+path = "tests/persist.rs"
+required-features = ["hot-restart"]
