@@ -132,9 +132,13 @@ fn script(dir: &str) {
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut tick = false;
+    let mut panic_after = None::<u64>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--tick" => tick = true,
+            // Test hook (tests/pty_lifecycle.rs): panic inside the run loop after N milliseconds,
+            // to check that the terminal is restored on a panic.
+            "--panic-after" => panic_after = Some(args.next().and_then(|v| v.parse().ok()).expect("--panic-after MILLIS")),
             "--script" => return script(&args.next().expect("--script OUTDIR")),
             other => panic!("unknown flag {other}"),
         }
@@ -145,6 +149,11 @@ fn main() {
         app.in_root(|| {
             let clock = m.clock;
             timers::set_interval(Duration::from_secs(1), move || clock.set(clock.get_clone_untracked() + 1));
+        });
+    }
+    if let Some(ms) = panic_after {
+        app.in_root(|| {
+            timers::set_timeout(Duration::from_millis(ms), || panic!("--panic-after: deliberate panic for the terminal-restore test"));
         });
     }
     runtime::run(&mut app, TermOptions::interactive()).expect("run");

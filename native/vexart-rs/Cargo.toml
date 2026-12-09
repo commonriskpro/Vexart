@@ -123,3 +123,8 @@ path = "tests/robustness.rs"
 [[example]]
 name = "scale"
 path = "examples/scale.rs"
+
+[[test]]
+name = "pty_lifecycle"
+path = "tests/pty_lifecycle.rs"
+required-features = ["styled", "framework"]
