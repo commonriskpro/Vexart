@@ -736,7 +736,14 @@ impl App {
         let (glyphs, recomposed, damaged_px) = self.paint_frame()?;
         let t3 = Instant::now();
         let a3 = allocs();
-        let payload = self.present()?;
+        let payload = match self.present() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // The target is ahead of the terminal, and the baseline says they agree.
+                self.forget_damage();
+                return Err(e);
+            }
+        };
         let t4 = Instant::now();
         let a4 = allocs();
         Ok(Some(FrameTimes {
@@ -762,10 +769,29 @@ impl App {
     /// known (the final target is recomposed whole).
     ///
     /// Returns `(glyphs, how it was recomposed, pixels of damage handed to the engine)`.
+    ///
+    /// The footprints of the frame become the baseline the next frame is compared with as soon as
+    /// `damage` is asked, before anything is drawn. A frame that fails after that never reached the
+    /// terminal, so a baseline describing it would leave the tiles that differ stale: any error
+    /// forgets the baseline and the next frame is whole.
     fn paint_frame(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
         if !self.partial {
             return Ok((self.draw()?, None, 0));
         }
+        let result = self.paint_partial();
+        if result.is_err() {
+            self.forget_damage();
+        }
+        result
+    }
+
+    /// The footprint baseline no longer describes what the terminal shows: the next frame is whole.
+    fn forget_damage(&mut self) {
+        self.scratch.invalidate_damage();
+        self.damage_unknown = true;
+    }
+
+    fn paint_partial(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
         let mut damage = self.scratch.damage();
         if std::mem::take(&mut self.damage_unknown) {
             damage = crate::damage::Damage::Full;
@@ -1046,5 +1072,62 @@ impl Drop for App {
         if let Some(root) = self.root.take() {
             root.dispose();
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
+mod tests {
+    use super::*;
+    use crate::reactive::create_signal;
+    use crate::{boxed, px, rgba};
+    use std::cell::RefCell;
+
+    /// A frame that fails after its footprints became the baseline must not leave that baseline
+    /// behind: the next frame repaints whole and the target ends up as a full repaint.
+    #[test]
+    fn test_failed_frame_does_not_commit_its_damage_baseline() {
+        std::thread::spawn(|| {
+            let cell = RefCell::new(None);
+            let config = AppConfig {
+                width: 160,
+                height: 96,
+                transport: TransportMode::Direct,
+                presentation: Presentation::Discard,
+                partial_emit: Some(PartialEmit { probe: false, ..PartialEmit::default() }),
+                ..AppConfig::default()
+            };
+            let mut app = App::new(config, || {
+                let n = create_signal(0u32);
+                *cell.borrow_mut() = Some(n);
+                boxed().width(px(160.0)).height(px(96.0)).bg(rgba(0x101820ff)).child(
+                    boxed().width(px(64.0)).height(px(64.0)).bg(move || if n.get() == 0 { rgba(0xff0000ff) } else { rgba(0x0000ffff) }),
+                )
+            })
+            .expect("adapter");
+            let n = cell.borrow().expect("signal");
+            app.frame().expect("first frame");
+            let before = app.presented_rgba().expect("pixels");
+
+            // The scene target vanishes under the app: the frame fails inside `draw`.
+            let scene = app.scene.take().expect("scene target");
+            app.core.destroy_target(scene).expect("destroy");
+            app.scene = Some(scene);
+            app.in_root(|| n.set(1));
+            assert!(app.frame().is_err(), "the injected failure surfaces");
+            assert_eq!(app.presented_rgba().expect("pixels"), before, "nothing was presented");
+
+            // Repair the target; the next frame must show the change although the footprints of
+            // the failed frame were the last ones recorded.
+            app.scene = None;
+            app.tree.mark_all_paint();
+            let times = app.frame().expect("recovered frame").expect("painted");
+            assert_eq!(times.recomposed, Some(Recomposed::Full), "damage is unknown after a failure");
+            let after = app.presented_rgba().expect("pixels");
+            assert_ne!(after, before, "the changed tile is repainted");
+            let o = (20 * 160 + 20) * 4;
+            assert_eq!(&after[o..o + 4], &[0, 0, 0xff, 0xff]);
+        })
+        .join()
+        .expect("scenario thread");
     }
 }
