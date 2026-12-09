@@ -111,7 +111,7 @@ fn scene(name: &str) -> El {
                 .height(px(220.0))
                 .radius(18.0)
                 .gradient(Some(LinearGradient { from: rgba(0x0f172aff), to: rgba(0x1d4ed8ff), angle: 30.0 }))
-                .child(boxed().row().gap(16.0).padding(18.0).children({
+                .child(boxed().row().width(pct(100.0)).gap(16.0).padding(18.0).children({
                     let g = |bg: u32, blur: f32, bc: u32| {
                         boxed().grow(1.0).height(px(140.0)).bg(rgba(bg)).radius(18.0).border(Border { width: 1.0, color: rgba(bc) }).backdrop_blur(blur)
                     };
