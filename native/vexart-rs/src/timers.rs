@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+/// Handle of a timer, for `clear_timer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimerId(u64);
 
@@ -54,6 +55,7 @@ pub fn set_interval(period: Duration, f: impl FnMut() + 'static) -> TimerId {
     add(period, Some(period), Box::new(f))
 }
 
+/// Cancel a timer (a no-op if it already fired or was cleared).
 pub fn clear_timer(id: TimerId) {
     TIMERS.with(|t| {
         let mut t = t.borrow_mut();
@@ -64,6 +66,7 @@ pub fn clear_timer(id: TimerId) {
     });
 }
 
+/// Number of live timers.
 pub fn timer_count() -> usize {
     TIMERS.with(|t| t.borrow().list.len())
 }

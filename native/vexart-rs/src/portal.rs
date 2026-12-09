@@ -16,6 +16,7 @@ use std::rc::Rc;
 /// What a portal is positioned against.
 #[derive(Clone)]
 pub enum Anchor {
+    /// Positioned against this node.
     Node(NodeId),
     /// A node known only after it is mounted (see `El::on_mount`).
     Ref(Rc<Cell<Option<NodeId>>>),
@@ -30,29 +31,42 @@ impl Anchor {
     }
 }
 
+/// Which side of the anchor the content opens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Placement {
+    /// Under the anchor.
     #[default]
     Below,
+    /// Over the anchor.
     Above,
+    /// To the right of the anchor.
     Right,
+    /// To the left of the anchor.
     Left,
 }
 
 /// Where the content sits along the anchor's edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Alignment {
+    /// Aligned to the start edge of the anchor.
     #[default]
     Start,
+    /// Centered on the anchor.
     Center,
+    /// Aligned to the end edge of the anchor.
     End,
 }
 
+/// Where and how a portal is placed.
 #[derive(Clone)]
 pub struct PortalSpec {
+    /// What the portal is positioned against.
     pub anchor: Anchor,
+    /// Side of the anchor the content opens on.
     pub placement: Placement,
+    /// Alignment along the anchor edge.
     pub align: Alignment,
+    /// Distance between anchor and content in pixels.
     pub gap: f32,
 }
 

@@ -13,19 +13,25 @@ use std::rc::Rc;
 /// `(value, all values) -> error`.
 type Values = HashMap<String, String>;
 
+/// Synchronous field validator: `(value, all values) -> error message`.
 pub type Validator = Rc<dyn Fn(&str, &Values) -> Option<String>>;
 type FormValidator = Rc<dyn Fn(&Values) -> Values>;
 /// `(value, all values) -> eventual error`.
 pub type AsyncValidator = Rc<dyn Fn(&str, &Values) -> Deferred<Option<String>>>;
 type Submit = Rc<dyn Fn(HashMap<String, String>) -> Deferred<()>>;
 
+/// One form field: reactive value, error and touched flag.
 #[derive(Clone, Copy)]
 pub struct Field {
+    /// Current text of the field.
     pub value: Signal<String>,
+    /// Current error message, `None` when valid.
     pub error: Signal<Option<String>>,
+    /// Set once the user left the field or a submit was attempted.
     pub touched: Signal<bool>,
 }
 
+/// Form state built by [`form`]: named fields, validators and a submit handler.
 #[derive(Clone)]
 pub struct Form {
     names: Rc<Vec<String>>,
@@ -37,9 +43,11 @@ pub struct Form {
     form_validator: Option<FormValidator>,
     on_submit: Submit,
     validate_on_change: bool,
+    /// `true` from a valid `submit` until the handler (and async validators) finish.
     pub submitting: Signal<bool>,
 }
 
+/// Builder of a [`Form`]: declare fields and validators, then `build`.
 pub struct FormBuilder {
     fields: Vec<(String, String, Option<Validator>)>,
     asyncs: Vec<(String, AsyncValidator)>,
@@ -47,16 +55,19 @@ pub struct FormBuilder {
     validate_on_change: bool,
 }
 
+/// Start building a form.
 pub fn form() -> FormBuilder {
     FormBuilder { fields: Vec::new(), asyncs: Vec::new(), form_validator: None, validate_on_change: false }
 }
 
 impl FormBuilder {
+    /// Declare a field without validator.
     pub fn field(mut self, name: &str, initial: &str) -> Self {
         self.fields.push((name.to_owned(), initial.to_owned(), None));
         self
     }
 
+    /// Declare a field with a synchronous validator.
     pub fn validated(mut self, name: &str, initial: &str, v: impl Fn(&str, &HashMap<String, String>) -> Option<String> + 'static) -> Self {
         self.fields.push((name.to_owned(), initial.to_owned(), Some(Rc::new(v))));
         self
@@ -75,6 +86,7 @@ impl FormBuilder {
         self
     }
 
+    /// Also validate a field each time `set_value` changes it (default `false`).
     pub fn validate_on_change(mut self, on: bool) -> Self {
         self.validate_on_change = on;
         self
@@ -114,10 +126,12 @@ impl Form {
         self.names.iter().position(|n| n == name)
     }
 
+    /// The field `name`; panics if it was not declared.
     pub fn field(&self, name: &str) -> Field {
         self.fields[self.index(name).unwrap_or_else(|| panic!("no form field {name}"))]
     }
 
+    /// Snapshot of all field values by name (untracked).
     pub fn values(&self) -> HashMap<String, String> {
         self.names.iter().cloned().zip(self.fields.iter().map(|f| f.value.get_clone_untracked())).collect()
     }
@@ -128,6 +142,7 @@ impl Form {
         self.fields[i].error.set(v(&self.fields[i].value.get_clone_untracked(), &all));
     }
 
+    /// Set the value of field `name` (validating it when `validate_on_change` is on); panics if undeclared.
     pub fn set_value(&self, name: &str, value: &str) {
         let i = self.index(name).unwrap_or_else(|| panic!("no form field {name}"));
         self.fields[i].value.set(value.to_owned());
@@ -136,6 +151,7 @@ impl Form {
         }
     }
 
+    /// Set or clear the error of field `name` by hand (e.g. a server-side error).
     pub fn set_error(&self, name: &str, error: Option<&str>) {
         self.field(name).error.set(error.map(str::to_owned));
     }
@@ -147,11 +163,13 @@ impl Form {
         self.validate_field(i);
     }
 
+    /// `true` when the field's value differs from its initial one.
     pub fn dirty(&self, name: &str) -> bool {
         let i = self.index(name).unwrap_or(usize::MAX);
         self.fields.get(i).is_some_and(|f| f.value.get_clone() != self.initial[i])
     }
 
+    /// `true` when no field has an error.
     pub fn is_valid(&self) -> bool {
         self.fields.iter().all(|f| f.error.with(Option::is_none))
     }
@@ -237,6 +255,7 @@ impl Form {
         }
     }
 
+    /// Restore initial values, clear errors and touched flags, and drop any validation or submit still in flight.
     pub fn reset(&self) {
         // Results of validations and submits still in flight are dropped.
         self.generation.set(self.generation.get() + 1);

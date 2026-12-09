@@ -30,24 +30,48 @@ fn token() -> u64 {
 
 /// One dynamic child of a region.
 pub struct RegionItem {
+    /// Identity of the item in its source list (key).
     pub token: u64,
+    /// The mounted node.
     pub node: NodeId,
+    /// Reactive scope owning the item, disposed on unmount.
     pub scope: NodeHandle,
 }
 
 /// The dynamic children of a container, in tree order.
 #[derive(Default)]
 pub struct Region {
+    /// The items currently mounted.
     pub items: Vec<RegionItem>,
 }
 
 /// A structural operation queued by a region's effect.
 pub enum Op {
     /// Build `build()` in a new scope under `owner` and append the node to `parent`.
-    Mount { parent: NodeId, owner: NodeHandle, token: u64, build: Box<dyn FnOnce() -> El> },
-    Unmount { parent: NodeId, token: u64 },
+    Mount {
+        /// Container that receives the node.
+        parent: NodeId,
+        /// Scope the item scope is created under.
+        owner: NodeHandle,
+        /// Identity of the item.
+        token: u64,
+        /// Builds the element inside the item scope.
+        build: Box<dyn FnOnce() -> El>,
+    },
+    /// Remove the item `token` from `parent` and dispose its scope.
+    Unmount {
+        /// Container the item lives in.
+        parent: NodeId,
+        /// Identity of the item to remove (its scope is disposed).
+        token: u64,
+    },
     /// Put the children of `parent` into the order of `tokens`.
-    Reorder { parent: NodeId, tokens: Vec<u64> },
+    Reorder {
+        /// Container whose children are reordered.
+        parent: NodeId,
+        /// Item identities in the wanted order.
+        tokens: Vec<u64>,
+    },
 }
 
 impl Tree {

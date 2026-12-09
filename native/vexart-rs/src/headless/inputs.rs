@@ -25,14 +25,18 @@ pub fn wrap(p: &Paint) -> impl Fn() -> Color + 'static {
     move || p()
 }
 
+/// A [`Paint`] that is always `c`.
 pub fn paint(c: Color) -> Paint {
     Rc::new(move || c)
 }
 
 // ---- button ----
 
+/// Context handed to the button render closure.
 pub struct ButtonCtx {
+    /// Hover, press and focus signals.
     pub ix: Ix,
+    /// Whether the button is disabled.
     pub disabled: Flag,
 }
 
@@ -51,9 +55,13 @@ pub fn button(disabled: impl IntoFlag, on_press: impl Fn() + 'static, render: im
 
 // ---- toggle (checkbox, switch) ----
 
+/// Context handed to the checkbox/switch render closure.
 pub struct ToggleCtx {
+    /// `true` while the control is on.
     pub checked: Rc<dyn Fn() -> bool>,
+    /// Hover, press and focus signals.
     pub ix: Ix,
+    /// Whether the control is disabled.
     pub disabled: Flag,
 }
 
@@ -71,34 +79,45 @@ pub fn toggle(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: im
     })
 }
 
+/// A checkbox: a [`toggle`] drawn as a box.
 pub fn checkbox(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: impl FnOnce(ToggleCtx) -> El) -> El {
     toggle(model, disabled, render)
 }
 
+/// A switch: a [`toggle`] drawn as a sliding knob.
 pub fn switch(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: impl FnOnce(ToggleCtx) -> El) -> El {
     toggle(model, disabled, render)
 }
 
 // ---- radio group ----
 
+/// One option of a radio group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadioOption {
+    /// Value stored in the model when selected.
     pub value: String,
+    /// Text shown for the option.
     pub label: String,
+    /// Skipped by keyboard navigation and not clickable.
     pub disabled: bool,
 }
 
 impl RadioOption {
+    /// An enabled option.
     pub fn new(value: &str, label: &str) -> RadioOption {
         RadioOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
     }
 }
 
+/// Context handed to the radio option render closure.
 pub struct RadioCtx {
+    /// `true` while this option is the selected one.
     pub selected: Rc<dyn Fn() -> bool>,
     /// The group has focus and this is the selected option (the keyboard "current").
     pub focused: Rc<dyn Fn() -> bool>,
+    /// `true` while the pointer is over the option.
     pub hover: Signal<bool>,
+    /// The option is disabled.
     pub disabled: bool,
 }
 
@@ -172,18 +191,27 @@ pub fn radio_group(
 
 // ---- slider ----
 
+/// Context handed to the slider render closure.
 pub struct SliderCtx {
+    /// The current value, in `min..=max`.
     pub value: Rc<dyn Fn() -> f32>,
     /// 0..=100.
     pub percent: Rc<dyn Fn() -> f32>,
+    /// Hover, press and focus signals.
     pub ix: Ix,
+    /// Whether the slider is disabled.
     pub disabled: Flag,
 }
 
+/// Range and steps of a [`slider`].
 pub struct SliderOpts {
+    /// Lowest value (default 0).
     pub min: f32,
+    /// Highest value (default 100).
     pub max: f32,
+    /// Increment of the arrow keys (default 1).
     pub step: f32,
+    /// Increment of PageUp/PageDown; `None` means ten steps.
     pub large_step: Option<f32>,
 }
 
@@ -274,10 +302,15 @@ pub fn slider(model: impl Into<Model<f32>>, opts: SliderOpts, disabled: impl Int
 /// Colours and size of the text inside an editor.
 #[derive(Clone)]
 pub struct EditorTheme {
+    /// Colour of the text.
     pub text: Paint,
+    /// Colour of the placeholder.
     pub placeholder: Paint,
+    /// Colour of the caret.
     pub caret: Paint,
+    /// Colour of the selection highlight.
     pub selection: Paint,
+    /// Font size, in px.
     pub size: f32,
 }
 
@@ -289,28 +322,40 @@ struct History {
     typing: bool,
 }
 
+/// Context handed to the input/textarea render closure.
 pub struct EditorCtx {
+    /// Hover, press and focus signals.
     pub ix: Ix,
+    /// Whether the editor is disabled.
     pub disabled: Flag,
+    /// `true` while the text is empty (the placeholder shows).
     pub empty: Rc<dyn Fn() -> bool>,
     /// Number of lines (multi-line editors), tracked.
     pub lines: Rc<dyn Fn() -> usize>,
 }
 
+/// Options of an input or textarea.
 pub struct EditorOpts {
+    /// The text.
     pub value: Model<String>,
+    /// Text shown while the value is empty.
     pub placeholder: String,
+    /// Whether the editor is disabled.
     pub disabled: Flag,
+    /// Several lines (textarea) instead of one (input).
     pub multiline: bool,
+    /// Maximum length in characters; `None` is unlimited.
     pub max_length: Option<usize>,
     /// Called with the value on Enter (single-line) or Ctrl+Enter (multi-line).
     pub on_submit: Option<Rc<dyn Fn(String)>>,
+    /// Text colours and size.
     pub theme: EditorTheme,
     /// Custom key bindings; they take precedence over the built-in keys.
     pub key_bindings: Vec<crate::headless::editor::KeyBinding>,
 }
 
 impl EditorOpts {
+    /// Options for `value` and `theme`: empty placeholder, enabled, single line, no limit, no submit handler or key bindings.
     pub fn new(value: impl Into<Model<String>>, theme: EditorTheme) -> EditorOpts {
         EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme, key_bindings: Vec::new() }
     }
@@ -645,30 +690,43 @@ impl Model<String> {
 
 // ---- select ----
 
+/// One option of a select.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectOption {
+    /// Value stored in the model when selected.
     pub value: String,
+    /// Text shown for the option.
     pub label: String,
+    /// Skipped by navigation and not selectable.
     pub disabled: bool,
 }
 
 impl SelectOption {
+    /// An enabled option.
     pub fn new(value: &str, label: &str) -> SelectOption {
         SelectOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
     }
 }
 
+/// Context handed to the select trigger render closure.
 pub struct SelectCtx {
+    /// `true` while the menu is open.
     pub open: Rc<dyn Fn() -> bool>,
+    /// Hover, press and focus signals of the trigger.
     pub ix: Ix,
+    /// Whether the select is disabled.
     pub disabled: Flag,
     /// Label of the selected option, or empty.
     pub label: Rc<dyn Fn() -> String>,
 }
 
+/// Context handed to the select option render closure.
 pub struct OptionCtx {
+    /// `true` while this option is the selected value.
     pub selected: Rc<dyn Fn() -> bool>,
+    /// `true` while this option is the highlighted one.
     pub highlighted: Rc<dyn Fn() -> bool>,
+    /// The option is disabled.
     pub disabled: bool,
 }
 
@@ -814,26 +872,37 @@ pub fn select(
 
 // ---- combobox ----
 
+/// One option of a combobox.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComboOption {
+    /// Value stored in the model when picked.
     pub value: String,
+    /// Text shown and matched against the query.
     pub label: String,
+    /// Skipped by navigation and not pickable.
     pub disabled: bool,
 }
 
 impl ComboOption {
+    /// An enabled option.
     pub fn new(value: &str, label: &str) -> ComboOption {
         ComboOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
     }
 }
 
+/// Context handed to the combobox render closure.
 pub struct ComboCtx {
+    /// `true` while the option list is open.
     pub open: Rc<dyn Fn() -> bool>,
+    /// The text typed so far.
     pub query: Rc<dyn Fn() -> String>,
+    /// Hover, press and focus signals.
     pub ix: Ix,
+    /// Whether the combobox is disabled.
     pub disabled: Flag,
 }
 
+/// The default combobox filter: an empty query or a label containing it, ignoring case.
 pub fn default_filter(o: &ComboOption, q: &str) -> bool {
     q.is_empty() || o.label.to_lowercase().contains(&q.to_lowercase())
 }

@@ -3,20 +3,28 @@
 
 use crate::events::{Key, KeyEvent};
 
+/// Which arrow keys move the selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Orientation {
+    /// Up/Down (and `j`/`k`).
     #[default]
     Vertical,
+    /// Left/Right (and `h`/`l`).
     Horizontal,
+    /// All four arrows.
     Both,
 }
 
+/// Keyboard navigation settings for an indexed list.
 #[derive(Debug, Clone, Copy)]
 pub struct Nav {
+    /// Which arrow keys apply.
     pub orientation: Orientation,
+    /// Wrap around at the ends.
     pub looping: bool,
     /// `j`/`k`/`h`/`l` move too (on by default, like the TypeScript library).
     pub vim: bool,
+    /// Items a PageUp/PageDown jump covers (default 5).
     pub page: usize,
 }
 
@@ -27,18 +35,22 @@ impl Default for Nav {
 }
 
 impl Nav {
+    /// Default settings with horizontal orientation.
     pub fn horizontal() -> Nav {
         Nav { orientation: Orientation::Horizontal, ..Nav::default() }
     }
 
+    /// First index below `count` that is not disabled (`off`).
     pub fn first(count: usize, off: &dyn Fn(usize) -> bool) -> Option<usize> {
         (0..count).find(|&i| !off(i))
     }
 
+    /// Last index below `count` that is not disabled (`off`).
     pub fn last(count: usize, off: &dyn Fn(usize) -> bool) -> Option<usize> {
         (0..count).rev().find(|&i| !off(i))
     }
 
+    /// Next enabled index after `cur` (wrapping when `looping`), `None` if there is none.
     pub fn next(&self, count: usize, cur: Option<usize>, off: &dyn Fn(usize) -> bool) -> Option<usize> {
         if count == 0 {
             return None;
@@ -51,6 +63,7 @@ impl Nav {
         (start..count).find(|&i| !off(i))
     }
 
+    /// Previous enabled index before `cur` (wrapping when `looping`), `None` if there is none.
     pub fn prev(&self, count: usize, cur: Option<usize>, off: &dyn Fn(usize) -> bool) -> Option<usize> {
         if count == 0 {
             return None;

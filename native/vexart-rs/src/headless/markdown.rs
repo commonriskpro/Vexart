@@ -10,38 +10,85 @@ use crate::style::*;
 use crate::ui::{boxed, text, El};
 use vexart_core::Color;
 
+/// An inline span of a paragraph, heading or list item.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
+    /// Plain text.
     Text(String),
+    /// Strong emphasis (`**x**`); drawn with the theme's bold colour.
     Strong(Vec<Inline>),
+    /// Emphasis (`*x*`); drawn with the theme's italic colour.
     Em(Vec<Inline>),
+    /// Strikethrough (`~~x~~`).
     Del(Vec<Inline>),
+    /// Inline code (`` `x` ``), drawn as a tinted chip.
     Code(String),
-    Link { children: Vec<Inline>, href: String },
+    /// A hyperlink.
+    Link {
+        /// The link text.
+        children: Vec<Inline>,
+        /// The target URL.
+        href: String,
+    },
+    /// A hard line break.
     Break,
 }
 
+/// One item of a list, flattened: nesting is expressed by `level`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListItem {
     /// 0 for top-level items; nested list items follow their parent with a deeper level.
     pub level: u16,
+    /// The item's text.
     pub inlines: Vec<Inline>,
 }
 
+/// A block of a markdown document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    Heading { depth: u8, inlines: Vec<Inline> },
+    /// A heading.
+    Heading {
+        /// Level, 1 to 6.
+        depth: u8,
+        /// The heading text.
+        inlines: Vec<Inline>,
+    },
+    /// A paragraph.
     Paragraph(Vec<Inline>),
-    Code { lang: Option<String>, text: String },
+    /// A fenced or indented code block.
+    Code {
+        /// Language of the fence, if given.
+        lang: Option<String>,
+        /// The code, without the fences.
+        text: String,
+    },
+    /// A block quote holding blocks.
     Quote(Vec<Block>),
-    List { ordered: bool, start: u64, items: Vec<ListItem> },
+    /// A list.
+    List {
+        /// Numbered instead of bulleted.
+        ordered: bool,
+        /// Number of the first item (ordered lists).
+        start: u64,
+        /// The items, nested ones flattened with a deeper `level`.
+        items: Vec<ListItem>,
+    },
+    /// A horizontal rule.
     Rule,
-    Table { header: Vec<String>, rows: Vec<Vec<String>> },
+    /// A GFM table.
+    Table {
+        /// Header cells.
+        header: Vec<String>,
+        /// Body rows of cells.
+        rows: Vec<Vec<String>>,
+    },
+    /// Raw HTML, shown as text.
     Html(String),
     /// Blank-line separation between two top-level blocks (renders as a half-line spacer).
     Space,
 }
 
+/// Parse CommonMark plus GFM tables and strikethrough into blocks; blank input gives no blocks.
 #[cfg(feature = "markdown")]
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -255,26 +302,42 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     out
 }
 
+/// Colours of a markdown view.
 #[derive(Clone)]
 pub struct MarkdownTheme {
+    /// Body text.
     pub fg: Paint,
+    /// Secondary text: code-block line numbers and raw HTML.
     pub muted: Paint,
+    /// Headings.
     pub heading: Paint,
+    /// Link text.
     pub link: Paint,
+    /// Strong text.
     pub bold: Paint,
+    /// Emphasised text.
     pub italic: Paint,
+    /// Inline code text.
     pub code_fg: Paint,
+    /// Inline code chip background.
     pub code_bg: Paint,
+    /// Code block background.
     pub code_block_bg: Paint,
+    /// Left bar of block quotes.
     pub blockquote_border: Paint,
+    /// List bullets and numbers.
     pub list_bullet: Paint,
+    /// Background of the table header row.
     pub table_bg: Paint,
+    /// Text of table header cells.
     pub table_header: Paint,
+    /// Horizontal rules.
     pub hr: Paint,
+    /// Struck-through text.
     pub del: Paint,
 }
 
-/// The headless defaults (`MD_DEFAULTS`): see [`CodeTheme`](super::code::CodeTheme)'s default
+/// The headless defaults (`MD_DEFAULTS`): see [`CodeTheme`]'s default
 /// for why `currentColor` becomes a fixed light grey.
 impl Default for MarkdownTheme {
     fn default() -> Self {

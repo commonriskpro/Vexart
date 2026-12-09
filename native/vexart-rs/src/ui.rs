@@ -59,6 +59,7 @@ pub fn canvas_ctx(w: u32, h: u32, draw: impl Fn(&mut crate::canvas::CanvasContex
     })
 }
 
+/// Builder for one element: style, handlers and children, mounted into the tree later.
 pub struct El {
     pub(crate) text: Option<String>,
     pub(crate) style: Style,
@@ -78,6 +79,7 @@ impl El {
     }
 }
 
+/// Starts an empty box element.
 pub fn boxed() -> El {
     El {
         text: None,
@@ -106,7 +108,9 @@ pub fn text(content: impl IntoReactive<String>) -> El {
     el
 }
 
+/// Things that can be passed to `children`: a single element, a collection or a list of them.
 pub trait IntoChildren {
+    /// Appends the elements this value stands for to `out`.
     fn push_into(self, out: &mut Vec<El>);
 }
 
@@ -161,16 +165,19 @@ impl El {
         self.ext.get_or_insert_with(Default::default)
     }
 
+    /// Lay children out left to right.
     pub fn row(mut self) -> Self {
         self.style.dir = Dir::Row;
         self
     }
 
+    /// Lay children out top to bottom.
     pub fn column(mut self) -> Self {
         self.style.dir = Dir::Column;
         self
     }
 
+    /// Space between children, in pixels.
     pub fn gap(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.style.gap = v, Change::Gap)
     }
@@ -192,10 +199,12 @@ impl El {
         self
     }
 
+    /// Width of the box.
     pub fn width(self, v: impl IntoReactive<Dim>) -> Self {
         self.prop(v, |e, v| e.style.width = v, Change::Width)
     }
 
+    /// Height of the box.
     pub fn height(self, v: impl IntoReactive<Dim>) -> Self {
         self.prop(v, |e, v| e.style.height = v, Change::Height)
     }
@@ -214,25 +223,30 @@ impl El {
         self
     }
 
+    /// Flex-grow factor.
     pub fn grow(mut self, v: f32) -> Self {
         self.style.grow = v;
         self
     }
 
+    /// Cross-axis alignment of the children.
     pub fn align(mut self, v: Align) -> Self {
         self.style.align = v;
         self
     }
 
+    /// Distribution of the children along the main axis.
     pub fn justify(mut self, v: Justify) -> Self {
         self.style.justify = v;
         self
     }
 
+    /// Background colour.
     pub fn bg(self, v: impl IntoReactive<Color>) -> Self {
         self.prop(v, |e, v| e.style.bg = v, Change::Bg)
     }
 
+    /// Uniform corner radius, in pixels.
     pub fn radius(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.style.radius = [v; 4], |v| Change::Radius([v; 4]))
     }
@@ -258,6 +272,7 @@ impl El {
         self.prop(v, |e, v| e.style.border_sides = v, Change::BorderSides)
     }
 
+    /// Left border of `width` pixels in `color`.
     pub fn border_left(mut self, width: f32, color: Color) -> Self {
         let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
         s[3] = width;
@@ -266,6 +281,7 @@ impl El {
         self
     }
 
+    /// Right border of `width` pixels in `color`.
     pub fn border_right(mut self, width: f32, color: Color) -> Self {
         let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
         s[1] = width;
@@ -274,6 +290,7 @@ impl El {
         self
     }
 
+    /// Top border of `width` pixels in `color`.
     pub fn border_top(mut self, width: f32, color: Color) -> Self {
         let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
         s[0] = width;
@@ -282,6 +299,7 @@ impl El {
         self
     }
 
+    /// Bottom border of `width` pixels in `color`.
     pub fn border_bottom(mut self, width: f32, color: Color) -> Self {
         let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
         s[2] = width;
@@ -290,6 +308,7 @@ impl El {
         self
     }
 
+    /// Linear gradient fill.
     pub fn gradient(self, v: impl IntoReactive<Option<LinearGradient>>) -> Self {
         self.prop(v, |e, v| e.fx_mut().gradient = v.map(Into::into), |v| Change::Gradient(v.map(Into::into)))
     }
@@ -299,6 +318,7 @@ impl El {
         self.prop(v, |e, v| e.fx_mut().gradient = v, Change::Gradient)
     }
 
+    /// Single drop shadow (replaces any others).
     pub fn shadow(self, v: impl IntoReactive<Option<BoxShadow>>) -> Self {
         self.prop(v, |e, v| e.fx_mut().shadows = [v, None, None, None], Change::Shadow)
     }
@@ -312,6 +332,7 @@ impl El {
         self.prop(slots, |e, v| e.fx_mut().shadows = v, Change::Shadows)
     }
 
+    /// Outer glow around the box.
     pub fn glow(self, v: impl IntoReactive<Option<Glow>>) -> Self {
         self.prop(v, |e, v| e.fx_mut().glow = v, Change::Glow)
     }
@@ -352,6 +373,7 @@ impl El {
         self.prop(v, |e, v| e.style.passthrough = v, Change::Passthrough)
     }
 
+    /// Uniform margin, in pixels.
     pub fn margin(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.style.margin = [v; 4], |v| Change::Margin([v; 4]))
     }
@@ -361,36 +383,43 @@ impl El {
         self.prop(v, |e, v| e.style.margin = v, Change::Margin)
     }
 
+    /// Margin of `x` pixels left and right and `y` pixels top and bottom.
     pub fn margin_xy(mut self, x: f32, y: f32) -> Self {
         self.style.margin = [y, x, y, x];
         self
     }
 
+    /// Minimum width, in pixels.
     pub fn min_width(mut self, v: f32) -> Self {
         self.style.min[0] = Some(v);
         self
     }
 
+    /// Minimum height, in pixels.
     pub fn min_height(mut self, v: f32) -> Self {
         self.style.min[1] = Some(v);
         self
     }
 
+    /// Maximum width, in pixels.
     pub fn max_width(mut self, v: f32) -> Self {
         self.style.max[0] = Some(v);
         self
     }
 
+    /// Maximum height, in pixels.
     pub fn max_height(mut self, v: f32) -> Self {
         self.style.max[1] = Some(v);
         self
     }
 
+    /// Flex-shrink factor.
     pub fn shrink(mut self, v: f32) -> Self {
         self.style.shrink = Some(v);
         self
     }
 
+    /// This box's own cross-axis alignment, overriding the parent's.
     pub fn align_self(mut self, v: Align) -> Self {
         self.style.align_self = Some(v);
         self
@@ -426,18 +455,22 @@ impl El {
     }
 
     // text props
+    /// Text colour.
     pub fn color(self, v: impl IntoReactive<Color>) -> Self {
         self.prop(v, |e, v| e.tstyle.color = v, Change::TextColor)
     }
 
+    /// Font size, in pixels.
     pub fn size(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.tstyle.size = v, Change::TextSize)
     }
 
+    /// Font weight (100..=900).
     pub fn weight(self, v: impl IntoReactive<u16>) -> Self {
         self.prop(v, |e, v| e.tstyle.weight = v, Change::TextWeight)
     }
 
+    /// Italic face.
     pub fn italic(self, v: impl IntoReactive<bool>) -> Self {
         self.prop(v, |e, v| e.tstyle.italic = v, Change::TextItalic)
     }
@@ -463,6 +496,7 @@ impl El {
         self
     }
 
+    /// Horizontal and vertical overflow behaviour.
     pub fn overflow(self, v: impl IntoReactive<[Overflow; 2]>) -> Self {
         self.prop(v, |e, v| e.style.overflow = v, Change::Overflow)
     }
@@ -487,6 +521,7 @@ impl El {
         self.prop(v, |e, v| e.ext().scroll = v, Change::Scroll)
     }
 
+    /// Remove the box from layout and paint.
     pub fn hidden(self, v: impl IntoReactive<bool>) -> Self {
         self.prop(v, |e, v| e.style.hidden = v, Change::Hidden)
     }
@@ -497,6 +532,7 @@ impl El {
         self.prop(Some([x, y]), |e, v| e.style.abs = v, Change::Position)
     }
 
+    /// Scrollbar thumb colour (transparent hides it).
     pub fn scrollbar(self, v: impl IntoReactive<Color>) -> Self {
         self.prop(v, |e, v| e.style.scrollbar = v, Change::Scrollbar)
     }
@@ -520,16 +556,19 @@ impl El {
         self
     }
 
+    /// Background colour while hovered.
     pub fn hover_bg(mut self, c: Color) -> Self {
         self.ext().states[0].bg = Some(c);
         self
     }
 
+    /// Border colour while hovered.
     pub fn hover_border(mut self, c: Color) -> Self {
         self.ext().states[0].border = Some(c);
         self
     }
 
+    /// Text colour while hovered.
     pub fn hover_color(mut self, c: Color) -> Self {
         self.ext().states[0].text = Some(c);
         self
@@ -542,16 +581,19 @@ impl El {
         self
     }
 
+    /// Background colour while focused.
     pub fn focus_bg(mut self, c: Color) -> Self {
         self.ext().states[1].bg = Some(c);
         self
     }
 
+    /// Border colour while focused.
     pub fn focus_border(mut self, c: Color) -> Self {
         self.ext().states[1].border = Some(c);
         self
     }
 
+    /// Text colour while focused.
     pub fn focus_color(mut self, c: Color) -> Self {
         self.ext().states[1].text = Some(c);
         self
@@ -564,16 +606,19 @@ impl El {
         self
     }
 
+    /// Background colour while pressed.
     pub fn active_bg(mut self, c: Color) -> Self {
         self.ext().states[2].bg = Some(c);
         self
     }
 
+    /// Border colour while pressed.
     pub fn active_border(mut self, c: Color) -> Self {
         self.ext().states[2].border = Some(c);
         self
     }
 
+    /// Text colour while pressed.
     pub fn active_color(mut self, c: Color) -> Self {
         self.ext().states[2].text = Some(c);
         self
@@ -600,10 +645,12 @@ impl El {
         self.on(Class::Press, f)
     }
 
+    /// Handler for a mouse button pressed over the node.
     pub fn on_mouse_down(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::MouseDown, f)
     }
 
+    /// Handler for a mouse button released over the node.
     pub fn on_mouse_up(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::MouseUp, f)
     }
@@ -613,6 +660,7 @@ impl El {
         self.on(Class::Enter, f)
     }
 
+    /// Handler for the pointer leaving the node.
     pub fn on_leave(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::Leave, f)
     }
@@ -622,6 +670,7 @@ impl El {
         self.on(Class::Key, f)
     }
 
+    /// Handler for pasted text.
     pub fn on_paste(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::Paste, f)
     }
@@ -636,10 +685,12 @@ impl El {
         self.on(Class::Drag, f)
     }
 
+    /// Handler for the node gaining keyboard focus.
     pub fn on_focus(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::Focus, f)
     }
 
+    /// Handler for the node losing keyboard focus.
     pub fn on_blur(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::Blur, f)
     }
@@ -676,6 +727,7 @@ impl El {
         self
     }
 
+    /// Row tracks of a grid container.
     pub fn grid_rows(mut self, tracks: Vec<Track>) -> Self {
         self.grid_mut().rows = tracks;
         self
@@ -689,6 +741,7 @@ impl El {
         self
     }
 
+    /// Auto-placement direction of a grid container.
     pub fn grid_flow(mut self, flow: Flow) -> Self {
         self.grid_mut().flow = flow;
         self
@@ -713,16 +766,19 @@ impl El {
         self
     }
 
+    /// Default horizontal alignment of items within their grid cells.
     pub fn grid_justify_items(mut self, v: Align) -> Self {
         self.grid_mut().justify_items = Some(v);
         self
     }
 
+    /// Distribution of the grid's columns within the container.
     pub fn grid_justify_content(mut self, v: Justify) -> Self {
         self.grid_mut().justify_content = Some(v);
         self
     }
 
+    /// Distribution of the grid's rows within the container.
     pub fn grid_align_content(mut self, v: Justify) -> Self {
         self.grid_mut().align_content = Some(v);
         self
@@ -734,6 +790,7 @@ impl El {
         self
     }
 
+    /// Row placement of a grid item, from line `start` to line `end`.
     pub fn grid_row(mut self, start: Line, end: Line) -> Self {
         self.style.grid_item.row = [start, end];
         self
@@ -744,6 +801,7 @@ impl El {
         self.grid_col(Line::Auto, Line::Span(n))
     }
 
+    /// Span `n` grid rows.
     pub fn row_span(self, n: u16) -> Self {
         self.grid_row(Line::Auto, Line::Span(n))
     }
@@ -754,6 +812,7 @@ impl El {
         self
     }
 
+    /// This grid item's own horizontal alignment within its cell.
     pub fn justify_self(mut self, v: Align) -> Self {
         self.style.grid_item.justify_self = Some(v);
         self
@@ -765,11 +824,13 @@ impl El {
         self
     }
 
+    /// Appends one child.
     pub fn child(mut self, c: impl Into<El>) -> Self {
         self.children.push(c.into());
         self
     }
 
+    /// Appends several children.
     pub fn children(mut self, c: impl IntoChildren) -> Self {
         c.push_into(&mut self.children);
         self

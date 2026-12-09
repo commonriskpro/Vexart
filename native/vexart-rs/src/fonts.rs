@@ -18,12 +18,16 @@ use std::collections::HashMap;
 pub struct FontDescriptor {
     /// A CSS-like family list, comma separated (`"JetBrains Mono, monospace"`).
     pub family: String,
+    /// Font size in pixels.
     pub size: f32,
+    /// CSS weight (100..=900); `None` is the family default.
     pub weight: Option<u16>,
+    /// Whether the italic face is used.
     pub italic: bool,
 }
 
 impl FontDescriptor {
+    /// A descriptor with the default weight and upright style.
     pub fn new(family: &str, size: f32) -> Self {
         Self { family: family.to_owned(), size, weight: None, italic: false }
     }

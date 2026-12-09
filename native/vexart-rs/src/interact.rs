@@ -23,6 +23,7 @@ use crate::events::*;
 use crate::paint::{scrollbar_thumb, SCROLLBAR_INSET, SCROLLBAR_THICK};
 use crate::tree::{NodeId, FLAG_ACTIVE, FLAG_FOCUS, FLAG_HOVER};
 
+/// Interaction state of an app: hover, active, focus, pointer position and pending input.
 pub struct State {
     /// Hovered node and its ancestors, leaf first.
     pub(crate) hover: Vec<NodeId>,
@@ -106,6 +107,7 @@ impl App {
         self.inbuf = events;
     }
 
+    /// Route one input event: subscribers first, then focus, hover, press and scroll handling.
     pub fn dispatch_input(&mut self, input: Input) {
         // Subscribers (`hooks::on_input`) see every input first and may consume it.
         if self.in_root(|| crate::hooks::dispatch(&input)) {
@@ -128,6 +130,7 @@ impl App {
         }
     }
 
+    /// The focused node, if it still exists.
     pub fn focused(&self) -> Option<NodeId> {
         self.ix.focus.filter(|&f| self.tree.node(f).is_some())
     }
@@ -142,6 +145,7 @@ impl App {
         self.ix.quit
     }
 
+    /// Ask the run loop to exit.
     pub fn request_quit(&mut self) {
         self.ix.quit = true;
     }
@@ -151,6 +155,7 @@ impl App {
         std::mem::take(&mut self.ix.resize)
     }
 
+    /// Last pointer position in frame pixels `(x, y)`.
     pub fn mouse_position(&self) -> (f32, f32) {
         self.ix.mouse
     }

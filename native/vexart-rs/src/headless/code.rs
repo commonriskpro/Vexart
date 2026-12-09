@@ -13,25 +13,35 @@ use std::rc::Rc;
 use std::time::Duration;
 use vexart_core::Color;
 
+/// Height of one code row, in px.
 pub const LINE_HEIGHT: f32 = 17.0;
+/// Width of one monospace character cell, in px (gutter widths are multiples of it).
 pub const CHAR_WIDTH: f32 = 9.0;
 
 /// A run of text and its colour (`None`: the theme foreground).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
+    /// The text of the run.
     pub text: String,
+    /// Its colour; `None` uses the theme foreground.
     pub color: Option<Color>,
 }
 
 /// `(content, language) -> lines of tokens`.
 pub type Highlighter = Rc<dyn Fn(&str, Option<&str>) -> Vec<Vec<Token>>>;
 
+/// Visual tokens of a code block.
 #[derive(Clone)]
 pub struct CodeTheme {
+    /// Block background.
     pub bg: Paint,
+    /// Foreground of tokens without a colour.
     pub fg: Paint,
+    /// Foreground of the line-number gutter.
     pub line_number_fg: Paint,
+    /// Corner radius, in px.
     pub radius: f32,
+    /// Padding around the lines, in px.
     pub padding: f32,
 }
 
@@ -45,13 +55,21 @@ impl Default for CodeTheme {
     }
 }
 
+/// Options of a code block.
 pub struct CodeOpts {
+    /// Language hint passed to the highlighter.
     pub language: Option<String>,
+    /// Tokenizer; without one the content shows as plain text.
     pub highlighter: Option<Highlighter>,
+    /// Show the line-number gutter.
     pub line_numbers: bool,
+    /// Streaming content: plain text first, highlighted after a 150 ms pause.
     pub streaming: bool,
+    /// Width of the block.
     pub width: Dim,
+    /// Height of the block.
     pub height: Dim,
+    /// Colours and spacing.
     pub theme: CodeTheme,
 }
 

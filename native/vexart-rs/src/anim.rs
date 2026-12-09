@@ -18,24 +18,37 @@ const TICK: Duration = Duration::from_micros(16_667);
 /// Easing curves over `t` in 0..1 (same set as the TypeScript `easing`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Easing {
+    /// Constant rate.
     Linear,
+    /// Starts slow, accelerates (quadratic).
     EaseIn,
+    /// Starts fast, decelerates (quadratic).
     EaseOut,
+    /// Slow at both ends (quadratic); the default.
     #[default]
     EaseInOut,
+    /// Cubic ease in.
     EaseInCubic,
+    /// Cubic ease out.
     EaseOutCubic,
+    /// Cubic ease in and out.
     EaseInOutCubic,
+    /// Quartic ease in.
     EaseInQuart,
+    /// Quartic ease out.
     EaseOutQuart,
+    /// Quartic ease in and out.
     EaseInOutQuart,
+    /// Overshoots the target slightly, then settles.
     EaseOutBack,
+    /// Oscillates around the target before settling.
     EaseOutElastic,
     /// CSS-style cubic bezier through (0,0), (x1,y1), (x2,y2), (1,1).
     CubicBezier(f32, f32, f32, f32),
 }
 
 impl Easing {
+    /// The eased progress for linear progress `t` (clamped to 0..1).
     pub fn apply(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
@@ -105,10 +118,14 @@ impl Easing {
     }
 }
 
+/// Timing of a tween: how long, with which curve, after which delay.
 #[derive(Clone, Copy, Debug)]
 pub struct TransitionConfig {
+    /// Length of the tween (default 300 ms).
     pub duration: Duration,
+    /// Curve applied to the progress (default `EaseInOut`).
     pub easing: Easing,
+    /// Wait before the tween starts.
     pub delay: Duration,
 }
 
@@ -118,10 +135,14 @@ impl Default for TransitionConfig {
     }
 }
 
+/// Parameters of a damped spring.
 #[derive(Clone, Copy, Debug)]
 pub struct SpringConfig {
+    /// Spring constant: higher pulls harder toward the target.
     pub stiffness: f32,
+    /// Damping coefficient: higher settles with less oscillation.
     pub damping: f32,
+    /// Mass of the animated value: higher is slower to move and to stop.
     pub mass: f32,
     /// Settled when both the velocity and the distance to the target are below this.
     pub precision: f32,

@@ -1,6 +1,6 @@
 //! Styled components: the Void design system on top of `headless`, with colours from the
 //! reactive [`Theme`](crate::theme::Theme). Every component is a small builder (`button("Save")
-//! .variant(Variant::Outline)`) that converts into an [`El`] (`.into()`, or directly as a child).
+//! .variant(Variant::Outline)`) that converts into an [`El`](crate::El) (`.into()`, or directly as a child).
 
 pub mod collections;
 pub mod display;

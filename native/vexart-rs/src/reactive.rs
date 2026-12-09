@@ -16,6 +16,7 @@ pub use sycamore_reactive::{
 
 /// Something an effect asks the app to do on the tree at the next frame.
 pub enum Pending {
+    /// Apply a property change to a node.
     Change(NodeId, Change),
     /// Structural change of a dynamic region (see `dynamic`).
     Op(Op),
@@ -30,6 +31,7 @@ pub enum FocusOp {
     Scope(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
     /// Leave the innermost focus scope, restoring the previous focus.
     Release,
+    /// Focus the node.
     Focus(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
     /// Focus the first focusable node inside the node (or clear focus when it has none).
     FirstIn(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
@@ -77,17 +79,22 @@ pub fn take_pending(scratch: &mut Vec<Pending>) {
     QUEUE.with(|q| std::mem::swap(&mut *q.borrow_mut(), scratch));
 }
 
+/// Number of queued pending operations.
 pub fn pending_len() -> usize {
     QUEUE.with(|q| q.borrow().len())
 }
 
 /// A prop value: fixed, or recomputed from signals.
 pub enum Reactive<T> {
+    /// A fixed value.
     Static(T),
+    /// A value recomputed from signals each time it is read.
     Dyn(Box<dyn Fn() -> T>),
 }
 
+/// Conversion of values and closures into a `Reactive` prop.
 pub trait IntoReactive<T> {
+    /// Wrap `self` as a static or dynamic prop.
     fn into_reactive(self) -> Reactive<T>;
 }
 

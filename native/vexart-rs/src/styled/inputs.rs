@@ -19,26 +19,41 @@ fn t_paint(f: fn(&theme::Theme) -> Color) -> Paint {
 
 // ---- button ----
 
+/// Button colour style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Variant {
+    /// Default look.
     #[default]
     Default,
+    /// Secondary (muted) look.
     Secondary,
+    /// Transparent with a border.
     Outline,
+    /// Transparent, highlighted on hover.
     Ghost,
+    /// Danger look.
     Destructive,
+    /// Looks like a link, no fill.
     Link,
 }
 
+/// Button size preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Size {
+    /// Extra small (24 px high).
     Xs,
+    /// Small.
     Sm,
+    /// Default look.
     #[default]
     Default,
+    /// Large.
     Lg,
+    /// Square 36 px for an icon.
     Icon,
+    /// Square 32 px for an icon.
     IconSm,
+    /// Square 40 px for an icon.
     IconLg,
 }
 
@@ -64,6 +79,7 @@ fn size_spec(s: Size) -> SizeSpec {
     }
 }
 
+/// Button; build it with `button`.
 pub struct Button {
     label: Reactive<String>,
     variant: Variant,
@@ -73,23 +89,28 @@ pub struct Button {
     content: Option<El>,
 }
 
+/// A button with a text label.
 pub fn button(label: impl IntoReactive<String>) -> Button {
     Button { label: label.into_reactive(), variant: Variant::Default, size: Size::Default, disabled: no(), on_press: Rc::new(|| {}), content: None }
 }
 
 impl Button {
+    /// Sets the visual variant.
     pub fn variant(mut self, v: Variant) -> Self {
         self.variant = v;
         self
     }
+    /// Sets the size preset.
     pub fn size(mut self, s: Size) -> Self {
         self.size = s;
         self
     }
+    /// Ignores presses and dims the button while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called when the button is pressed.
     pub fn on_press(mut self, f: impl Fn() + 'static) -> Self {
         self.on_press = Rc::new(f);
         self
@@ -100,6 +121,7 @@ impl Button {
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Button { label, variant: v, size, disabled, on_press, content } = self;
         let ss = size_spec(size);
@@ -185,30 +207,36 @@ impl Button {
 
 // ---- checkbox / switch ----
 
+/// Checkbox; build it with `checkbox`.
 pub struct Checkbox {
     model: Model<bool>,
     label: Option<String>,
     disabled: Flag,
 }
 
+/// A checkbox bound to `checked`.
 pub fn checkbox(checked: impl Into<Model<bool>>) -> Checkbox {
     Checkbox { model: checked.into(), label: None, disabled: no() }
 }
 
 impl Checkbox {
+    /// Text shown next to the control.
     pub fn label(mut self, l: &str) -> Self {
         self.label = Some(l.to_owned());
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&bool) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Checkbox { model, label, disabled } = self;
         h::checkbox(model, disabled, move |ctx| {
@@ -242,30 +270,36 @@ impl Checkbox {
     }
 }
 
+/// On/off switch; build it with `switch`.
 pub struct Switch {
     model: Model<bool>,
     label: Option<String>,
     disabled: Flag,
 }
 
+/// An on/off switch bound to `checked`.
 pub fn switch(checked: impl Into<Model<bool>>) -> Switch {
     Switch { model: checked.into(), label: None, disabled: no() }
 }
 
 impl Switch {
+    /// Text shown next to the control.
     pub fn label(mut self, l: &str) -> Self {
         self.label = Some(l.to_owned());
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&bool) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         const TRACK_W: f32 = 36.0;
         const TRACK_H: f32 = 20.0;
@@ -306,6 +340,7 @@ impl Switch {
 
 // ---- radio group ----
 
+/// Group of radio options bound to a string value; build it with `radio_group`.
 pub struct RadioGroup {
     model: Model<String>,
     options: Vec<RadioOption>,
@@ -313,11 +348,13 @@ pub struct RadioGroup {
     row: bool,
 }
 
+/// A group of radio buttons bound to `value`, one per option.
 pub fn radio_group(value: impl Into<Model<String>>, options: Vec<RadioOption>) -> RadioGroup {
     RadioGroup { model: value.into(), options, disabled: no(), row: false }
 }
 
 impl RadioGroup {
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
@@ -327,11 +364,13 @@ impl RadioGroup {
         self.row = true;
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let RadioGroup { model, options, disabled, row } = self;
         let gd = disabled.clone();
@@ -374,6 +413,7 @@ impl RadioGroup {
 
 // ---- slider ----
 
+/// Horizontal slider bound to an f32; build it with `slider`.
 pub struct Slider {
     model: Model<f32>,
     opts: SliderOpts,
@@ -382,41 +422,50 @@ pub struct Slider {
     show_value: bool,
 }
 
+/// A slider bound to `value` (range 0 to 100 by default).
 pub fn slider(value: impl Into<Model<f32>>) -> Slider {
     Slider { model: value.into(), opts: SliderOpts::default(), disabled: no(), width: 220.0, show_value: true }
 }
 
 impl Slider {
+    /// Sets the minimum and maximum value.
     pub fn range(mut self, min: f32, max: f32) -> Self {
         self.opts.min = min;
         self.opts.max = max;
         self
     }
+    /// Increment of arrow-key and drag steps.
     pub fn step(mut self, s: f32) -> Self {
         self.opts.step = s;
         self
     }
+    /// Increment of PageUp/PageDown steps.
     pub fn large_step(mut self, s: f32) -> Self {
         self.opts.large_step = Some(s);
         self
     }
+    /// Track width in pixels (default 220).
     pub fn width(mut self, w: f32) -> Self {
         self.width = w;
         self
     }
+    /// Shows the numeric value next to the slider (default true).
     pub fn show_value(mut self, v: bool) -> Self {
         self.show_value = v;
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&f32) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Slider { model, opts, disabled, width, show_value } = self;
         let wrap_model = model.clone();
@@ -469,6 +518,7 @@ fn editor_theme(size: f32) -> EditorTheme {
     }
 }
 
+/// Single-line text input; build it with `input`.
 pub struct Input {
     value: Model<String>,
     placeholder: String,
@@ -477,32 +527,39 @@ pub struct Input {
     on_submit: Option<Rc<dyn Fn(String)>>,
 }
 
+/// A single-line text input bound to `value`.
 pub fn input(value: impl Into<Model<String>>) -> Input {
     Input { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), on_submit: None }
 }
 
 impl Input {
+    /// Text shown while the field is empty.
     pub fn placeholder(mut self, p: &str) -> Self {
         self.placeholder = p.to_owned();
         self
     }
+    /// Field width (100% by default).
     pub fn width(mut self, w: Dim) -> Self {
         self.width = w;
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called with the current text when Enter is pressed.
     pub fn on_submit(mut self, f: impl Fn(String) + 'static) -> Self {
         self.on_submit = Some(Rc::new(f));
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.value = self.value.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Input { value, placeholder, disabled, width, on_submit } = self;
         let mut o = EditorOpts::new(value, editor_theme(font::SM));
@@ -526,6 +583,7 @@ impl Input {
     }
 }
 
+/// Multi-line text input; build it with `textarea`.
 pub struct Textarea {
     value: Model<String>,
     placeholder: String,
@@ -536,20 +594,24 @@ pub struct Textarea {
     key_bindings: Vec<crate::headless::editor::KeyBinding>,
 }
 
+/// A multi-line text input bound to `value`.
 pub fn textarea(value: impl Into<Model<String>>) -> Textarea {
     Textarea { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), height: px(120.0), on_submit: None, key_bindings: Vec::new() }
 }
 
 impl Textarea {
+    /// Text shown while the field is empty.
     pub fn placeholder(mut self, p: &str) -> Self {
         self.placeholder = p.to_owned();
         self
     }
+    /// Sets the width and height (100% by 120 px by default).
     pub fn size(mut self, w: Dim, h: Dim) -> Self {
         self.width = w;
         self.height = h;
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
@@ -564,11 +626,13 @@ impl Textarea {
         self.key_bindings = bindings;
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.value = self.value.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Textarea { value, placeholder, disabled, width, height, on_submit, key_bindings } = self;
         // The TypeScript textarea draws 14 px text on 17 px lines whatever the theme says.
@@ -643,6 +707,7 @@ fn field_box(width: Dim, focus: crate::reactive::Signal<bool>, dis: Flag, open: 
         .children((boxed().grow(1.0).child(body), text(move || (if open() { "^" } else { "v" }).to_owned()).size(font::XS).color(tok(|t| t.muted_foreground))))
 }
 
+/// Dropdown select bound to the chosen option value; build it with `select`.
 pub struct Select {
     model: Model<String>,
     options: Vec<SelectOption>,
@@ -651,11 +716,13 @@ pub struct Select {
     width: Dim,
 }
 
+/// A dropdown select bound to `value` over `options`.
 pub fn select(value: impl Into<Model<String>>, options: Vec<SelectOption>) -> Select {
     Select { model: value.into(), options, placeholder: "Select…".to_owned(), disabled: no(), width: Dim::Grow }
 }
 
 impl Select {
+    /// Text shown while the field is empty.
     pub fn placeholder(mut self, p: &str) -> Self {
         self.placeholder = p.to_owned();
         self
@@ -665,15 +732,18 @@ impl Select {
         self.width = w.into();
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Select { model, options, placeholder, disabled, width } = self;
         h::select(
@@ -698,6 +768,7 @@ impl Select {
     }
 }
 
+/// Filterable select bound to the chosen option value; build it with `combobox`.
 pub struct Combobox {
     model: Model<String>,
     options: Vec<ComboOption>,
@@ -707,11 +778,13 @@ pub struct Combobox {
     filter: fn(&ComboOption, &str) -> bool,
 }
 
+/// A filterable select bound to `value` over `options`.
 pub fn combobox(value: impl Into<Model<String>>, options: Vec<ComboOption>) -> Combobox {
     Combobox { model: value.into(), options, placeholder: "Search…".to_owned(), disabled: no(), width: Dim::Grow, filter: h::default_filter }
 }
 
 impl Combobox {
+    /// Text shown while the field is empty.
     pub fn placeholder(mut self, p: &str) -> Self {
         self.placeholder = p.to_owned();
         self
@@ -721,19 +794,23 @@ impl Combobox {
         self.width = w.into();
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Replaces the predicate matching an option against the typed text.
     pub fn filter(mut self, f: fn(&ComboOption, &str) -> bool) -> Self {
         self.filter = f;
         self
     }
+    /// Called with the new value whenever it changes.
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.model = self.model.on_change(f);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Combobox { model, options, placeholder, disabled, width, filter } = self;
         h::combobox(

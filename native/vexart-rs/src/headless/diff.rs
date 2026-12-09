@@ -6,29 +6,44 @@ use crate::style::*;
 use crate::ui::{boxed, text, El};
 use vexart_core::Color;
 
+/// Kind of a diff line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineType {
+    /// An unchanged line (space prefix).
     Context,
+    /// An added line (`+`).
     Added,
+    /// A removed line (`-`).
     Removed,
+    /// A hunk (`@@`) or file header line.
     Header,
 }
 
+/// One parsed line of a unified diff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffLine {
+    /// What kind of line it is.
     pub kind: LineType,
+    /// The text without the `+`, `-` or space prefix.
     pub content: String,
+    /// Line number in the old file (`None` for added and header lines).
     pub old: Option<u32>,
+    /// Line number in the new file (`None` for removed and header lines).
     pub new: Option<u32>,
 }
 
+/// Counts of changed lines in a diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffStats {
+    /// Number of added lines.
     pub added: usize,
+    /// Number of removed lines.
     pub removed: usize,
+    /// Added plus removed.
     pub total: usize,
 }
 
+/// Count the added and removed lines of `lines`.
 pub fn diff_stats(lines: &[DiffLine]) -> DiffStats {
     let added = lines.iter().filter(|l| l.kind == LineType::Added).count();
     let removed = lines.iter().filter(|l| l.kind == LineType::Removed).count();
@@ -77,21 +92,36 @@ pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
     out
 }
 
+/// Visual tokens of a diff view.
 #[derive(Clone)]
 pub struct DiffTheme {
+    /// Foreground of the line content.
     pub fg: Paint,
+    /// Foreground of the blank sign column of context lines.
     pub muted: Paint,
+    /// Background of the whole view.
     pub bg: Paint,
+    /// Corner radius, in px.
     pub radius: f32,
+    /// Background of added lines.
     pub added_bg: Color,
+    /// Background of removed lines.
     pub removed_bg: Color,
+    /// Background of context lines.
     pub context_bg: Color,
+    /// Colour of the `+` sign.
     pub added_sign: Color,
+    /// Colour of the `-` sign.
     pub removed_sign: Color,
+    /// Foreground of the line numbers.
     pub line_number_fg: Paint,
+    /// Background of the line-number gutter.
     pub line_number_bg: Paint,
+    /// Background of header lines.
     pub header_bg: Paint,
+    /// Foreground of header lines.
     pub header_fg: Paint,
+    /// Horizontal padding of header rows, in px.
     pub line_padding: f32,
 }
 

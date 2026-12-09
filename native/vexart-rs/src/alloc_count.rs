@@ -10,6 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+/// The counting global allocator: install it with `#[global_allocator]` to read allocation counts.
 pub struct Counting;
 
 static ALLOCS: AtomicU64 = AtomicU64::new(0);

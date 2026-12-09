@@ -27,12 +27,17 @@ use vexart_core::{
     ShapeRect, Size, TextRun, WhiteSpaceMode, WordBreakMode,
 };
 
+/// A text node to draw in a segment.
 pub struct TextItem {
+    /// Tree node index of the text node.
     pub node: u32,
     /// Position in the coordinates of the surface the item is drawn on.
     pub x: f32,
+    /// Top edge in pixels.
     pub y: f32,
+    /// Width in pixels.
     pub w: f32,
+    /// Height in pixels.
     pub h: f32,
     /// Inherited opacity.
     pub alpha: f32,
@@ -45,23 +50,64 @@ pub enum Op {
     #[default]
     Draw,
     /// Start drawing onto a fresh transparent surface of `w` x `h` pixels.
-    Push { w: u32, h: u32 },
+    Push {
+        /// Surface width in pixels.
+        w: u32,
+        /// Surface height in pixels.
+        h: u32,
+    },
     /// Finish the surface and composite it into the previous one as the quad `corners`
     /// (top-left, top-right, bottom-right, bottom-left, in that surface's pixels), optionally
     /// rounded by `radius` and filtered first.
-    Pop { corners: [[f32; 2]; 4], radii: [f32; 4], filter: Option<BackdropFilter>, opacity: f32 },
+    Pop {
+        /// Destination quad corners.
+        corners: [[f32; 2]; 4],
+        /// Corner radii in pixels (top-left, top-right, bottom-right, bottom-left).
+        radii: [f32; 4],
+        /// Filter applied to the surface before compositing.
+        filter: Option<BackdropFilter>,
+        /// Opacity of the composite, 0..=1.
+        opacity: f32,
+    },
     /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
-    Backdrop { x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter },
+    Backdrop {
+        /// Left edge in pixels.
+        x: u32,
+        /// Top edge in pixels.
+        y: u32,
+        /// Width in pixels.
+        w: u32,
+        /// Height in pixels.
+        h: u32,
+        /// Corner radii in pixels (top-left, top-right, bottom-right, bottom-left).
+        radii: [f32; 4],
+        /// The filter applied to the pixels behind.
+        filter: BackdropFilter,
+    },
     /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
     /// crop/inset pair, `radius` rounds it.
-    Image { rect: [f32; 4], image: vexart_core::ImageId, fit: [f32; 2], radius: f32, opacity: f32 },
+    Image {
+        /// Destination `[x, y, w, h]` in pixels.
+        rect: [f32; 4],
+        /// The texture to draw.
+        image: vexart_core::ImageId,
+        /// Crop/inset pair of the fit mode.
+        fit: [f32; 2],
+        /// Corner radius in pixels.
+        radius: f32,
+        /// Opacity, 0..=1.
+        opacity: f32,
+    },
 }
 
 /// One unit of the draw plan.
 #[derive(Default)]
 pub struct Segment {
+    /// What the segment does.
     pub op: Op,
+    /// Draw commands of the segment.
     pub commands: CommandBuffer,
+    /// Text items drawn after the commands.
     pub texts: Vec<TextItem>,
     /// Hardware scissor `[x, y, w, h]` in the surface's pixels; `None` is the whole surface.
     pub scissor: Option<[u32; 4]>,
@@ -153,6 +199,7 @@ struct Surface {
     h: f32,
 }
 
+/// Reusable state that turns the tree into a list of draw segments.
 #[derive(Default)]
 pub struct PaintScratch {
     segs: Vec<Segment>,

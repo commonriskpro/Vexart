@@ -7,19 +7,24 @@ use crate::style::{Align, Justify};
 /// A track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Breadth {
+    /// Fixed length in pixels.
     Px(f32),
     /// Percent of the container, 0..=100.
     Pct(f32),
     /// A share of the free space.
     Fr(f32),
+    /// Sized by its content and the free space (`auto`).
     Auto,
+    /// Smallest size that fits the content.
     MinContent,
+    /// Size that fits the content without wrapping.
     MaxContent,
 }
 
 /// One entry of a track list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Track {
+    /// A single track size.
     One(Breadth),
     /// `minmax(min, max)`.
     MinMax(Breadth, Breadth),
@@ -29,29 +34,38 @@ pub enum Track {
     Repeat(Repeat, Vec<Track>),
 }
 
+/// How many times a `repeat()` repeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {
+    /// A fixed number of copies.
     Count(u16),
+    /// As many copies as fit; empty ones are kept.
     AutoFill,
+    /// As many copies as fit; empty ones collapse.
     AutoFit,
 }
 
+/// A track of `v` fractions of the free space.
 pub const fn fr(v: f32) -> Track {
     Track::One(Breadth::Fr(v))
 }
 
+/// A track of `v` pixels.
 pub const fn track_px(v: f32) -> Track {
     Track::One(Breadth::Px(v))
 }
 
+/// A track of `v` percent of the container (0..=100).
 pub const fn track_pct(v: f32) -> Track {
     Track::One(Breadth::Pct(v))
 }
 
+/// An `auto` track.
 pub const fn track_auto() -> Track {
     Track::One(Breadth::Auto)
 }
 
+/// A `minmax(min, max)` track.
 pub const fn minmax(min: Breadth, max: Breadth) -> Track {
     Track::MinMax(min, max)
 }
@@ -69,20 +83,26 @@ pub fn repeat_fill(tracks: Vec<Track>) -> Track {
 /// How auto-placed items fill the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Flow {
+    /// Fill row by row.
     #[default]
     Row,
+    /// Fill column by column.
     Column,
+    /// Fill row by row, backfilling earlier holes.
     RowDense,
+    /// Fill column by column, backfilling earlier holes.
     ColumnDense,
 }
 
 /// A grid line reference of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Line {
+    /// Placed automatically.
     #[default]
     Auto,
     /// 1-based line; negative counts from the end.
     At(i16),
+    /// Spans this many tracks.
     Span(u16),
 }
 
@@ -91,11 +111,14 @@ pub enum Line {
 pub struct GridItem {
     /// `[start, end]` of the row and the column.
     pub row: [Line; 2],
+    /// `[start, end]` of the column.
     pub col: [Line; 2],
+    /// Alignment of the item inside its cell along the inline axis; `None` uses the container default.
     pub justify_self: Option<Align>,
 }
 
 impl GridItem {
+    /// Whether the item has the default placement (what a plain child gets).
     pub fn is_default(&self) -> bool {
         *self == GridItem::default()
     }
@@ -104,20 +127,28 @@ impl GridItem {
 /// Container side of a grid.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GridContainer {
+    /// Explicit column tracks.
     pub columns: Vec<Track>,
+    /// Explicit row tracks.
     pub rows: Vec<Track>,
+    /// Size of columns created beyond the explicit ones.
     pub auto_columns: Vec<Track>,
+    /// Size of rows created beyond the explicit ones.
     pub auto_rows: Vec<Track>,
+    /// How auto-placed items fill the grid.
     pub flow: Flow,
     /// `[column gap, row gap]`; `None` uses the box's `gap` for both.
     pub gaps: Option<[f32; 2]>,
     /// Template rows of area names separated by spaces; `.` is an empty cell.
     pub areas: Vec<String>,
+    /// Alignment of the items inside their cells along the inline axis (`None`: stretch).
     pub justify_items: Option<Align>,
     /// Alignment of the items inside their cells across the block axis (`None`: stretch, like
     /// the TypeScript grid, whatever the box's own `align`).
     pub align_items: Option<Align>,
+    /// Distribution of the column tracks in the container when they do not fill it.
     pub justify_content: Option<Justify>,
+    /// Distribution of the row tracks in the container when they do not fill it.
     pub align_content: Option<Justify>,
 }
 

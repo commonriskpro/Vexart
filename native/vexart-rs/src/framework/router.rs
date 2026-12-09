@@ -303,6 +303,33 @@ pub struct RouterBuilder {
 }
 
 /// Start building a router over `routes`.
+///
+/// ```
+/// use vexart_core::{Gpu, TransportMode};
+/// use vexart_rs::framework::router::{route, router};
+/// use vexart_rs::{text, App, AppConfig, Presentation};
+///
+/// let config = AppConfig { width: 120, height: 40, gpu: Gpu::Lazy, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() };
+/// let mut shown = None;
+/// let _app = App::new(config, || {
+///     let r = router([
+///         route("/").view(|_| text("home").into()),
+///         route("/users/:id").view(|p| text(format!("user {}", p.param("id"))).into()),
+///     ])
+///     .not_found(|_| text("nothing here").into())
+///     .build();
+///     assert_eq!(r.path(), "/");
+///     assert!(r.push("/users/7"));
+///     assert_eq!(r.param("id"), "7");
+///     assert!(r.back());
+///     assert_eq!(r.path(), "/");
+///     r.push("/missing");
+///     assert!(!r.is_found());
+///     shown = Some(r.outlet());
+///     shown.take().unwrap()
+/// })
+/// .expect("lazy context");
+/// ```
 pub fn router(routes: impl IntoIterator<Item = Route>) -> RouterBuilder {
     RouterBuilder { routes: routes.into_iter().collect(), initial: "/".to_owned(), not_found: None }
 }

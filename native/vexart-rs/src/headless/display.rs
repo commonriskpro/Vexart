@@ -4,10 +4,13 @@
 use crate::ui::El;
 use std::rc::Rc;
 
+/// Context handed to the `progress_bar` render closure.
 pub struct ProgressCtx {
     /// 0.0..=1.0.
     pub ratio: Rc<dyn Fn() -> f32>,
+    /// The current value, in `0.0..=max`.
     pub value: Rc<dyn Fn() -> f32>,
+    /// The value that counts as 100%.
     pub max: f32,
 }
 

@@ -8,8 +8,11 @@ use crate::events::{Key, KeyEvent};
 /// is `Some` and differs from `cursor`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Doc {
+    /// The whole text.
     pub text: String,
+    /// Caret position, as a character index.
     pub cursor: usize,
+    /// The other end of the selection, as a character index; `None` when nothing is anchored.
     pub anchor: Option<usize>,
 }
 
@@ -22,8 +25,11 @@ pub struct Outcome {
     pub edited: bool,
     /// The selection should be copied to the clipboard (and removed when `cut`).
     pub copy: bool,
+    /// With `copy`: also remove the selection.
     pub cut: bool,
+    /// Undo was requested.
     pub undo: bool,
+    /// Redo was requested.
     pub redo: bool,
 }
 
@@ -36,14 +42,17 @@ fn is_word(c: char) -> bool {
 }
 
 impl Doc {
+    /// A document holding `text`, with the caret at the end and no selection.
     pub fn new(text: &str) -> Doc {
         Doc { text: text.to_owned(), cursor: text.chars().count(), anchor: None }
     }
 
+    /// Length in characters.
     pub fn len(&self) -> usize {
         self.text.chars().count()
     }
 
+    /// `true` when the text is empty.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -54,6 +63,7 @@ impl Doc {
         (a != self.cursor).then(|| (a.min(self.cursor), a.max(self.cursor)))
     }
 
+    /// The selected text, empty when there is no selection.
     pub fn selected_text(&self) -> String {
         self.selection().map(|(s, e)| self.text.chars().skip(s).take(e - s).collect()).unwrap_or_default()
     }
@@ -103,6 +113,7 @@ impl Doc {
         (start, start + len)
     }
 
+    /// Remove the selected text and put the caret at its start; `false` when there was no selection.
     pub fn delete_selection(&mut self) -> bool {
         let Some((s, e)) = self.selection() else {
             self.anchor = None;
@@ -115,6 +126,7 @@ impl Doc {
         true
     }
 
+    /// Insert `s` at the caret, replacing the selection if any.
     pub fn insert(&mut self, s: &str) {
         self.delete_selection();
         let at = byte_at(&self.text, self.cursor);
@@ -122,6 +134,7 @@ impl Doc {
         self.cursor += s.chars().count();
     }
 
+    /// Select the whole text (anchor at the start, caret at the end).
     pub fn select_all(&mut self) {
         self.anchor = Some(0);
         self.cursor = self.len();

@@ -28,7 +28,9 @@ use std::rc::Rc;
 /// A boolean that may be fixed, a signal or a closure.
 pub type Flag = Rc<dyn Fn() -> bool>;
 
+/// Conversion into a [`Flag`] from a bool, a signal, a closure or a ready flag.
 pub trait IntoFlag {
+    /// Convert `self` into a [`Flag`].
     fn into_flag(self) -> Flag;
 }
 impl IntoFlag for bool {
@@ -52,6 +54,7 @@ impl<F: Fn() -> bool + 'static> IntoFlag for F {
     }
 }
 
+/// A [`Flag`] that is always `false`.
 pub fn no() -> Flag {
     Rc::new(|| false)
 }
@@ -101,6 +104,7 @@ impl<T: Clone + 'static> Model<T> {
         (self.get)()
     }
 
+    /// Request a change of the value (written, or handed to the owner for a controlled model).
     pub fn set(&self, v: T) {
         (self.set)(v)
     }
@@ -147,12 +151,16 @@ impl From<usize> for Model<usize> {
 /// Pointer and focus state of one element, as signals.
 #[derive(Clone, Copy)]
 pub struct Ix {
+    /// `true` while the pointer is over the element.
     pub hover: Signal<bool>,
+    /// `true` while a mouse button is held down on the element.
     pub press: Signal<bool>,
+    /// `true` while the element has keyboard focus.
     pub focus: Signal<bool>,
 }
 
 impl Ix {
+    /// All three signals start `false`.
     pub fn new() -> Ix {
         Ix { hover: create_signal(false), press: create_signal(false), focus: create_signal(false) }
     }

@@ -18,6 +18,7 @@ fn framed(el: El) -> El {
 
 // ---- list ----
 
+/// Selectable list of text rows; build it with `list`.
 pub struct List {
     items: Vec<String>,
     selected: Model<Option<usize>>,
@@ -27,25 +28,30 @@ pub struct List {
     height: Option<Dim>,
 }
 
+/// A list of text rows; the selected index lives in `selected`.
 pub fn list(items: Vec<String>, selected: Model<Option<usize>>) -> List {
     List { items, selected, disabled: no(), on_select: Rc::new(|_| {}), width: None, height: None }
 }
 
 impl List {
+    /// Called with the row index when a row is chosen.
     pub fn on_select(mut self, f: impl Fn(usize) + 'static) -> Self {
         self.on_select = Rc::new(f);
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
+    /// Sets the list width and height.
     pub fn size(mut self, w: Dim, h: Dim) -> Self {
         self.width = Some(w);
         self.height = Some(h);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let List { items, selected, disabled, on_select, width, height } = self;
         let n = items.len();
@@ -79,6 +85,7 @@ impl List {
 
 // ---- virtual list ----
 
+/// A scrolling list that only builds the visible rows of `count` items, each `item_height` pixels high in a `height` pixel viewport.
 pub fn virtual_list(
     count: impl Fn() -> usize + 'static,
     item_height: f32,
@@ -96,6 +103,7 @@ pub fn virtual_list(
 
 // ---- table ----
 
+/// Table with a header row and selectable rows; build it with `table`.
 pub struct Table {
     columns: Vec<Column>,
     rows: Vec<Vec<String>>,
@@ -105,24 +113,29 @@ pub struct Table {
     on_select: Rc<dyn Fn(usize)>,
 }
 
+/// A table with a header from `columns` and the string cells in `rows`; `selected` holds the chosen row.
 pub fn table(columns: Vec<Column>, rows: Vec<Vec<String>>, selected: Model<Option<usize>>) -> Table {
     Table { columns, rows, selected, striped: true, disabled: no(), on_select: Rc::new(|_| {}) }
 }
 
 impl Table {
+    /// Alternates row backgrounds (default true).
     pub fn striped(mut self, s: bool) -> Self {
         self.striped = s;
         self
     }
+    /// Called with the row index when a row is chosen.
     pub fn on_select(mut self, f: impl Fn(usize) + 'static) -> Self {
         self.on_select = Rc::new(f);
         self
     }
+    /// Ignores interaction while the flag is true.
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
         self.disabled = d.into_flag();
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Table { columns, rows, selected, striped, disabled, on_select } = self;
         let ts = theme::theme();
@@ -168,29 +181,36 @@ impl Table {
 
 // ---- tabs ----
 
+/// Visual style of the tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabsVariant {
+    /// Pill-shaped active tab on a muted strip.
     #[default]
     Default,
+    /// Underlined active tab on a flat strip.
     Line,
 }
 
+/// Tab strip bound to the active index; build it with `tabs`.
 pub struct Tabs {
     tabs: Vec<Tab>,
     active: Model<usize>,
     variant: TabsVariant,
 }
 
+/// A tab strip over `tabs`, with the active index in `active`.
 pub fn tabs(tabs: Vec<Tab>, active: impl Into<Model<usize>>) -> Tabs {
     Tabs { tabs, active: active.into(), variant: TabsVariant::Default }
 }
 
 impl Tabs {
+    /// Sets the visual variant.
     pub fn variant(mut self, v: TabsVariant) -> Self {
         self.variant = v;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Tabs { tabs, active, variant } = self;
         let line = variant == TabsVariant::Line;
@@ -249,6 +269,7 @@ impl Tabs {
 
 // ---- scroll view ----
 
+/// Vertically scrolling container; build it with `scroll_view`.
 pub struct ScrollView {
     children: Vec<El>,
     width: Option<Dim>,
@@ -257,33 +278,40 @@ pub struct ScrollView {
     padding: f32,
 }
 
+/// An empty vertical scroll view.
 pub fn scroll_view() -> ScrollView {
     ScrollView { children: Vec::new(), width: None, height: None, gap: 0.0, padding: 0.0 }
 }
 
 impl ScrollView {
+    /// Sets the viewport width and height.
     pub fn size(mut self, w: Dim, h: Dim) -> Self {
         self.width = Some(w);
         self.height = Some(h);
         self
     }
+    /// Space between children, in pixels.
     pub fn gap(mut self, g: f32) -> Self {
         self.gap = g;
         self
     }
+    /// Inner padding on all sides, in pixels.
     pub fn padding(mut self, p: f32) -> Self {
         self.padding = p;
         self
     }
+    /// Appends one child.
     pub fn child(mut self, c: impl Into<El>) -> Self {
         self.children.push(c.into());
         self
     }
+    /// Appends several children.
     pub fn children(mut self, c: impl crate::ui::IntoChildren) -> Self {
         c.push_into(&mut self.children);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let ts = theme::theme();
         let el = boxed()

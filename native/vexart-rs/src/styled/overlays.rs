@@ -20,6 +20,7 @@ fn glass_panel(el: El, r: f32, pad: f32) -> El {
 
 // ---- dialog ----
 
+/// Modal dialog; build it with `dialog`.
 pub struct Dialog {
     open: Model<bool>,
     width: f32,
@@ -34,15 +35,18 @@ pub fn dialog(open: impl Into<Model<bool>>, content: impl Fn() -> El + 'static) 
 }
 
 impl Dialog {
+    /// Panel width in pixels (default 320).
     pub fn width(mut self, w: f32) -> Self {
         self.width = w;
         self
     }
+    /// Maximum width in pixels.
     pub fn max_width(mut self, w: f32) -> Self {
         self.max_width = w;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Dialog { open, width, max_width, content } = self;
         h::dialog(
@@ -62,20 +66,24 @@ impl Dialog {
     }
 }
 
+/// The title text of a dialog.
 pub fn dialog_title(t: impl IntoReactive<String>) -> El {
     text(t).size(font::LG).weight(weight::SEMIBOLD).color(tok(|t| t.card_foreground))
 }
 
+/// The muted description under a dialog title.
 pub fn dialog_description(t: impl IntoReactive<String>) -> El {
     text(t).size(font::SM).color(tok(|t| t.muted_foreground))
 }
 
+/// The right-aligned action row at the bottom of a dialog.
 pub fn dialog_footer(children: impl IntoChildren) -> El {
     boxed().row().justify(Justify::End).gap(space::S2).padding_xy(0.0, 0.0).margins([space::S2, 0.0, 0.0, 0.0]).children(children)
 }
 
 // ---- dropdown menu ----
 
+/// Dropdown menu; build it with `dropdown_menu`.
 pub struct DropdownMenu {
     trigger: El,
     entries: Vec<MenuEntry>,
@@ -89,11 +97,13 @@ pub fn dropdown_menu(trigger: impl Into<El>, entries: Vec<MenuEntry>) -> Dropdow
 }
 
 impl DropdownMenu {
+    /// Minimum width of the menu in pixels (default 128).
     pub fn min_width(mut self, w: f32) -> Self {
         self.min_width = w;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let DropdownMenu { trigger, entries, min_width } = self;
         let ts = theme::theme();
@@ -133,6 +143,7 @@ impl DropdownMenu {
 
 // ---- popover ----
 
+/// Floating panel anchored to a trigger; build it with `popover`.
 pub struct Popover {
     open: Model<bool>,
     trigger: El,
@@ -147,15 +158,18 @@ pub fn popover(open: impl Into<Model<bool>>, trigger: impl Into<El>, content: im
 }
 
 impl Popover {
+    /// Where the panel appears relative to the trigger.
     pub fn placement(mut self, p: Placement) -> Self {
         self.placement = p;
         self
     }
+    /// Fixed panel width in pixels (content width by default).
     pub fn width(mut self, w: f32) -> Self {
         self.width = Some(w);
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Popover { open, trigger, content, placement, width } = self;
         h::popover(
@@ -180,6 +194,7 @@ impl Popover {
 
 // ---- tooltip ----
 
+/// Hover label for a trigger; build it with `tooltip`.
 pub struct Tooltip {
     trigger: El,
     label: String,
@@ -193,15 +208,18 @@ pub fn tooltip(trigger: impl Into<El>, label: &str) -> Tooltip {
 }
 
 impl Tooltip {
+    /// Where the panel appears relative to the trigger.
     pub fn placement(mut self, p: Placement) -> Self {
         self.placement = p;
         self
     }
+    /// Hover time before the label shows (default 500 ms).
     pub fn delay(mut self, d: Duration) -> Self {
         self.delay = d;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Tooltip { trigger, label, placement, delay } = self;
         h::tooltip(trigger, delay, placement, 4.0, move || {
@@ -220,24 +238,30 @@ pub fn toaster() -> VoidToaster {
     VoidToaster { inner: Toaster::new(ToasterOpts { gap: space::S2, padding: space::S4, ..ToasterOpts::default() }) }
 }
 
+/// Toast stack with the Void look; create it with `toaster`.
 #[derive(Clone)]
 pub struct VoidToaster {
+    /// The underlying headless toaster.
     pub inner: Toaster,
 }
 
 impl VoidToaster {
+    /// Shows a plain toast and returns its id.
     pub fn toast(&self, message: &str) -> u32 {
         self.inner.toast(message)
     }
 
+    /// Shows a toast with a variant and optional description and returns its id.
     pub fn push(&self, message: &str, variant: ToastVariant, description: Option<&str>) -> u32 {
         self.inner.push(message, variant, description, None)
     }
 
+    /// Removes the toast with this id.
     pub fn dismiss(&self, id: u32) {
         self.inner.dismiss(id)
     }
 
+    /// The toast stack element to mount once.
     pub fn view(&self) -> El {
         let ts = theme::theme();
         self.inner.view(move |t: &ToastData, _dismiss| {

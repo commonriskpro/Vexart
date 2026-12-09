@@ -48,6 +48,7 @@ pub fn menu_layer(
 
 // ---- dialog ----
 
+/// Options of a [`dialog`].
 pub struct DialogOpts {
     /// Paint of the full-frame backdrop behind the content.
     pub backdrop: Rc<dyn Fn() -> vexart_core::Color>,
@@ -111,9 +112,13 @@ pub fn dialog(open: impl Into<Model<bool>>, opts: DialogOpts, content: impl Fn()
 
 // ---- popover ----
 
+/// Context handed to the popover trigger render closure.
 pub struct PopoverCtx {
+    /// `true` while the panel is open.
     pub open: Rc<dyn Fn() -> bool>,
+    /// Open the panel if closed, close it if open.
     pub toggle: Rc<dyn Fn()>,
+    /// Close the panel.
     pub close: Rc<dyn Fn()>,
 }
 
@@ -143,6 +148,7 @@ pub fn popover(
 
 // ---- tooltip ----
 
+/// Default hover time before a tooltip appears (400 ms).
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(400);
 
 /// `trigger` with a tooltip built by `content` after the pointer rests on it for `delay`
@@ -176,9 +182,24 @@ pub fn tooltip(trigger: El, delay: Duration, placement: Placement, gap: f32, con
 
 // ---- dropdown menu ----
 
+/// One entry of a dropdown menu.
 pub enum MenuEntry {
-    Item { label: String, shortcut: Option<String>, disabled: bool, destructive: bool, on_select: Rc<dyn Fn()> },
+    /// A selectable item.
+    Item {
+        /// Text of the item.
+        label: String,
+        /// Optional shortcut hint shown at the right.
+        shortcut: Option<String>,
+        /// Skipped by navigation and not activatable.
+        disabled: bool,
+        /// Drawn in the destructive style.
+        destructive: bool,
+        /// Runs when the item is activated.
+        on_select: Rc<dyn Fn()>,
+    },
+    /// A divider line between entries.
     Separator,
+    /// A non-selectable section heading.
     Label(String),
 }
 
@@ -191,6 +212,7 @@ impl MenuEntry {
         self
     }
 
+    /// Grey the item out: it is skipped by navigation and cannot be activated.
     pub fn disabled(mut self) -> MenuEntry {
         if let MenuEntry::Item { disabled, .. } = &mut self {
             *disabled = true;
@@ -198,6 +220,7 @@ impl MenuEntry {
         self
     }
 
+    /// Show `s` (e.g. `"Ctrl+S"`) at the right of the item; display only, no key binding.
     pub fn shortcut(mut self, s: &str) -> MenuEntry {
         if let MenuEntry::Item { shortcut, .. } = &mut self {
             *shortcut = Some(s.to_owned());
@@ -205,22 +228,30 @@ impl MenuEntry {
         self
     }
 
+    /// A selectable item that runs `on_select` when activated.
     pub fn item(label: &str, on_select: impl Fn() + 'static) -> MenuEntry {
         MenuEntry::Item { label: label.to_owned(), shortcut: None, disabled: false, destructive: false, on_select: Rc::new(on_select) }
     }
 
+    /// A section heading with `text`.
     pub fn label(text: &str) -> MenuEntry {
         MenuEntry::Label(text.to_owned())
     }
 }
 
+/// Context handed to the dropdown trigger render closure.
 pub struct MenuCtx {
+    /// `true` while the menu is open.
     pub open: Rc<dyn Fn() -> bool>,
+    /// Pointer and focus state of the trigger.
     pub ix: Ix,
 }
 
+/// Context handed to the dropdown item render closure.
 pub struct MenuItemCtx {
+    /// `true` while the item is the highlighted one (virtual highlight).
     pub highlighted: Rc<dyn Fn() -> bool>,
+    /// The item is disabled.
     pub disabled: bool,
 }
 
@@ -354,41 +385,66 @@ pub fn dropdown_menu(
 
 // ---- toasts ----
 
+/// Semantic kind of a toast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToastVariant {
+    /// Neutral.
     #[default]
     Default,
+    /// Operation succeeded.
     Success,
+    /// Operation failed.
     Error,
+    /// Needs attention.
     Warning,
+    /// Informational.
     Info,
 }
 
+/// Screen corner or edge where the toast stack sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToastPosition {
+    /// Top right corner.
     TopRight,
+    /// Top left corner.
     TopLeft,
+    /// Top edge, centred.
     TopCenter,
+    /// Bottom right corner (default).
     #[default]
     BottomRight,
+    /// Bottom left corner.
     BottomLeft,
+    /// Bottom edge, centred.
     BottomCenter,
 }
 
+/// A toast in the stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToastData {
+    /// Unique id returned by `push`, used to dismiss it.
     pub id: u32,
+    /// Main text.
     pub message: String,
+    /// Semantic kind.
     pub variant: ToastVariant,
+    /// How long it stays; zero keeps it until dismissed.
     pub duration: Duration,
+    /// Optional secondary text.
     pub description: Option<String>,
 }
 
+/// Options of a [`Toaster`].
 pub struct ToasterOpts {
+    /// Where the stack sits (default bottom right).
     pub position: ToastPosition,
+    /// Most toasts shown at once; older ones are dropped (default 5).
     pub max_visible: usize,
+    /// Duration of toasts pushed without one (default 3000 ms).
     pub default_duration: Duration,
+    /// Space between toasts, in px (default 4).
     pub gap: f32,
+    /// Space between the stack and the frame edge, in px (default 16).
     pub padding: f32,
 }
 
@@ -409,14 +465,17 @@ pub struct Toaster {
 }
 
 impl Toaster {
+    /// A toast stack with the given options.
     pub fn new(opts: ToasterOpts) -> Toaster {
         Toaster { toasts: create_signal(Vec::new()), timers: Rc::default(), next: Rc::new(Cell::new(0)), opts: Rc::new(opts) }
     }
 
+    /// Push a default-variant toast; returns its id.
     pub fn toast(&self, message: &str) -> u32 {
         self.push(message, ToastVariant::Default, None, None)
     }
 
+    /// Push a toast with full options (`duration` `None` uses the default); returns its id.
     pub fn push(&self, message: &str, variant: ToastVariant, description: Option<&str>, duration: Option<Duration>) -> u32 {
         let id = self.next.get();
         self.next.set(id + 1);
@@ -444,6 +503,7 @@ impl Toaster {
         id
     }
 
+    /// Remove the toast `id` (no-op if it is already gone).
     pub fn dismiss(&self, id: u32) {
         if let Some(t) = self.timers.borrow_mut().remove(&id) {
             clear_timer(t);
@@ -452,6 +512,7 @@ impl Toaster {
         self.toasts.set(list);
     }
 
+    /// Remove every toast.
     pub fn dismiss_all(&self) {
         for (_, t) in self.timers.borrow_mut().drain() {
             clear_timer(t);

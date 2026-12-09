@@ -11,8 +11,11 @@ use crate::ui::{boxed, El};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// Per-item state handed to a list item render closure.
 pub struct ItemCtx {
+    /// `true` while the item is the selected one.
     pub selected: Rc<dyn Fn() -> bool>,
+    /// `true` while the pointer is over the item.
     pub hover: Signal<bool>,
     /// The collection has keyboard focus.
     pub focused: Rc<dyn Fn() -> bool>,
@@ -93,7 +96,9 @@ pub fn list(
 
 // ---- virtual list ----
 
+/// Geometry of a [`virtual_list`].
 pub struct VirtualOpts {
+    /// Height of every row, in px.
     pub item_height: f32,
     /// Viewport height in pixels.
     pub height: f32,
@@ -208,20 +213,26 @@ pub fn virtual_list(
 
 // ---- table ----
 
+/// A table column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
+    /// Key identifying the column.
     pub key: String,
+    /// Header text.
     pub header: String,
     /// `None` grows to share the free width.
     pub width: Option<f32>,
+    /// Horizontal text alignment of the cells.
     pub align: TextAlign,
 }
 
 impl Column {
+    /// A growing, left-aligned column.
     pub fn new(key: &str, header: &str) -> Column {
         Column { key: key.to_owned(), header: header.to_owned(), width: None, align: TextAlign::Left }
     }
 
+    /// Give the column a fixed width of `w` px.
     pub fn width(mut self, w: f32) -> Column {
         self.width = Some(w);
         self
@@ -232,9 +243,13 @@ impl Column {
     }
 }
 
+/// Per-row state handed to the table render closures.
 pub struct RowCtx {
+    /// `true` while the row is the selected one.
     pub selected: Rc<dyn Fn() -> bool>,
+    /// `true` while the table has keyboard focus.
     pub focused: Rc<dyn Fn() -> bool>,
+    /// Index of the row in the data rows.
     pub index: usize,
 }
 
@@ -312,18 +327,26 @@ pub fn table(
 
 // ---- tabs ----
 
+/// Per-tab state handed to the tab render closure.
 pub struct TabCtx {
+    /// `true` while this tab is the active one.
     pub active: Rc<dyn Fn() -> bool>,
+    /// `true` while the pointer is over the tab.
     pub hover: Signal<bool>,
+    /// `true` while the tab bar has keyboard focus.
     pub focused: Rc<dyn Fn() -> bool>,
 }
 
+/// One tab: a label and a lazily built content panel.
 pub struct Tab {
+    /// Text of the tab button.
     pub label: String,
+    /// Builds the panel content each time the tab becomes active.
     pub content: Rc<dyn Fn() -> El>,
 }
 
 impl Tab {
+    /// A tab labelled `label` whose panel is built by `content`.
     pub fn new(label: &str, content: impl Fn() -> El + 'static) -> Tab {
         Tab { label: label.to_owned(), content: Rc::new(content) }
     }

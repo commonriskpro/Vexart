@@ -53,17 +53,25 @@ pub enum Presentation {
     Stdout,
     /// Nowhere (frames are still read back and encoded).
     Discard,
+    /// Kitty bytes go to this sink.
     Writer(Sink),
 }
 
+/// Construction options of an `App`.
 pub struct AppConfig {
     /// Target size in pixels.
     pub width: u32,
+    /// Target height in pixels.
     pub height: u32,
+    /// How frames reach the terminal (SHM ring or direct payload).
     pub transport: TransportMode,
+    /// Where the encoded frames are written.
     pub presentation: Presentation,
+    /// GPU memory budget in bytes for retained resources.
     pub budget_bytes: u64,
+    /// Color the frame is cleared to before drawing.
     pub clear: Color,
+    /// Kitty graphics image id the frame is transmitted under.
     pub kitty_image_id: u32,
     /// `Gpu::Lazy` builds no device until something is drawn: input, focus, layout and tree
     /// logic run without an adapter (headless tests).
@@ -104,11 +112,15 @@ pub struct FrameTimes {
     pub submit_ns: u64,
     /// Readback (waits for the GPU) + Kitty encode + write.
     pub present_ns: u64,
+    /// Dirty commands applied this frame.
     pub applied: u32,
+    /// Draw batches submitted this frame.
     pub batches: u32,
     /// Draw segments (scissor/z-order boundaries): 1 in the common case.
     pub segments: u32,
+    /// Glyphs drawn this frame.
     pub glyphs: u32,
+    /// Bytes of the encoded frame payload.
     pub payload_bytes: u64,
     /// Allocation calls per phase (layout, build, submit, present); all zero without the
     /// `count-alloc` feature.
@@ -124,6 +136,7 @@ fn allocs() -> u64 {
     0
 }
 
+/// The application: reactive UI tree, layout, input state, GPU context and presentation.
 pub struct App {
     pub(crate) core: Context,
     pub(crate) tree: Tree,
@@ -216,6 +229,7 @@ impl App {
         }
     }
 
+    /// The UI tree (read only).
     pub fn tree(&self) -> &Tree {
         &self.tree
     }
@@ -226,10 +240,12 @@ impl App {
         &mut self.tree
     }
 
+    /// The native engine context.
     pub fn core(&mut self) -> &mut Context {
         &mut self.core
     }
 
+    /// Frame size in pixels `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -239,6 +255,7 @@ impl App {
         self.transport == TransportMode::Shm && !self.discard
     }
 
+    /// Whether every SHM ring slot has been released by the terminal.
     pub fn shm_ring_drained(&self) -> bool {
         self.core.shm_ring_is_drained()
     }
@@ -783,6 +800,7 @@ impl App {
         Ok(pixels)
     }
 
+    /// The draw plan built by the last frame (segments and text items).
     pub fn paint(&self) -> &PaintScratch {
         &self.scratch
     }
@@ -799,6 +817,7 @@ impl App {
         self.wheel_step = px.max(1.0);
     }
 
+    /// The node the frame is laid out from (parent of the root element and of portals).
     pub fn frame_root(&self) -> NodeId {
         self.frame_root
     }

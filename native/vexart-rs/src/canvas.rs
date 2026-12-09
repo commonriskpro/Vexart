@@ -212,33 +212,201 @@ impl Default for StarfieldOptions {
     }
 }
 
-/// One recorded drawing command.
+/// One recorded drawing command. Coordinates are canvas pixels; colours are straight alpha.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCmd {
     /// A line segment.
-    Line { x0: f64, y0: f64, x1: f64, y1: f64, color: Color, width: f64 },
+    Line {
+        /// Start x.
+        x0: f64,
+        /// Start y.
+        y0: f64,
+        /// End x.
+        x1: f64,
+        /// End y.
+        y1: f64,
+        /// Pen colour.
+        color: Color,
+        /// Pen width.
+        width: f64,
+    },
     /// A quadratic bezier.
-    Bezier { x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, color: Color, width: f64 },
+    Bezier {
+        /// Start x.
+        x0: f64,
+        /// Start y.
+        y0: f64,
+        /// Control point x.
+        cx: f64,
+        /// Control point y.
+        cy: f64,
+        /// End x.
+        x1: f64,
+        /// End y.
+        y1: f64,
+        /// Pen colour.
+        color: Color,
+        /// Pen width.
+        width: f64,
+    },
     /// A circle or ellipse.
-    Circle { cx: f64, cy: f64, rx: f64, ry: f64, fill: Option<Color>, stroke: Option<Color>, stroke_width: f64 },
+    Circle {
+        /// Centre x.
+        cx: f64,
+        /// Centre y.
+        cy: f64,
+        /// Horizontal radius.
+        rx: f64,
+        /// Vertical radius.
+        ry: f64,
+        /// Fill colour.
+        fill: Option<Color>,
+        /// Outline colour.
+        stroke: Option<Color>,
+        /// Outline width.
+        stroke_width: f64,
+    },
     /// A rectangle.
-    Rect { x: f64, y: f64, w: f64, h: f64, fill: Option<Color>, stroke: Option<Color>, stroke_width: f64, radius: f64 },
+    Rect {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// Fill colour.
+        fill: Option<Color>,
+        /// Outline colour.
+        stroke: Option<Color>,
+        /// Outline width.
+        stroke_width: f64,
+        /// Corner radius.
+        radius: f64,
+    },
     /// A regular polygon.
-    Polygon { cx: f64, cy: f64, radius: f64, sides: u32, rotation: f64, fill: Option<Color>, stroke: Option<Color>, stroke_width: f64 },
+    Polygon {
+        /// Centre x.
+        cx: f64,
+        /// Centre y.
+        cy: f64,
+        /// Circumscribed radius.
+        radius: f64,
+        /// Number of sides (at least 3).
+        sides: u32,
+        /// Rotation in degrees.
+        rotation: f64,
+        /// Fill colour.
+        fill: Option<Color>,
+        /// Outline colour.
+        stroke: Option<Color>,
+        /// Outline width.
+        stroke_width: f64,
+    },
     /// Block-glyph text (the TypeScript rasterizer draws placeholder blocks, not a font).
-    Text { x: f64, y: f64, text: String, color: Color },
+    Text {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// The text; each non-space character is a 6 pixel cell.
+        text: String,
+        /// Text colour.
+        color: Color,
+    },
     /// A radial glow.
-    Glow { cx: f64, cy: f64, rx: f64, ry: f64, color: Color, intensity: f64 },
+    Glow {
+        /// Centre x.
+        cx: f64,
+        /// Centre y.
+        cy: f64,
+        /// Horizontal reach.
+        rx: f64,
+        /// Vertical reach.
+        ry: f64,
+        /// Glow colour.
+        color: Color,
+        /// 0 to 100.
+        intensity: f64,
+    },
     /// A straight-alpha RGBA image scaled to the rectangle.
-    Image { x: f64, y: f64, w: f64, h: f64, data: Vec<u8>, img_w: u32, img_h: u32, opacity: f64 },
+    Image {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Drawn width.
+        w: f64,
+        /// Drawn height.
+        h: f64,
+        /// RGBA8 pixels, `img_w * img_h * 4` bytes.
+        data: Vec<u8>,
+        /// Source width in pixels.
+        img_w: u32,
+        /// Source height in pixels.
+        img_h: u32,
+        /// Opacity multiplier, 0 to 1.
+        opacity: f64,
+    },
     /// A circle fading from `from` at the centre to `to` at the edge.
-    RadialGradient { cx: f64, cy: f64, radius: f64, from: Color, to: Color },
+    RadialGradient {
+        /// Centre x.
+        cx: f64,
+        /// Centre y.
+        cy: f64,
+        /// Radius.
+        radius: f64,
+        /// Colour at the centre.
+        from: Color,
+        /// Colour at the edge.
+        to: Color,
+    },
     /// A linear gradient over a rectangle.
-    LinearGradient { x: f64, y: f64, w: f64, h: f64, from: Color, to: Color, angle: f64 },
+    LinearGradient {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// Colour at the start.
+        from: Color,
+        /// Colour at the end.
+        to: Color,
+        /// Direction in degrees (0 left to right, 90 top to bottom).
+        angle: f64,
+    },
     /// A procedural nebula.
-    Nebula { x: f64, y: f64, w: f64, h: f64, stops: Vec<NebulaStop>, options: NebulaOptions },
+    Nebula {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// One blob per stop.
+        stops: Vec<NebulaStop>,
+        /// Tuning.
+        options: NebulaOptions,
+    },
     /// A procedural starfield.
-    Starfield { x: f64, y: f64, w: f64, h: f64, options: StarfieldOptions },
+    Starfield {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// Tuning.
+        options: StarfieldOptions,
+    },
 }
 
 /// The drawing context: records commands; [`rasterize`](Self::rasterize) turns them into pixels.

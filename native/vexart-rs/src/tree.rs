@@ -25,55 +25,95 @@ pub struct NodeId {
 /// A change of one property of one node. Small and `'static`, so a reactive effect can queue it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
+    /// Width of the box.
     Width(Dim),
+    /// Height of the box.
     Height(Dim),
+    /// Space between children, in pixels.
     Gap(f32),
+    /// Padding `[top, right, bottom, left]` in pixels.
     Padding([f32; 4]),
+    /// Flex-grow factor.
     Grow(f32),
+    /// Main axis of the children.
     Direction(Dir),
+    /// Cross-axis alignment of the children.
     AlignItems(Align),
+    /// Distribution along the main axis.
     Justify(Justify),
+    /// Background colour.
     Bg(Color),
+    /// Corner radii `[top-left, top-right, bottom-right, bottom-left]` in pixels.
     Radius([f32; 4]),
+    /// Uniform border.
     Border(Border),
     /// Per-side border widths `[top, right, bottom, left]`.
     BorderSides(Option<[f32; 4]>),
     /// Layout-only minimum border width.
     BorderReserve(f32),
+    /// Margin `[top, right, bottom, left]` in pixels.
     Margin([f32; 4]),
+    /// Minimum `[width, height]` in pixels.
     Min([Option<f32>; 2]),
+    /// Maximum `[width, height]` in pixels.
     Max([Option<f32>; 2]),
+    /// Flex-shrink factor (`None`: default rule).
     Shrink(Option<f32>),
+    /// Own cross-axis alignment.
     AlignSelf(Option<Align>),
+    /// Gradient fill.
     Gradient(Option<GradientFill>),
     /// One shadow: sets the first slot and clears the others.
     Shadow(Option<BoxShadow>),
+    /// All shadow slots, painted first to last.
     Shadows([Option<BoxShadow>; MAX_SHADOWS]),
+    /// Outer glow.
     Glow(Option<Glow>),
+    /// Opacity multiplier, 0.0..=1.0.
     Opacity(f32),
+    /// 2D transform.
     Transform(Option<Transform>),
+    /// CSS-like filter on the box's own pixels.
     Filter(Option<BackdropFilter>),
+    /// Filter on what was painted behind the box.
     Backdrop(Option<BackdropFilter>),
+    /// Stacking order among siblings.
     Z(i32),
+    /// Whether hit-testing passes through the box.
     Passthrough(bool),
+    /// Whether a text node ends in an ellipsis instead of overflowing.
     TextEllipsis(bool),
+    /// Line clamp of a text node (0: no limit).
     TextMaxLines(u16),
     /// The source file of an image node.
     ImageSrc(String),
+    /// How an image is fitted to its box.
     ImageFit(Fit),
     /// New pixels of a canvas node.
     CanvasPixels(PixelBuf),
+    /// Text colour.
     TextColor(Color),
+    /// Font size in pixels.
     TextSize(f32),
+    /// Font weight (100..=900).
     TextWeight(u16),
+    /// Italic face.
     TextItalic(bool),
+    /// Horizontal alignment of text.
     TextAlign(TextAlign),
+    /// Whether text never wraps at the box width.
     TextNoWrap(bool),
+    /// Line height in pixels (0: derived from the size).
     TextLineHeight(f32),
+    /// New content of a text node.
     Text(String),
+    /// Horizontal and vertical overflow.
     Overflow([Overflow; 2]),
+    /// Whether the node takes part in layout and paint.
     Hidden(bool),
+    /// Absolute `(left, top)` position, or `None` for in-flow.
     Position(Option<[f32; 2]>),
+    /// Scrollbar thumb colour.
     Scrollbar(Color),
     /// Scroll offset `[x, y]` of a scroll container (paint only; clamped when painted).
     Scroll([f32; 2]),
@@ -115,12 +155,16 @@ impl Change {
     }
 }
 
+/// Dirty bit: the node needs a layout pass.
 pub const DIRTY_LAYOUT: u8 = 1;
+/// Dirty bit: the node needs repainting.
 pub const DIRTY_PAINT: u8 = 2;
 
 /// Interaction state bits kept on a node (`Node::flags`).
 pub const FLAG_HOVER: u8 = 1;
+/// Set while the node holds keyboard focus.
 pub const FLAG_FOCUS: u8 = 2;
+/// Set while the node is pressed.
 pub const FLAG_ACTIVE: u8 = 4;
 /// Some child has been `hidden` or absolutely positioned at some point: child positions are
 /// no longer monotonic, so the binary search over children is off for this node.
@@ -130,9 +174,12 @@ pub const FLAG_ZORDER: u8 = 16;
 /// A text node with `ellipsis` (listed in `Tree::ellipsis` until it is freed).
 pub const FLAG_ELLIPSIS: u8 = 32;
 
+/// What a node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// A container with children.
     Box,
+    /// A run of text.
     Text,
     /// A decoded image or a canvas (see `image`).
     Image,
@@ -160,7 +207,9 @@ impl TextCache {
 /// Per-node data only interactive, dynamic or stateful nodes need.
 #[derive(Default)]
 pub struct Ext {
+    /// Event handlers of the node.
     pub handlers: Handlers,
+    /// Whether the node can take keyboard focus.
     pub focusable: bool,
     /// A text node the pointer can select by dragging.
     pub selectable: bool,
@@ -184,18 +233,25 @@ pub struct Ext {
     pub grid_area: Option<String>,
 }
 
+/// One node of the tree: its style, text, layout state and optional extras.
 pub struct Node {
     gen: u32,
     alive: bool,
     parent: u32,
     pub(crate) children: Vec<u32>,
     pub(crate) taffy: TaffyId,
+    /// What kind of node this is.
     pub kind: Kind,
+    /// Box style (layout and paint).
     pub style: Style,
+    /// Text style (used by text nodes).
     pub tstyle: TextStyle,
+    /// Text content (text nodes).
     pub text: String,
     pub(crate) tcache: TextCache,
+    /// Pending work, `DIRTY_*` bits.
     pub dirty: u8,
+    /// Interaction and bookkeeping bits, `FLAG_*`.
     pub flags: u8,
     /// Extent of the node and everything it paints or can be hit at, relative to its own
     /// top-left: `[min_x, min_y, max_x, max_y]`. Equals the box unless children overflow it.
@@ -216,18 +272,22 @@ pub struct Node {
 }
 
 impl Node {
+    /// The node's visual effects (none when it has no `Fx`).
     pub fn fx(&self) -> &Fx {
         self.fx.as_deref().unwrap_or(&Fx::NONE)
     }
 
+    /// The extra data of the node, if it has any.
     pub fn ext(&self) -> Option<&Ext> {
         self.ext.as_deref()
     }
 
+    /// The extra data of the node, created on first use.
     pub fn ext_mut(&mut self) -> &mut Ext {
         self.ext.get_or_insert_with(Default::default)
     }
 
+    /// Scroll offset `[x, y]` in pixels (raw, not clamped).
     pub fn scroll(&self) -> [f32; 2] {
         self.ext.as_ref().map_or([0.0; 2], |e| e.scroll)
     }
@@ -237,10 +297,12 @@ impl Node {
         self.style.overflow != [Overflow::Visible; 2]
     }
 
+    /// Per-axis `[x, y]` whether the box scrolls (overflow `Scroll`).
     pub fn scrolls(&self) -> [bool; 2] {
         [self.style.overflow[0] == Overflow::Scroll, self.style.overflow[1] == Overflow::Scroll]
     }
 
+    /// Whether the node can take keyboard focus.
     pub fn focusable(&self) -> bool {
         self.ext.as_ref().is_some_and(|e| e.focusable)
     }
@@ -264,6 +326,7 @@ impl Node {
         self.style.bg
     }
 
+    /// Border colour after applying the active state overrides (active > focus > hover).
     pub fn eff_border(&self) -> Color {
         if self.flags & (FLAG_HOVER | FLAG_FOCUS | FLAG_ACTIVE) != 0 {
             for (bit, which) in [(FLAG_ACTIVE, 2), (FLAG_FOCUS, 1), (FLAG_HOVER, 0)] {
@@ -291,6 +354,7 @@ impl Node {
         self.fx().glow
     }
 
+    /// Text colour after applying the active state overrides (active > focus > hover).
     pub fn eff_text_color(&self) -> Color {
         if self.flags & (FLAG_HOVER | FLAG_FOCUS | FLAG_ACTIVE) != 0 {
             for (bit, which) in [(FLAG_ACTIVE, 2), (FLAG_FOCUS, 1), (FLAG_HOVER, 0)] {
@@ -370,6 +434,7 @@ impl Default for Tree {
 pub type TextMeasure<'a> = dyn FnMut(&Node, &[String], &str, Option<f32>) -> (f32, f32) + 'a;
 
 impl Tree {
+    /// An empty tree with no root.
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
@@ -467,10 +532,12 @@ impl Tree {
         id
     }
 
+    /// Creates a box node with `style` (not yet attached).
     pub fn create_box(&mut self, style: Style) -> NodeId {
         self.alloc(Kind::Box, style, TextStyle::default(), String::new())
     }
 
+    /// Creates a text node with the given content and style (not yet attached).
     pub fn create_text(&mut self, text: String, tstyle: TextStyle) -> NodeId {
         self.alloc(Kind::Text, Style::default(), tstyle, text)
     }
@@ -576,16 +643,19 @@ impl Tree {
         NodeId { idx, gen: self.nodes[idx as usize].gen }
     }
 
+    /// Makes `id` the root of the tree.
     pub fn set_root(&mut self, id: NodeId) {
         self.root = id.idx;
         self.layout_dirty = true;
         self.paint_dirty = true;
     }
 
+    /// The root node, if one is set.
     pub fn root(&self) -> Option<NodeId> {
         self.nodes.get(self.root as usize).map(|n| NodeId { idx: self.root, gen: n.gen })
     }
 
+    /// The parent of `id`, if it has one.
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         let n = self.node(id)?;
         (n.parent != NONE).then(|| self.id_of(n.parent))
@@ -1071,10 +1141,12 @@ impl Tree {
         }
     }
 
+    /// Whether the next frame needs a layout pass.
     pub fn needs_layout(&self) -> bool {
         self.layout_dirty
     }
 
+    /// Whether the next frame needs repainting.
     pub fn needs_paint(&self) -> bool {
         self.paint_dirty
     }
@@ -1084,14 +1156,17 @@ impl Tree {
         self.dirty_nodes.iter().map(|&i| (NodeId { idx: i, gen: self.nodes[i as usize].gen }, self.nodes[i as usize].dirty))
     }
 
+    /// Dirty bits (`DIRTY_*`) of `id`; 0 if the handle is stale.
     pub fn dirty_bits(&self, id: NodeId) -> u8 {
         if self.live(id) { self.nodes[id.idx as usize].dirty } else { 0 }
     }
 
+    /// The node `id` refers to, or `None` for a stale handle.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.live(id).then(|| &self.nodes[id.idx as usize])
     }
 
+    /// Mutable access to the node `id` refers to, or `None` for a stale handle.
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         if self.live(id) { Some(&mut self.nodes[id.idx as usize]) } else { None }
     }
@@ -1105,6 +1180,7 @@ impl Tree {
         self.nodes.len() - self.free.len()
     }
 
+    /// Whether the tree has no live nodes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1241,6 +1317,7 @@ impl Tree {
         Some(r)
     }
 
+    /// The children of `id` in tree order (empty for a stale handle).
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let list: &[u32] = self.node(id).map_or(&[], |n| n.children.as_slice());
         list.iter().map(|&i| NodeId { idx: i, gen: self.nodes[i as usize].gen })
@@ -1287,6 +1364,7 @@ impl Tree {
         self.apply(id, Change::Scroll(next))
     }
 
+    /// The scroll offset `[x, y]` of `id` in pixels, clamped to the scrollable range.
     pub fn scroll_offset(&self, id: NodeId) -> [f32; 2] {
         if self.live(id) { self.scroll_eff(id.idx) } else { [0.0; 2] }
     }

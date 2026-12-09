@@ -16,6 +16,7 @@ fn paint(f: fn(&theme::Theme) -> Color) -> Paint {
     Rc::new(theme::tok(f))
 }
 
+/// Code block with optional syntax highlighting; build it with `code`.
 pub struct Code {
     content: Rc<dyn Fn() -> String>,
     language: Option<String>,
@@ -26,19 +27,23 @@ pub struct Code {
     height: Dim,
 }
 
+/// A code block showing the reactive `content`.
 pub fn code(content: impl Fn() -> String + 'static) -> Code {
     Code { content: Rc::new(content), language: None, highlighter: None, line_numbers: false, streaming: false, width: Dim::Auto, height: Dim::Auto }
 }
 
 impl Code {
+    /// Sets the language used for highlighting.
     pub fn language(mut self, l: &str) -> Self {
         self.language = Some(l.to_owned());
         self
     }
+    /// Sets the syntax highlighter (none renders plain text).
     pub fn highlighter(mut self, h: Highlighter) -> Self {
         self.highlighter = Some(h);
         self
     }
+    /// Shows a line number gutter (default false).
     pub fn line_numbers(mut self, on: bool) -> Self {
         self.line_numbers = on;
         self
@@ -48,15 +53,18 @@ impl Code {
         self.streaming = on;
         self
     }
+    /// Block width.
     pub fn width(mut self, w: Dim) -> Self {
         self.width = w;
         self
     }
+    /// Block height.
     pub fn height(mut self, h: Dim) -> Self {
         self.height = h;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let c = self.content;
         h_code(
@@ -74,6 +82,7 @@ impl Code {
     }
 }
 
+/// Rendered markdown document; build it with `markdown`.
 pub struct Markdown {
     content: Rc<dyn Fn() -> String>,
     highlighter: Option<Highlighter>,
@@ -81,24 +90,29 @@ pub struct Markdown {
     width: Dim,
 }
 
+/// A markdown document rendering the reactive `content`.
 pub fn markdown(content: impl Fn() -> String + 'static) -> Markdown {
     Markdown { content: Rc::new(content), highlighter: None, streaming: false, width: pct(100.0) }
 }
 
 impl Markdown {
+    /// Sets the syntax highlighter (none renders plain text).
     pub fn highlighter(mut self, h: Highlighter) -> Self {
         self.highlighter = Some(h);
         self
     }
+    /// Shows plain text first and highlights once the content settles (for streamed content).
     pub fn streaming(mut self, on: bool) -> Self {
         self.streaming = on;
         self
     }
+    /// Document width (100% by default).
     pub fn width(mut self, w: Dim) -> Self {
         self.width = w;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let Markdown { content, highlighter, streaming, width } = self;
         let th = MarkdownTheme {
@@ -123,26 +137,31 @@ impl Markdown {
     }
 }
 
+/// Unified diff view; build it with `diff`.
 pub struct Diff {
     text: String,
     line_numbers: bool,
     width: Dim,
 }
 
+/// A unified diff view of `text`.
 pub fn diff(text: &str) -> Diff {
     Diff { text: text.to_owned(), line_numbers: true, width: pct(100.0) }
 }
 
 impl Diff {
+    /// Shows old and new line number gutters (default true).
     pub fn line_numbers(mut self, on: bool) -> Self {
         self.line_numbers = on;
         self
     }
+    /// View width (100% by default).
     pub fn width(mut self, w: Dim) -> Self {
         self.width = w;
         self
     }
 
+    /// Builds the element tree.
     pub fn build(self) -> El {
         let th = DiffTheme {
             fg: paint(|t| t.foreground),

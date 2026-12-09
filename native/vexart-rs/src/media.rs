@@ -40,35 +40,45 @@ pub enum Source {
     Canvas,
 }
 
+/// Load state of an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// Nothing requested yet (or the source is empty).
     Empty,
+    /// The decode is in flight.
     Loading,
     /// Decoded: natural size known; `id` is the GPU texture (None when no GPU is available).
     Ready,
+    /// Decoding failed (missing file or unsupported data).
     Failed,
 }
 
 /// Per-node image data (lives in `Ext`).
 pub struct ImageData {
+    /// Where the pixels come from.
     pub source: Source,
+    /// File path of a `Source::File` image (empty for canvases).
     pub src: String,
+    /// How the image is fitted into its box.
     pub fit: Fit,
+    /// Current load state.
     pub state: State,
     /// Natural size in pixels.
     pub size: [u32; 2],
+    /// GPU texture, once uploaded.
     pub id: Option<ImageId>,
     /// Canvas pixels waiting for upload.
     pub pixels: Option<Rc<Vec<u8>>>,
 }
 
 impl ImageData {
+    /// An image loaded from the file `src`.
     pub fn file(src: String, fit: Fit) -> Self {
         let state = if src.is_empty() { State::Empty } else { State::Loading };
         Self { source: Source::File, src, fit, state, size: [0; 2], id: None, pixels: None }
     }
 
+    /// A canvas of `w` x `h` pixels (ready immediately, no pixels yet).
     pub fn canvas(w: u32, h: u32, fit: Fit) -> Self {
         Self { source: Source::Canvas, src: String::new(), fit, state: State::Ready, size: [w, h], id: None, pixels: None }
     }
@@ -76,16 +86,21 @@ impl ImageData {
 
 /// A canvas' pixel buffer (straight-alpha RGBA8) and a few drawing helpers.
 pub struct Pixmap {
+    /// Width in pixels.
     pub w: u32,
+    /// Height in pixels.
     pub h: u32,
+    /// Pixels, row-major, 4 bytes per pixel.
     pub rgba: Vec<u8>,
 }
 
 impl Pixmap {
+    /// A transparent `w` x `h` pixmap.
     pub fn new(w: u32, h: u32) -> Self {
         Self { w, h, rgba: vec![0; w as usize * h as usize * 4] }
     }
 
+    /// Fill every pixel with `c`.
     pub fn clear(&mut self, c: Color) {
         for px in self.rgba.chunks_exact_mut(4) {
             px.copy_from_slice(&[c.r, c.g, c.b, c.a]);
@@ -111,6 +126,7 @@ impl Pixmap {
         dst[3] = (out * 255.0).round() as u8;
     }
 
+    /// Fill the rectangle at `(x, y)` of `w` x `h` pixels with `c`, clipped to the pixmap.
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
         for yy in y.max(0)..(y + h).min(self.h as i32) {
             for xx in x.max(0)..(x + w).min(self.w as i32) {
@@ -222,8 +238,11 @@ struct Decoded {
 
 /// Decoded images shared by `src`.
 pub struct Entry {
+    /// GPU texture, `None` when no GPU is available.
     pub id: Option<ImageId>,
+    /// Natural size in pixels.
     pub size: [u32; 2],
+    /// Number of nodes using the entry.
     pub users: u32,
 }
 
@@ -232,7 +251,9 @@ pub struct Loader {
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Decoded>>,
     wake: [i32; 2],
+    /// Decoded images by `src`.
     pub cache: HashMap<String, Entry>,
+    /// Nodes waiting for the decode of each `src`.
     pub waiting: HashMap<String, Vec<NodeId>>,
 }
 
