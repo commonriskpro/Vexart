@@ -228,3 +228,8 @@ required-features = ["hot-restart"]
 name = "multi_app"
 path = "tests/multi_app.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "migration"
+path = "tests/migration.rs"
+required-features = ["styled", "framework"]
