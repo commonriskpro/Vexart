@@ -107,6 +107,7 @@ static_into_reactive!(
     [Option<f32>; 2],
     Option<crate::style::Align>,
     i32,
+    crate::media::Fit,
     String,
 );
 

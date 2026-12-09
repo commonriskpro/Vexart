@@ -52,6 +52,9 @@ pub enum Op {
     Pop { corners: [[f32; 2]; 4], radius: f32, filter: Option<BackdropFilter> },
     /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
     Backdrop { x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter },
+    /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
+    /// crop/inset pair, `radius` rounds it.
+    Image { rect: [f32; 4], image: vexart_core::ImageId, fit: [f32; 2], radius: f32, opacity: f32 },
 }
 
 /// One unit of the draw plan.
@@ -335,7 +338,7 @@ impl PaintScratch {
                     self.occ.mark([lx, ly, lx + w, ly + h]);
                 }
             }
-            Kind::Box => self.paint_box(tree, idx, node, x, y, w, h),
+            Kind::Box | Kind::Image => self.paint_box(tree, idx, node, x, y, w, h),
         }
         self.alpha = saved_alpha;
     }
@@ -383,6 +386,9 @@ impl PaintScratch {
             self.backdrop(x, y, w, h, clamp_radii(style.radius, w, h), b);
         }
         self.push_box(node, x, y, w, h);
+        if node.kind == Kind::Image {
+            self.image(node, x, y, w, h);
+        }
         self.paint_content(tree, idx, node, x, y, w, h);
         if let Some(ring) = node.ring() {
             let g = ring.offset + ring.width;
@@ -527,6 +533,23 @@ impl PaintScratch {
         let corners = child.map(|p| [p[0] - parent.org[0], p[1] - parent.org[1]]);
         let sc = self.scissor_of(window);
         self.push_op(Op::Pop { corners, radius, filter: None }, sc, sc);
+    }
+
+    /// The picture of an image or canvas node, fitted into its box.
+    fn image(&mut self, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+        let Some(img) = node.ext().and_then(|e| e.image.as_ref()) else { return };
+        let Some(tex) = img.id else { return };
+        let s = self.surface();
+        let visible = intersect(self.clip, [x, y, x + w, y + h]);
+        if visible[0] >= visible[2] || visible[1] >= visible[3] {
+            return;
+        }
+        let fit = crate::media::fit_quad(img.fit, [img.size[0] as f32, img.size[1] as f32], w, h);
+        let radii = clamp_radii(node.style.radius, w, h);
+        let radius = radii.iter().copied().fold(0.0, f32::max);
+        let sc = self.scissor_of(self.clip);
+        let rect = [x - s.org[0], y - s.org[1], w, h];
+        self.push_op(Op::Image { rect, image: tex, fit, radius, opacity: self.alpha }, sc, sc);
     }
 
     /// A backdrop filter over the box: everything painted so far behind it is filtered.

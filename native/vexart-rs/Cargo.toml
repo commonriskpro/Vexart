@@ -16,6 +16,8 @@ taffy = { version = "0.16", default-features = false, features = ["std", "taffy_
 sycamore-reactive = "0.9"
 # ioctl(TIOCGWINSZ), termios raw mode, getrusage, mach task_info. Already in the workspace graph (via nix/wgpu).
 libc = "0.2"
+# Image decoding (PNG, JPEG, GIF first frame) on a worker thread; pixels go to the GPU and the CPU copy is dropped.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 [dev-dependencies]
 flate2 = "1.1" # the example's PNG writer only; already a vexart-core dependency

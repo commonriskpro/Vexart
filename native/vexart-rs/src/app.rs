@@ -127,6 +127,7 @@ pub struct App {
     pub(crate) inbuf: Vec<Input>,
     pub(crate) ix: crate::interact::State,
     pub(crate) wheel_step: f32,
+    loader: crate::media::Loader,
 }
 
 impl App {
@@ -179,6 +180,7 @@ impl App {
             inbuf: Vec::new(),
             ix: Default::default(),
             wheel_step: config.wheel_step,
+            loader: Default::default(),
         })
     }
 
@@ -239,6 +241,7 @@ impl App {
             }
         }
         self.fix_stale_interaction();
+        self.pump_media();
         let core = &mut self.core;
         let ran = self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
             measure_text(core, node, families, known, avail)
@@ -248,6 +251,106 @@ impl App {
             self.tree.resolve_ellipsis(&mut |node, families, text| text_width(core, node, families, text));
         }
         (applied, ran)
+    }
+
+    /// The read end of the image decoder's wake pipe (`-1` before any image was requested): the
+    /// run loop polls it so a finished decode wakes it up.
+    pub fn media_fd(&self) -> i32 {
+        self.loader.wake_fd()
+    }
+
+    /// Whether an image decode is outstanding.
+    pub fn media_busy(&self) -> bool {
+        self.loader.busy()
+    }
+
+    /// Block up to `ms` milliseconds until every requested decode has landed (tests, headless
+    /// renders); returns whether nothing is outstanding.
+    pub fn wait_media(&mut self, ms: u64) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+        self.pump_media();
+        while self.loader.busy() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match self.loader.wait(left.as_millis() as u64) {
+                Some(done) => self.finish_decode(done),
+                None => return false,
+            }
+        }
+        self.update();
+        true
+    }
+
+    /// Start requested loads, land finished decodes, upload canvas pixels, free textures.
+    fn pump_media(&mut self) {
+        self.loader.drain_wake();
+        for idx in std::mem::take(&mut self.tree.image_requests) {
+            let Some(id) = self.tree.live_slot(idx) else { continue };
+            let Some(src) = self.tree.image_src(id) else { continue };
+            if let Some(e) = self.loader.cache.get(&src) {
+                let (size, tex) = (e.size, e.id);
+                self.tree.image_loaded(id, Some(size), tex);
+                continue;
+            }
+            let list = self.loader.waiting.entry(src.clone()).or_default();
+            list.push(id);
+            if list.len() == 1 {
+                self.loader.request(&src);
+            }
+        }
+        while let Some(done) = self.loader.poll() {
+            self.finish_decode(done);
+        }
+        for idx in std::mem::take(&mut self.tree.canvas_dirty) {
+            let Some(id) = self.tree.live_slot(idx) else { continue };
+            let Some((pixels, size, old)) = self.tree.canvas_take(id) else { continue };
+            if let Some(old) = old {
+                let _ = self.core.release_image(old);
+            }
+            let tex = self.core.register_image(&pixels, size[0], size[1]).ok();
+            self.tree.canvas_uploaded(id, tex);
+        }
+        for r in std::mem::take(&mut self.tree.image_releases) {
+            match r {
+                crate::media::Release::Src(src) => {
+                    if let Some(e) = self.loader.cache.remove(&src) {
+                        if let Some(t) = e.id {
+                            let _ = self.core.release_image(t);
+                        }
+                    }
+                }
+                crate::media::Release::Id(t) => {
+                    let _ = self.core.release_image(t);
+                }
+            }
+        }
+    }
+
+    fn finish_decode(&mut self, (src, result): crate::media::Done) {
+        let nodes = self.loader.waiting.remove(&src).unwrap_or_default();
+        // Nodes may have left or changed `src` while it decoded; the cache entry is kept only
+        // while somebody uses the file.
+        let size_tex = match result {
+            Ok((rgba, w, h)) => Some(([w, h], self.core.register_image(&rgba, w, h).ok())),
+            Err(_) => None,
+        };
+        let used = nodes.iter().any(|&n| self.tree.image_src(n).as_deref() == Some(src.as_str()));
+        if let (Some((size, tex)), true) = (size_tex, used) {
+            self.loader.cache.insert(src.clone(), crate::media::Entry { id: tex, size, users: 0 });
+        } else if let Some((_, Some(t))) = size_tex {
+            let _ = self.core.release_image(t);
+        }
+        for n in nodes {
+            if self.tree.image_src(n).as_deref() != Some(src.as_str()) {
+                continue;
+            }
+            match size_tex {
+                Some((size, tex)) => self.tree.image_loaded(n, Some(size), tex),
+                None => self.tree.image_loaded(n, None, None),
+            }
+        }
     }
 
     fn ensure_target(&mut self) -> Result<TargetId> {
@@ -366,6 +469,19 @@ impl App {
             Op::Backdrop { x, y, w, h, radii, filter } => {
                 self.set_scissor_to(run, scissor)?;
                 self.draw_backdrop(run, x, y, w, h, radii, filter)?;
+            }
+            Op::Image { rect, image, fit, radius, opacity } => {
+                self.set_scissor_to(run, scissor)?;
+                let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
+                let ndc = |px: f32, py: f32| [px / pw * 2.0 - 1.0, 1.0 - py / ph * 2.0];
+                let [x, y, w, h] = rect;
+                let quad = ImageQuad {
+                    corners: [ndc(x, y), ndc(x + w, y), ndc(x, y + h), ndc(x + w, y + h)],
+                    opacity,
+                    fit,
+                    radius,
+                };
+                self.core.render_image_transform_layer(run.target, image, &quad, Color::TRANSPARENT)?;
             }
         }
         Ok(())

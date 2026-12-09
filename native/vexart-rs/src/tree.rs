@@ -5,6 +5,7 @@
 //! There is no tree diff anywhere: a signal write produces one `Change` for one node.
 
 use crate::events::Handlers;
+use crate::media::{Fit, ImageData, PixelBuf, Release, Source, State};
 use crate::style::*;
 use std::ops::Range;
 use sycamore_reactive::NodeHandle;
@@ -53,6 +54,11 @@ pub enum Change {
     Z(i32),
     Passthrough(bool),
     TextEllipsis(bool),
+    /// The source file of an image node.
+    ImageSrc(String),
+    ImageFit(Fit),
+    /// New pixels of a canvas node.
+    CanvasPixels(PixelBuf),
     TextColor(Color),
     TextSize(f32),
     TextWeight(u16),
@@ -122,6 +128,8 @@ pub const FLAG_ELLIPSIS: u8 = 32;
 pub enum Kind {
     Box,
     Text,
+    /// A decoded image or a canvas (see `image`).
+    Image,
 }
 
 /// Cached measurements of a text node. NaN means "not measured".
@@ -158,6 +166,8 @@ pub struct Ext {
     pub scope: Option<NodeHandle>,
     /// The visible, truncated text (ending in an ellipsis) of a text node that does not fit.
     pub ellipsized: Option<String>,
+    /// Image / canvas data of an image node.
+    pub image: Option<ImageData>,
 }
 
 pub struct Node {
@@ -292,6 +302,12 @@ pub struct Tree {
     pub(crate) ellipsis: Vec<u32>,
     /// Set by a layout pass: `reach` of every node must be recomputed.
     reach_dirty: bool,
+    /// Image nodes whose `src` needs loading, canvases with new pixels, textures to give back.
+    pub(crate) image_requests: Vec<u32>,
+    pub(crate) canvas_dirty: Vec<u32>,
+    pub(crate) image_releases: Vec<Release>,
+    /// Nodes using each image file.
+    image_users: std::collections::HashMap<String, u32>,
 }
 
 impl Default for Tree {
@@ -314,6 +330,10 @@ impl Tree {
             stack: Vec::new(),
             ellipsis: Vec::new(),
             reach_dirty: true,
+            image_requests: Vec::new(),
+            canvas_dirty: Vec::new(),
+            image_releases: Vec::new(),
+            image_users: std::collections::HashMap::new(),
         }
     }
 
@@ -328,7 +348,7 @@ impl Tree {
     }
 
     fn alloc(&mut self, kind: Kind, style: Style, tstyle: TextStyle, text: String) -> NodeId {
-        let ttyle = if kind == Kind::Box { to_taffy(&style) } else { text_to_taffy(&style) };
+        let ttyle = if kind == Kind::Text { text_to_taffy(&style) } else { to_taffy(&style) };
         let idx = match self.free.pop() {
             Some(idx) => idx,
             None => {
@@ -382,6 +402,94 @@ impl Tree {
 
     pub fn create_text(&mut self, text: String, tstyle: TextStyle) -> NodeId {
         self.alloc(Kind::Text, Style::default(), tstyle, text)
+    }
+
+    /// An image (decoded from `src`) or a canvas node.
+    pub fn create_image(&mut self, style: Style, data: ImageData) -> NodeId {
+        let loads = data.state == State::Loading;
+        if data.source == Source::File && !data.src.is_empty() {
+            *self.image_users.entry(data.src.clone()).or_default() += 1;
+        }
+        let id = self.alloc(Kind::Image, style, TextStyle::default(), String::new());
+        let idx = id.idx;
+        self.nodes[idx as usize].ext_mut().image = Some(data);
+        if loads {
+            self.image_requests.push(idx);
+        }
+        id
+    }
+
+    fn acquire_src(&mut self, src: &str) {
+        if !src.is_empty() {
+            *self.image_users.entry(src.to_owned()).or_default() += 1;
+        }
+    }
+
+    /// One node stopped using `src`; the last one frees the texture.
+    fn release_src(&mut self, src: String) {
+        if src.is_empty() {
+            return;
+        }
+        let Some(n) = self.image_users.get_mut(&src) else { return };
+        *n -= 1;
+        if *n == 0 {
+            self.image_users.remove(&src);
+            self.image_releases.push(Release::Src(src));
+        }
+    }
+
+    /// The `src` of a live image node.
+    pub(crate) fn image_src(&self, id: NodeId) -> Option<String> {
+        if !self.live(id) {
+            return None;
+        }
+        let img = self.nodes[id.idx as usize].ext()?.image.as_ref()?;
+        (img.source == Source::File).then(|| img.src.clone())
+    }
+
+    /// Pending canvas pixels, the canvas size and the texture they replace.
+    pub(crate) fn canvas_take(&mut self, id: NodeId) -> Option<crate::media::CanvasTake> {
+        let img = self.nodes[id.idx as usize].ext.as_mut()?.image.as_mut()?;
+        let px = img.pixels.take()?;
+        Some((px, img.size, img.id.take()))
+    }
+
+    pub(crate) fn canvas_uploaded(&mut self, id: NodeId, tex: Option<vexart_core::ImageId>) {
+        if let Some(img) = self.nodes[id.idx as usize].ext.as_mut().and_then(|e| e.image.as_mut()) {
+            img.id = tex;
+        }
+        self.mark(id.idx, DIRTY_PAINT);
+    }
+
+    /// Nodes (live) currently using the file `src`.
+    pub fn image_users(&self, src: &str) -> u32 {
+        self.image_users.get(src).copied().unwrap_or(0)
+    }
+
+    /// The node in slot `idx`, if it is alive.
+    pub(crate) fn live_slot(&self, idx: u32) -> Option<NodeId> {
+        self.nodes.get(idx as usize).filter(|n| n.alive).map(|n| NodeId { idx, gen: n.gen })
+    }
+
+    /// A decode finished (or failed): record the natural size and texture of an image node.
+    pub(crate) fn image_loaded(&mut self, id: NodeId, size: Option<[u32; 2]>, texture: Option<vexart_core::ImageId>) {
+        if !self.live(id) {
+            return;
+        }
+        let idx = id.idx;
+        if let Some(img) = self.nodes[idx as usize].ext.as_mut().and_then(|e| e.image.as_mut()) {
+            match size {
+                Some(s) => {
+                    img.state = State::Ready;
+                    img.size = s;
+                    img.id = texture;
+                }
+                None => img.state = State::Failed,
+            }
+        }
+        let taffy = self.nodes[idx as usize].taffy;
+        self.taffy.mark_dirty(taffy).expect("taffy mark_dirty");
+        self.mark(idx, DIRTY_LAYOUT | DIRTY_PAINT);
     }
 
     /// A text node that also carries box properties (`hidden`, `abs`).
@@ -477,11 +585,19 @@ impl Tree {
             node.gen = node.gen.wrapping_add(1);
             node.dirty = 0;
             node.flags = 0;
+            let image = node.ext.as_mut().and_then(|e| e.image.take());
             node.ext = None;
             node.text = String::new();
             let taffy = node.taffy;
             let _ = self.taffy.remove(taffy);
             self.free.push(idx);
+            if let Some(img) = image {
+                match (img.source, img.id) {
+                    (Source::File, _) => self.release_src(img.src),
+                    (Source::Canvas, Some(tex)) => self.image_releases.push(Release::Id(tex)),
+                    (Source::Canvas, None) => {}
+                }
+            }
         }
         self.stack = stack;
         if self.root == id.idx {
@@ -516,6 +632,7 @@ impl Tree {
         let affects_layout = change.affects_layout();
         let is_box_change = matches!(change, Change::Hidden(_) | Change::Position(_));
         let idx = id.idx;
+        let mut src_change: Option<(String, String)> = None;
         let node = &mut self.nodes[idx as usize];
         let changed = match change {
             Change::Width(v) => replace(&mut node.style.width, v),
@@ -551,6 +668,29 @@ impl Tree {
                     self.nodes[parent as usize].flags |= FLAG_IRREGULAR | FLAG_ZORDER;
                 }
                 changed
+            }
+            Change::ImageSrc(v) => {
+                let img = node.ext_mut().image.get_or_insert_with(|| ImageData::file(String::new(), Fit::Contain));
+                if img.src == v {
+                    false
+                } else {
+                    let old = std::mem::replace(&mut img.src, v.clone());
+                    img.state = if v.is_empty() { State::Empty } else { State::Loading };
+                    img.size = [0; 2];
+                    img.id = None;
+                    src_change = Some((old, v));
+                    true
+                }
+            }
+            Change::ImageFit(v) => {
+                let img = node.ext_mut().image.get_or_insert_with(|| ImageData::file(String::new(), Fit::Contain));
+                replace(&mut img.fit, v)
+            }
+            Change::CanvasPixels(v) => {
+                let img = node.ext_mut().image.get_or_insert_with(|| ImageData::canvas(0, 0, Fit::Fill));
+                img.pixels = Some(v.0);
+                self.canvas_dirty.push(idx);
+                true
             }
             Change::TextEllipsis(v) => {
                 let changed = replace(&mut node.tstyle.ellipsis, v);
@@ -624,10 +764,17 @@ impl Tree {
         if !changed {
             return false;
         }
+        if let Some((old, new)) = src_change {
+            self.release_src(old);
+            if !new.is_empty() {
+                self.acquire_src(&new);
+                self.image_requests.push(idx);
+            }
+        }
         if affects_layout {
             let node = &self.nodes[idx as usize];
             let taffy = node.taffy;
-            if node.kind == Kind::Box {
+            if node.kind != Kind::Text {
                 let style = to_taffy(&node.style);
                 self.taffy.set_style(taffy, style).expect("taffy set_style");
             } else if is_box_change {
@@ -723,6 +870,7 @@ impl Tree {
                             Some(idx) if nodes[*idx as usize].kind == Kind::Text => {
                                 measure(&mut nodes[*idx as usize], families, known, avail)
                             }
+                            Some(idx) if nodes[*idx as usize].kind == Kind::Image => image_size(&nodes[*idx as usize], known),
                             _ => taffy::Size::ZERO,
                         }
                     })
@@ -1104,6 +1252,19 @@ impl Tree {
         }
         true
     }
+}
+
+/// Content size of an image node: its natural size, scaled to keep the aspect ratio when only one
+/// dimension is known.
+fn image_size(node: &Node, known: taffy::Size<Option<f32>>) -> taffy::Size<f32> {
+    let [iw, ih] = node.ext().and_then(|e| e.image.as_ref()).map_or([0, 0], |i| i.size).map(|v| v as f32);
+    let (w, h) = match (known.width, known.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, if iw > 0.0 { w * ih / iw } else { 0.0 }),
+        (None, Some(h)) => (if ih > 0.0 { h * iw / ih } else { 0.0 }, h),
+        (None, None) => (iw, ih),
+    };
+    taffy::Size { width: w, height: h }
 }
 
 fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {

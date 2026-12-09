@@ -14,6 +14,7 @@ pub mod dynamic;
 pub mod events;
 pub mod input;
 pub mod interact;
+pub mod media;
 pub mod paint;
 pub mod reactive;
 pub mod runtime;
@@ -31,5 +32,6 @@ pub use events::{Event, EventKind, Input, Key, KeyEvent, Mods, MouseEvent, Mouse
 pub use style::*;
 pub use vexart_core::BackdropFilter;
 pub use tree::{Change, NodeId, Tree};
-pub use ui::{boxed, text, El};
+pub use media::{Fit, Pixmap};
+pub use ui::{boxed, canvas, image, text, El};
 pub use widgets::{button, text_input};

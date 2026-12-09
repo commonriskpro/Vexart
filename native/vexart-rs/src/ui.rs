@@ -3,13 +3,45 @@
 //! and creates the effects of its reactive props.
 
 use crate::events::{Class, Event, Handlers};
-use crate::reactive::{bind, IntoReactive, Reactive};
+use crate::media::{Fit, ImageData, PixelBuf, Pixmap};
+use crate::reactive::{bind, create_effect, push_change, IntoReactive, Reactive};
 use crate::style::*;
 use crate::tree::{Change, Ext, NodeId, Tree};
 use std::rc::Rc;
 use vexart_core::{BackdropFilter, Color};
 
 pub(crate) type Binder = Box<dyn FnOnce(NodeId)>;
+
+/// An image from a file path (decoded off the frame loop; the node is empty until it is ready).
+/// Without a width and height it takes the image's natural size; with one it keeps the aspect
+/// ratio. `fit` picks how the picture sits in the box. A node `radius` rounds the picture.
+pub fn image(src: impl IntoReactive<String>) -> El {
+    let mut el = boxed();
+    match src.into_reactive() {
+        Reactive::Static(s) => el.image = Some(ImageData::file(s, Fit::Contain)),
+        Reactive::Dyn(f) => {
+            el.image = Some(ImageData::file(String::new(), Fit::Contain));
+            el.binds.push(Box::new(move |id| bind(id, f, Change::ImageSrc)));
+        }
+    }
+    el
+}
+
+/// A `w` x `h` pixel canvas painted by `draw`, which runs in a reactive effect (it re-runs when a
+/// signal it reads changes) and fills the `Pixmap`. The canvas is stretched to its layout box
+/// unless `fit` says otherwise.
+pub fn canvas(w: u32, h: u32, draw: impl Fn(&mut Pixmap) + 'static) -> El {
+    let mut el = boxed();
+    el.image = Some(ImageData::canvas(w, h, Fit::Fill));
+    el.binds.push(Box::new(move |id| {
+        create_effect(move || {
+            let mut pm = Pixmap::new(w, h);
+            draw(&mut pm);
+            push_change(id, Change::CanvasPixels(PixelBuf(Rc::new(pm.rgba))));
+        });
+    }));
+    el
+}
 
 pub struct El {
     pub(crate) text: Option<String>,
@@ -19,6 +51,7 @@ pub struct El {
     pub(crate) ext: Option<Box<Ext>>,
     pub(crate) binds: Vec<Binder>,
     pub(crate) children: Vec<El>,
+    pub(crate) image: Option<ImageData>,
 }
 
 pub fn boxed() -> El {
@@ -30,6 +63,7 @@ pub fn boxed() -> El {
         ext: None,
         binds: Vec::new(),
         children: Vec::new(),
+        image: None,
     }
 }
 
@@ -508,6 +542,19 @@ impl El {
         self.on(Class::Blur, f)
     }
 
+    /// How an image or canvas sits in its box.
+    pub fn fit(self, v: impl IntoReactive<Fit>) -> Self {
+        self.prop(
+            v,
+            |e, v| {
+                if let Some(i) = &mut e.image {
+                    i.fit = v;
+                }
+            },
+            Change::ImageFit,
+        )
+    }
+
     /// Run `f` with the node's id when it is created (a ref: keep the id to reveal or measure it).
     pub fn on_mount(mut self, f: impl FnOnce(NodeId) + 'static) -> Self {
         self.binds.push(Box::new(f));
@@ -539,9 +586,10 @@ impl Tree {
         if let Some(f) = &el.family {
             tstyle.family = self.family_id(f);
         }
-        let id = match el.text {
-            Some(content) => self.create_text_with(content, tstyle, el.style),
-            None => self.create_box(el.style),
+        let id = match (el.text, el.image) {
+            (_, Some(data)) => self.create_image(el.style, data),
+            (Some(content), None) => self.create_text_with(content, tstyle, el.style),
+            (None, None) => self.create_box(el.style),
         };
         if let Some(ext) = el.ext {
             if let Some(node) = self.node_mut(id) {
