@@ -28,7 +28,7 @@ import { markLayerBacked, onNodePropertyChanged, onSubtreeChanged, unmarkLayerBa
 import { registerNodeFocusable, unregisterNodeFocusable, updateNodeFocusEntry, updateNodeFocusId } from "./focus"
 import { markNodeLayerDamaged, getCapturedNodeId, releasePointerCapture } from "./pointer"
 import { markLayerDirtyByKey } from "../loop/composite"
-import { nodeEffectBounds } from "../loop/damage-bounds"
+import { visualDamageRect } from "../loop/damage-bounds"
 
 // ── Color props that need pre-parsing ──
 // These are resolved from string → u32 ONCE in setProperty,
@@ -147,7 +147,7 @@ function isLayoutProperty(name: string): boolean {
 
 function markNodeVisualDamage(node: TGENode) {
   if (node.layout.width > 0 && node.layout.height > 0) {
-    markNodeLayerDamaged(node.id, nodeEffectBounds(node))
+    markNodeLayerDamaged(node.id, visualDamageRect(node, 0))
     return
   }
   markNodeLayerDamaged(node.id)

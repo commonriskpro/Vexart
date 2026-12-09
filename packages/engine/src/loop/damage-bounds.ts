@@ -12,6 +12,7 @@ import type { DamageRect } from "../ffi/damage"
 import type { TGENode, TGEProps } from "../ffi/node-types"
 import { resolveProps } from "../ffi/node-types"
 import { multiply, transformPoint, translate } from "../ffi/matrix"
+import { partialEmitRequested } from "../ffi/partial-emit"
 
 /** Pixels an effect reaches past each edge of the layout rectangle. */
 export type EffectPadding = { left: number; top: number; right: number; bottom: number }
@@ -105,6 +106,18 @@ export function nodeEffectBounds(node: TGENode): DamageRect {
   return { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y }
 }
 
+/**
+ * The damage rectangle of a visual change of `node`. The default path keeps its historical
+ * rectangle (`legacyPad` pixels around the layout box, 0 for none) so that what it repaints, and
+ * therefore every pixel it emits, does not depend on this module; only while partial emission is
+ * requested, where the final frame is patched from what changed, is the effect-expanded
+ * `nodeEffectBounds` used.
+ */
+export function visualDamageRect(node: TGENode, legacyPad: number): DamageRect {
+  if (partialEmitRequested()) return nodeEffectBounds(node)
+  const layout = node.layout
+  return { x: layout.x - legacyPad, y: layout.y - legacyPad, width: layout.width + legacyPad * 2, height: layout.height + legacyPad * 2 }
+}
 
 /**
  * Where `rect`, drawn for `node`, lands on screen once the transforms of the node and its

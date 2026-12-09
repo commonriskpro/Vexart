@@ -18,7 +18,7 @@ import {
   updateInteractiveStates as _updateInteractiveStates,
   type InteractiveStatesBag,
 } from "./layout"
-import { nodeEffectBounds } from "./damage-bounds"
+import { visualDamageRect } from "./damage-bounds"
 import type { CompositeFrameState } from "./types"
 
 let layerDirtyStore: Map<string, Layer> | null = null
@@ -68,7 +68,7 @@ export function updateInteractiveStates(s: CompositeFrameState): { hadClick: boo
       layoutChanged = true
     }
     if (node.layout.width <= 0 || node.layout.height <= 0) return
-    s.pendingNodeDamageRects.push({ nodeId: node.id, rect: nodeEffectBounds(node) })
+    s.pendingNodeDamageRects.push({ nodeId: node.id, rect: visualDamageRect(node, 32) })
   }
   // HP-6: Set active scroll offsets for hit-testing helpers (buildNodeMouseEvent, isFullyOutsideScrollViewport)
   setActiveScrollOffsets(s.scrollOffsets)
