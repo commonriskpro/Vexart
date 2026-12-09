@@ -600,11 +600,12 @@ impl Context {
     }
 
     /// Blocking GPU→CPU readback of a whole target as RGBA8 into `dst`
-    /// (needs `width*height*4` bytes).
+    /// (needs `width*height*4` bytes). The stats describe the readback itself: `draw_calls`
+    /// is the one pack dispatch, `primitives` the pixels read, `gpu_time_us` the time until the
+    /// GPU's result was mapped and `cpu_time_us` the whole call.
     pub fn readback_rgba(&mut self, target: TargetId, dst: &mut [u8]) -> Result<FrameStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::readback_rgba(paint, target.0, dst)?;
-        Ok(FrameStats::default())
+        composite::readback_rgba(paint, target.0, dst)
     }
 
     /// Render `commands` onto a fresh `width` x `height` target whose first pass is `load`,

@@ -490,3 +490,15 @@ fn test_resize_and_a_new_target_start_over_with_a_full_frame() {
     assert_eq!((terminal.fulls, terminal.patches), (2, 1));
     assert_same(&terminal, &readback(&mut context, other), 0);
 }
+
+#[test]
+fn test_readback_reports_its_own_stats() {
+    let Some((mut context, _sink)) = context(TransportMode::Direct, false) else { return };
+    let scene = Scene::new(&mut context);
+    context.recompose(scene.target, &scene.layers(), None).unwrap();
+    let mut pixels = vec![0u8; (W * H * 4) as usize];
+    let stats = context.readback_rgba(scene.target, &mut pixels).unwrap();
+    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.primitives, W * H);
+    assert!(stats.gpu_time_us > 0 && stats.cpu_time_us >= stats.gpu_time_us, "{stats:?}");
+}

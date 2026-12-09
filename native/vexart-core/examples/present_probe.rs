@@ -3,7 +3,7 @@
 //! `NativePresentationStats`, allocation counts and the process footprint.
 //!
 //! cargo run --release -p vexart-core --example present_probe -- [--transport shm|direct]
-//!     [--frames N] [--warmup N] [--size WxH] [--ring] [--pipe]
+//!     [--frames N] [--warmup N] [--size WxH] [--ring] [--pipe] [--idle-ms N]
 //!
 //! Output is discarded (or, with `--ring`, SHM segments are unlinked as a terminal would; with
 //! `--pipe`, a thread drains a pipe), so these are producer-only numbers.
@@ -141,6 +141,7 @@ struct Series {
 
 fn main() {
     let mut args = std::env::args().skip(1);
+    let mut idle_ms = 0u64;
     let (mut transport, mut frames, mut warmup, mut w, mut h) = ("shm".to_string(), 300usize, 30usize, 1920u32, 1080u32);
     let mut ring = false;
     let mut pipe = false;
@@ -150,6 +151,8 @@ fn main() {
             "--transport" => transport = args.next().unwrap(),
             "--frames" => frames = args.next().unwrap().parse().unwrap(),
             "--warmup" => warmup = args.next().unwrap().parse().unwrap(),
+            // Sleep after every frame, outside the timed stages: a consumer paced at display rate leaves the GPU idle between frames.
+            "--idle-ms" => idle_ms = args.next().unwrap().parse().unwrap(),
             "--ring" => ring = true,
             "--pipe" => pipe = true,
             "--static" => still = true,
@@ -185,6 +188,9 @@ fn main() {
     let mut peak_foot = 0u64;
     let mut phase = [0u64; 3];
     for frame in 0..(frames + warmup) {
+        if idle_ms > 0 && frame > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(idle_ms));
+        }
         if still && frame > 0 {
             // Re-present the same pixels: isolates readback + transport from painting.
             let stats = present(&mut core, t, mode, ring);
