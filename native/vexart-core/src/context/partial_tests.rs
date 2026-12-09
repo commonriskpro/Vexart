@@ -401,6 +401,83 @@ fn test_large_damage_falls_back_to_full_frames_and_stays_equal() {
     run_sequence(TransportMode::Shm, 0x1234_5678_9abc_def1, 60, 7);
 }
 
+/// `plan_recompose` is the same rule `recompose` and the emitter apply, answered before
+/// anything is drawn: patch only when armed, retained and within the policy; the threshold is
+/// exactly half of the target (here 320 x 100 of 320 x 200 pixels).
+#[test]
+fn test_plan_recompose_follows_the_policy_and_the_arming_state() {
+    let Some((mut context, sink)) = context(TransportMode::Direct, true) else { return };
+    let scene = Scene::new(&mut context);
+    let small = [PixelRect::new(0, 0, 40, 20)];
+    let half = [PixelRect::new(0, 0, W, H / 2)];
+    let over = [PixelRect::new(0, 0, W, H / 2 + 1)];
+    // Not retained yet: whole.
+    assert_eq!(context.plan_recompose(scene.target, &small), Recomposed::Full);
+    present(&mut context, &scene, None, TransportMode::Direct);
+    // Retained, but the probe is unanswered: the emitter would send the frame whole, so whole.
+    assert_eq!(context.partial_emit_status(), PartialStatus::Probing);
+    assert_eq!(context.plan_recompose(scene.target, &small), Recomposed::Full);
+    context.observe_terminal_input(format!("\x1b_Gi={},r=1;OK\x1b\\", probe_image_id()).as_bytes());
+    assert_eq!(context.partial_emit_status(), PartialStatus::Armed);
+    assert_eq!(context.plan_recompose(scene.target, &small), Recomposed::Damaged);
+    assert_eq!(context.plan_recompose(scene.target, &half), Recomposed::Damaged);
+    assert_eq!(context.plan_recompose(scene.target, &over), Recomposed::Full);
+    assert_eq!(context.plan_recompose(scene.target, &[]), Recomposed::Unchanged);
+    assert_eq!(context.plan_recompose(scene.target, &[PixelRect::new(W + 10, 0, 5, 5)]), Recomposed::Unchanged);
+    // The prediction is what recompose then does.
+    assert_eq!(context.recompose(scene.target, &scene.layers(), Some(&half)).unwrap(), Recomposed::Damaged);
+    assert_eq!(context.recompose(scene.target, &scene.layers(), Some(&over)).unwrap(), Recomposed::Full);
+    drop(sink);
+}
+
+/// Painting a frame straight onto the final target (no scene to recompose from) and declaring
+/// it with `mark_composed` keeps patching available: across any mix of the two paths the
+/// terminal's image equals a full recomposition after every frame, and a frame painted
+/// directly is not followed by a whole recompose.
+#[test]
+fn test_frames_painted_straight_onto_the_target_interleave_with_patches() {
+    for (mode, seed) in [(TransportMode::Direct, 0x9e37_79b9_7f4a_7c15u64), (TransportMode::Shm, 0x0123_4567_89ab_cdef)] {
+        let _lock = serial();
+        let Some((mut context, sink)) = context(mode, false) else { return };
+        let mut scene = Scene::new(&mut context);
+        let mut terminal = Terminal::default();
+        let mut rng = Rng(seed);
+        let (mut direct, mut damaged) = (0, 0);
+        let mut damage: Option<Vec<PixelRect>> = None;
+        for frame in 0..80 {
+            let plan = match &damage {
+                Some(damage) => context.plan_recompose(scene.target, damage),
+                None => Recomposed::Full,
+            };
+            if plan == Recomposed::Full {
+                // The caller's own paint of the whole target, then the declaration.
+                context.begin_layer(scene.target, LoadMode::Clear(Color::from_rgba_u32(0))).unwrap();
+                context.composite_layers(scene.target, &scene.layers()).unwrap();
+                context.end_layer(scene.target).unwrap();
+                context.mark_composed(scene.target).unwrap();
+                direct += 1;
+            } else {
+                assert_eq!(context.recompose(scene.target, &scene.layers(), damage.as_deref()).unwrap(), Recomposed::Damaged);
+                damaged += 1;
+            }
+            match mode {
+                TransportMode::Direct => context.emit_frame(scene.target, IMAGE_ID).unwrap(),
+                TransportMode::Shm => context.emit_frame_shm_ring(scene.target, IMAGE_ID).unwrap(),
+            };
+            terminal.feed(&sink.take_writes().concat());
+            let expected = reference(&mut context, &scene);
+            assert_eq!(readback(&mut context, scene.target), expected, "frame {frame}: the retained target");
+            assert_same(&terminal, &expected, frame);
+            let mutated = scene.mutate(&mut context, &mut rng, frame % 5 == 4);
+            // Every fifth frame reports far more than the policy allows (over-reporting is legal).
+            damage = Some(if frame % 5 == 4 { vec![PixelRect::whole(W, H)] } else { mutated });
+        }
+        assert!(direct > 2 && damaged > 20 && terminal.patches > 0, "{mode:?}: {direct} direct, {damaged} damaged, {} patches", terminal.patches);
+        // After the first direct frame a patch follows without an intervening whole frame.
+        assert!(terminal.fulls < direct + 1, "{mode:?}: {} whole frames for {direct} direct ones", terminal.fulls);
+    }
+}
+
 #[test]
 fn test_default_context_never_patches() {
     let sink = TestSink::default();
@@ -530,16 +607,28 @@ fn test_readback_reports_its_own_stats() {
     assert!(stats.gpu_time_us > 0 && stats.cpu_time_us >= stats.gpu_time_us, "{stats:?}");
 }
 
-/// `ContextConfig::default()` is a pure value: the environment is read only by the explicit
-/// `from_env`, so a library embedder is never switched into the experimental mode by a
-/// variable it did not set itself.
+/// `ContextConfig::default()` is a pure value: it never reads the environment and never
+/// turns the mode on, so a library embedder with a `Writer`/`Discard` sink or a headless test
+/// gets no probe bytes it did not ask for. The environment is read only by the explicit
+/// `from_env`, where the mode is on by default (behind the probe), `force` skips the probe and
+/// `0|false|off` opts out.
 #[test]
 fn test_default_config_ignores_the_environment_and_from_env_reads_it() {
     let _lock = serial();
-    std::env::set_var("VEXART_PARTIAL_EMIT", "force");
-    let default = ContextConfig::default().partial_emit;
-    let from_env = ContextConfig::from_env().partial_emit;
-    std::env::remove_var("VEXART_PARTIAL_EMIT");
+    let read = |value: Option<&str>| {
+        match value {
+            Some(value) => std::env::set_var("VEXART_PARTIAL_EMIT", value),
+            None => std::env::remove_var("VEXART_PARTIAL_EMIT"),
+        }
+        (ContextConfig::default().partial_emit, ContextConfig::from_env().partial_emit)
+    };
+    let (default, forced) = read(Some("force"));
     assert!(default.is_none());
-    assert_eq!(from_env.map(|config| config.probe), Some(false));
+    assert_eq!(forced.map(|config| config.probe), Some(false));
+    let (default, unset) = read(None);
+    assert!(default.is_none());
+    assert_eq!(unset, Some(PartialEmit::default()), "on by default, behind the probe");
+    let (_, opted_out) = read(Some("off"));
+    assert!(opted_out.is_none());
+    std::env::remove_var("VEXART_PARTIAL_EMIT");
 }
