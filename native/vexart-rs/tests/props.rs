@@ -189,3 +189,28 @@ mod grid {
         assert_eq!(rect(&a, kids[2]), [0.0, 20.0, 50.0, 80.0], "nav by lines");
     }
 }
+
+#[test]
+fn test_hit_testing_follows_the_transform() {
+    use vexart_rs::Transform;
+    let mut a = app(100, 100, || {
+        boxed().width(px(100.0)).height(px(100.0)).child(
+            boxed()
+                .absolute(20.0, 40.0)
+                .width(px(60.0))
+                .height(px(20.0))
+                .transform(Some(Transform { rotate: 90.0, ..Transform::default() })),
+        )
+    });
+    a.update();
+    let target = a.tree().children(scene_root(&a)).next().unwrap();
+    // 60x20 about (50, 50), turned 90 degrees: 20 wide, 60 tall.
+    assert_eq!(a.tree().hit_test(50.0, 25.0), Some(target), "inside the rotated extent");
+    assert_ne!(a.tree().hit_test(25.0, 50.0), Some(target), "the unrotated extent no longer hits");
+    // Scaled and translated.
+    a.tree_mut().apply(target, vexart_rs::Change::Transform(Some(Transform { scale: [0.5, 0.5], translate: [30.0, 0.0], ..Transform::default() })));
+    a.update();
+    assert_eq!(a.tree().hit_test(80.0, 50.0), Some(target), "translated box");
+    assert_ne!(a.tree().hit_test(25.0, 50.0), Some(target), "where it used to be");
+    assert_ne!(a.tree().hit_test(98.0, 50.0), Some(target), "shrunk by the scale");
+}

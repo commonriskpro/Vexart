@@ -1298,6 +1298,20 @@ impl Tree {
         }
         let l = self.lay(idx);
         let (x, y) = (ox + l[0], oy + l[1]);
+        // A transformed box is hit where it is drawn: map the pointer back through the inverse.
+        let (px, py) = match node.style.transform.filter(|t| !t.is_identity()) {
+            Some(t) => {
+                let (cx, cy) = (x + l[2] * t.origin[0], y + l[3] * t.origin[1]);
+                let (sin, cos) = t.rotate.to_radians().sin_cos();
+                let (ux, uy) = (px - cx - t.translate[0], py - cy - t.translate[1]);
+                let (rx, ry) = (ux * cos + uy * sin, -ux * sin + uy * cos);
+                if t.scale[0] == 0.0 || t.scale[1] == 0.0 {
+                    return None;
+                }
+                (cx + rx / t.scale[0], cy + ry / t.scale[1])
+            }
+            None => (px, py),
+        };
         let reach = node.reach;
         if px < x + reach[0] || py < y + reach[1] || px >= x + reach[2] || py >= y + reach[3] {
             return None;

@@ -127,8 +127,8 @@ pub struct Glow {
 }
 
 /// A 2D transform of a box and its subtree about `origin` (fractions of the box; `0.5` is the
-/// centre): scale, then rotate, then translate. Layout and hit-testing use the untransformed
-/// box, as CSS does.
+/// centre): scale, then rotate, then translate. Layout uses the untransformed box; hit-testing maps
+/// the pointer back through the inverse, so a box is hit where it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
     pub translate: [f32; 2],
