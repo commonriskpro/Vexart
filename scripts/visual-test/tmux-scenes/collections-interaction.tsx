@@ -24,8 +24,8 @@ export const height = 720
 
 const ROOT = [8, 11, 22] as const
 const PANEL = [17, 24, 39] as const
-const LIST_CARD = [23, 23, 23] as const
-const ACCENT = [38, 38, 38] as const
+const LIST_CARD = [18, 18, 22] as const // themeColors.card (Void 2.0)
+const ACCENT = [39, 39, 48] as const // themeColors.accent (Void 2.0)
 const VIRTUAL_SELECTED = [21, 94, 117] as const
 const VIRTUAL_ROW = [30, 41, 59] as const
 const SCROLL_EVEN = [30, 41, 59] as const
