@@ -1,4 +1,4 @@
-//! The Void component showcase (counterpart of `examples/void-showcase.tsx`): six tabs built from
+//! The Void component showcase: six tabs built from
 //! the styled components.
 //!
 //!   cargo run --release -p vexart-rs --example showcase                  # real terminal

@@ -1,6 +1,5 @@
-//! The canvas rasterizer against the TypeScript one: the same command list must give the same
-//! bytes (the expected hash and sample come from `rasterizeCanvasCommands` in
-//! `packages/engine/src/ffi/canvas-rasterizer.ts`).
+//! The canvas rasterizer against the removed TypeScript one: the same command list must give the same
+//! bytes (the expected hash and sample were taken from its `rasterizeCanvasCommands`).
 use vexart_rs::canvas::*;
 use vexart_rs::particles::{ParticleConfig, ParticleSystem, Range};
 use vexart_rs::style::rgba;

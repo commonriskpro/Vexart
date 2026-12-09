@@ -1,4 +1,4 @@
-//! Terminal input bytes -> `Input` events. Behaviour follows `packages/engine/src/input`:
+//! Terminal input bytes -> `Input` events. Behaviour ported from the removed TypeScript engine's input parser:
 //! plain bytes and UTF-8, Ctrl+letter, Alt+key, CSI/SS3 keys with modifier parameters, the
 //! Kitty keyboard protocol (`CSI code;mods u`), xterm modifyOtherKeys, SGR mouse (pixel or
 //! cell coordinates), focus in/out and bracketed paste. A sequence split across reads is

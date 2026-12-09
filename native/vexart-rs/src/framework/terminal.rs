@@ -1,5 +1,5 @@
-//! Terminal identification and capability inference, mirroring the TypeScript engine
-//! (`packages/engine/src/terminal/{detect,caps,tmux}.ts`). Pure functions over an environment
+//! Terminal identification and capability inference, ported from the removed TypeScript engine
+//! (`detect.ts`, `caps.ts`, `tmux.ts`). Pure functions over an environment
 //! lookup, so every branch is testable without touching the process environment.
 
 /// The terminal emulator, as the TypeScript `detect` orders the checks.

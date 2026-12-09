@@ -97,7 +97,7 @@ fn hover(app: &mut App, x: u32, y: u32) {
     app.update();
 }
 
-// ---- helpers.tsx ----
+// ---- helpers ----
 
 fn frame(title: &str, subtitle: &str, body: impl IntoChildren) -> El {
     let head = boxed().column().gap(4.0).children((text(title.to_owned()).color(c(0xf8fafcff)).size(18.0), text(subtitle.to_owned()).color(c(0x94a3b8ff)).size(12.0)));
