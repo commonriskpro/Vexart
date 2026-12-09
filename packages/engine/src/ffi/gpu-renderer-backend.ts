@@ -331,7 +331,7 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
           isBackground: layerCtx.isBackground,
           subtreeTransform: layerCtx.subtreeTransform,
           opacity: 1,
-          dirty: layerCtx.dirtyRect ?? layerCtx.bounds,
+          dirty: layerCtx.contentDamage !== undefined ? layerCtx.contentDamage : (layerCtx.dirtyRect ?? layerCtx.bounds),
         })
         return { output: "skip-present", strategy: lastStrategy }
       }

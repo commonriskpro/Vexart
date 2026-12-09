@@ -1,5 +1,6 @@
 import { releaseSubtreeImages } from "../ffi/native-image-assets"
 import { nodeEffectBounds } from "./damage-bounds"
+import { createContentDamageTracker } from "./content-damage"
 /**
  * loop.ts — Render loop coordinator.
  *
@@ -412,6 +413,7 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     rectNodeById, nodeRefById,
     layerBoundaries, scrollContainers, nodeCountValue,
     layerCache, activeSlotKeys, frameDirtyRects, pendingNodeDamageRects, scrollOffsets,
+    contentDamage: createContentDamageTracker(),
     layerStore: { getOrCreateLayer, getPreviousLayerRect, updateLayerGeometry, markLayerDamaged, markLayerClean, imageIdForLayer, removeLayer, layerCount },
     dirty: {
       markDirty,

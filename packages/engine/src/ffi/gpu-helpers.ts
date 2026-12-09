@@ -35,7 +35,7 @@ export type RenderedLayerRecord = {
    * Screen region whose pixels changed since the previous frame (partial emission).
    * `null`: the layer was reused untouched. `undefined`: unknown, so the whole layer.
    */
-  dirty?: DamageRect | null
+  dirty?: DamageRect | readonly DamageRect[] | null
 }
 
 export type ImageRecord = {

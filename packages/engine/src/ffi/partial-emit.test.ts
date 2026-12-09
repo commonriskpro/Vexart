@@ -34,9 +34,14 @@ describe("computeFinalDamage", () => {
     expect(computeFinalDamage(prev(base), [layer("a", { opacity: 0.5 })], 200, 100)?.length).toBe(2)
     expect(computeFinalDamage(prev(base), [layer("a", { handle: 2n })], 200, 100)?.length).toBe(2)
   })
-  test("a reordered stack or a transformed layer is handled conservatively", () => {
-    const a = layer("a"), b = layer("b", { z: 1 })
-    expect(computeFinalDamage(prev([a, b]), [layer("b"), layer("a", { z: 1 })], 200, 100)).toBeNull()
+  test("a reordered stack damages only where the swapped layers overlap", () => {
+    const a = layer("a", { width: 60 }), b = layer("b", { z: 1, x: 40, width: 60 })
+    expect(computeFinalDamage(prev([a, b]), [layer("b", { x: 40, width: 60 }), layer("a", { z: 1, width: 60 })], 200, 100))
+      .toEqual([{ x: 39, y: 0, width: 22, height: 51 }, { x: 39, y: 0, width: 22, height: 51 }])
+    // Same order, new z numbers: nothing changes on screen.
+    expect(computeFinalDamage(prev([a, b]), [layer("a", { z: 5, width: 60 }), layer("b", { z: 9, x: 40, width: 60 })], 200, 100)).toEqual([])
+  })
+  test("a transformed layer takes its whole box", () => {
     const quad = { p0: { x: 10, y: 10 }, p1: { x: 60, y: 20 }, p2: { x: 10, y: 40 }, p3: { x: 60, y: 50 } }
     const t = layer("t", { subtreeTransform: quad, dirty: { x: 12, y: 12, width: 2, height: 2 } })
     expect(computeFinalDamage(prev([t]), [t], 200, 100)).toEqual([{ x: 9, y: 9, width: 52, height: 42 }])

@@ -101,6 +101,8 @@ export type PaintFrameState = {
   // Frame dirty rects accumulator (cleared and rebuilt each frame)
   frameDirtyRects: DamageRect[]
   pendingNodeDamageRects: Array<{ nodeId: number; rect: DamageRect }>
+  /** Present only while partial emission is requested: what each layer's drawing changed since the last frame. */
+  contentDamage?: import("./content-damage").ContentDamageTracker
 
   nodeRefById: Map<number, TGENode>
 
@@ -210,6 +212,7 @@ export function paintFrame(
     state,
     frameStart,
   })
+  state.contentDamage?.retain(new Set(preparedSlots.map((prepared) => prepared.slot.key)))
   if (profile) profile.paintLayerPrepMs += performance.now() - layerPrepStart
 
   // ── Step 2: Aggregate dirty rects + build frame context ──
@@ -319,6 +322,7 @@ export function paintFrame(
         isBackground: prepared.isBackground,
         bounds: prepared.bounds,
         dirtyRect: prepared.dirtyRect,
+        contentDamage: prepared.contentDamage,
         repaintRect: selectLayerRepaintRect(effectiveUseRegionalRepaint, clippedDamage),
         allowRegionalRepaint: prepared.allowRegionalRepaint,
         retainedDuringInteraction: freezeWhileInteracting,

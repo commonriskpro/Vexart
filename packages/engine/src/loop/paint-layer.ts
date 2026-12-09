@@ -69,6 +69,8 @@ export type PreparedLayerSlot = {
   bounds: DamageRect
   dirtyRect: DamageRect | null
   clippedDamage: DamageRect | null
+  /** Partial emission: how the layer's drawing differs from last frame's (`undefined` unknown, `null` unchanged). */
+  contentDamage?: DamageRect[] | null
   isBackground: boolean
   subtreeTransform: TransformQuad | null
   /** Source-space origin for a viewport-bounded translated layer. */
@@ -78,6 +80,9 @@ export type PreparedLayerSlot = {
   useRegionalRepaint: boolean
   freezeWhileInteracting: boolean
 }
+
+const containsRect = (outer: DamageRect, inner: DamageRect) =>
+  inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height
 
 export const EMPTY_COMMANDS: RenderCommand[] = []
 
@@ -535,11 +540,11 @@ export function prepareLayerSlots(params: {
       subtreeTransform = clippedTranslationQuad(lx, ly, lw, lh)
     }
     const bounds = { x: lx, y: ly, width: lw, height: lh }
-    const dirtyRect = selectLayerDirtyRect(layer.dirty, layer.damageRect, bounds)
-    const clippedDamage = dirtyRect ? intersectRect(dirtyRect, bounds) : null
+    let dirtyRect = selectLayerDirtyRect(layer.dirty, layer.damageRect, bounds)
+    let clippedDamage = dirtyRect ? intersectRect(dirtyRect, bounds) : null
     const layerArea = lw * lh
     const damageArea = rectArea(clippedDamage)
-    const useRegionalRepaint = !!(
+    let useRegionalRepaint = !!(
       !forceLayerRepaint
       && allowRegionalRepaint
       && layer.damageRect
@@ -547,6 +552,23 @@ export function prepareLayerSlots(params: {
       && damageArea > 0
       && damageArea < layerArea * 0.5
     )
+    // Partial emission patches the final frame where the layer's drawing changed, so the layer
+    // must be repainted at least there. The legacy damage is a hint about what to repaint (it is
+    // padded, or absent when the layer looks clean), not a statement of what changed.
+    const contentDamage = !forceLayerRepaint && state.contentDamage
+      ? state.contentDamage.diff(slot.key, bucket?.ops, bounds, (id) => state.nodeRefById.get(id))
+      : undefined
+    if (contentDamage) {
+      const repainted = layer.dirty || !!layer.damageRect
+      const covered = useRegionalRepaint ? !!clippedDamage && contentDamage.every((rect) => containsRect(clippedDamage!, rect)) : repainted
+      if (!covered) {
+        layer.dirty = true
+        layer.damageRect = null
+        dirtyRect = bounds
+        clippedDamage = bounds
+        useRegionalRepaint = false
+      }
+    }
     preparedSlots.push({
       slot,
       layer,
@@ -554,6 +576,7 @@ export function prepareLayerSlots(params: {
       bounds,
       dirtyRect,
       clippedDamage,
+      contentDamage,
       isBackground: isBg,
       subtreeTransform,
       paintOffsetX,

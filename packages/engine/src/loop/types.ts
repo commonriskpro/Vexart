@@ -199,6 +199,8 @@ export type CompositeFrameState = {
   activeSlotKeys: Set<string>
   frameDirtyRects: DamageRect[]
   pendingNodeDamageRects: Array<{ nodeId: number; rect: DamageRect }>
+  /** Per-layer drawing diff kept only while partial emission is requested (see content-damage.ts). */
+  contentDamage?: import("./content-damage").ContentDamageTracker
   /** HP-6: Scroll offsets per container ID — used for lazy hit-testing. */
   scrollOffsets: Map<number, { x: number; y: number }>
 

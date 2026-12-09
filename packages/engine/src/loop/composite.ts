@@ -32,6 +32,7 @@ import type { Layer, LayerStoreHandle } from "../ffi/layers"
 import type { RendererBackend } from "../ffi/renderer-backend"
 import { traverseFrame, isRetainedCulledChild } from "./pipeline-traverse"
 import type { LayerOpBucket } from "./pipeline-types"
+import { partialEmitRequested } from "../ffi/partial-emit"
 import { isLayoutDirty, clearLayoutDirty, onGlobalDirty, DIRTY_KIND } from "../reconciler/dirty"
 import { getThemeEpoch } from "../styling/theme-context"
 import { routeScrollDeltas } from "./composite-scroll"
@@ -453,6 +454,9 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
   if (profile) profile.beginSyncMs = performance.now() - beginSyncStart
 
   const paintStart = s.debugCadence ? performance.now() : 0
+  // Only while partial emission is requested: otherwise the default path builds and pays for nothing.
+  const contentDamage = s.contentDamage && partialEmitRequested() ? s.contentDamage : undefined
+  if (!contentDamage) s.contentDamage?.clear()
   const paintState: PaintFrameState = {
     viewportWidth: s.viewportWidth,
     viewportHeight: s.viewportHeight,
@@ -468,6 +472,7 @@ export function compositeFrame(s: CompositeFrameState, profile?: FrameProfile) {
     suppressNativeLayerDeletes: s.term.caps.tmux && s.term.caps.kittyPlaceholder,
     frameDirtyRects: s.frameDirtyRects,
     pendingNodeDamageRects: s.pendingNodeDamageRects,
+    contentDamage,
     nodeRefById: s.nodeRefById,
 
     backendOverride: s.backendOverride,

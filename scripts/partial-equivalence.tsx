@@ -15,7 +15,8 @@
  * Scenes: the visual-test scenes plus the scripted scenarios of partial-scenarios.tsx.
  *
  *   bun --conditions=browser scripts/partial-equivalence.tsx [--transport=direct|shm] [--scene=<substring>]
- *       [--probe=answer|silent|refuse] [--frames=<animated frames>] [--coverage] [--truth=off]
+ *       [--probe=answer|silent|refuse] [--frames=<animated frames>] [--coverage] [--truth=off|plain]
+ *       [--scenes=off] [--diff]
  *
  * `--probe=silent` plays a terminal that cannot edit frames (patches must never appear);
  * `--probe=refuse` one that answers the probe but rejects real patches with an error (the mode
@@ -94,7 +95,7 @@ async function producer() {
   }
 
   const sceneFiles = readdirSync(SCENES_DIR).filter((file) => file.endsWith(".tsx")).sort()
-    .filter((file) => !sceneFilter || file.includes(sceneFilter))
+    .filter((file) => arg("scenes") !== "off" && (!sceneFilter || file.includes(sceneFilter)))
   for (const file of sceneFiles) {
     const name = basename(file, ".tsx")
     const mod = await import(join(SCENES_DIR, file)) as { width: number; height: number; Scene?: () => unknown; render?: unknown }

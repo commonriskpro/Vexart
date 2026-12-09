@@ -36,7 +36,7 @@ export type ComposedLayer = {
 /** A layer of the composition about to happen. `dirty`: undefined = unknown (whole layer), null = unchanged. */
 export type ComposingLayer = Omit<ComposedLayer, "box" | "transform"> & {
   subtreeTransform: TransformQuad | null
-  dirty?: DamageRect | null
+  dirty?: DamageRect | readonly DamageRect[] | null
 }
 
 export function quadBox(layer: { x: number; y: number; width: number; height: number }, quad: TransformQuad | null): DamageRect {
@@ -68,8 +68,18 @@ export function toComposed(layer: ComposingLayer): ComposedLayer {
   }
 }
 
+const intersect = (a: { x: number; y: number; width: number; height: number; box?: DamageRect; subtreeTransform?: TransformQuad | null }, b: typeof a): DamageRect | null => {
+  const boxA = a.box ?? quadBox(a, a.subtreeTransform ?? null)
+  const boxB = b.box ?? quadBox(b, b.subtreeTransform ?? null)
+  const x = Math.max(boxA.x, boxB.x)
+  const y = Math.max(boxA.y, boxB.y)
+  const right = Math.min(boxA.x + boxA.width, boxB.x + boxB.width)
+  const bottom = Math.min(boxA.y + boxA.height, boxB.y + boxB.height)
+  return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : null
+}
+
 const sameComposition = (a: ComposedLayer, b: ComposedLayer) =>
-  a.handle === b.handle && a.z === b.z && a.x === b.x && a.y === b.y && a.width === b.width
+  a.handle === b.handle && a.x === b.x && a.y === b.y && a.width === b.width
   && a.height === b.height && a.opacity === b.opacity && a.transform === b.transform
 
 /** Pixels around every damaged box: anti-aliased quad edges and bilinear sampling bleed outward. */
@@ -90,7 +100,7 @@ function snap(rect: DamageRect, viewportWidth: number, viewportHeight: number): 
  * `null` means "unknown": recompose and send the whole frame. `[]` means nothing changed.
  *
  * A layer contributes its box (before and after) when it appeared, vanished, moved, resized,
- * changed opacity, transform, z or backing texture, and its repainted region when only its
+ * changed opacity, transform or backing texture (a changed z only matters through the order, below), and its repainted region when only its
  * content changed. Any change of the relative order of surviving layers is unknown damage,
  * since overlap order decides the pixels everywhere two layers meet.
  */
@@ -108,9 +118,21 @@ export function computeFinalDamage(
     const snapped = snap(rect, viewportWidth, viewportHeight)
     if (snapped) rects.push(snapped)
   }
-  const survivors = previous.filter((layer) => after.has(layer.key)).map((layer) => layer.key)
+  const survivors = previous.filter((layer) => after.has(layer.key))
   const order = current.filter((layer) => before.has(layer.key)).map((layer) => layer.key)
-  if (survivors.length !== order.length || survivors.some((key, index) => key !== order[index])) return null
+  // A changed stacking order changes the pixels only where the two layers overlap.
+  const rank = new Map(order.map((key, index) => [key, index]))
+  for (let i = 0; i < survivors.length; i++) {
+    for (let j = i + 1; j < survivors.length; j++) {
+      const a = survivors[i]!
+      const b = survivors[j]!
+      if ((rank.get(a.key) ?? 0) < (rank.get(b.key) ?? 0)) continue
+      const now = intersect(current.find((layer) => layer.key === a.key)!, current.find((layer) => layer.key === b.key)!)
+      const old = intersect(a, b)
+      if (now) push(now)
+      if (old) push(old)
+    }
+  }
   for (const layer of previous) if (!after.has(layer.key)) push(layer.box)
   for (const layer of current) {
     const composed = toComposed(layer)
@@ -126,7 +148,9 @@ export function computeFinalDamage(
     }
     if (layer.dirty === null) continue
     // A transformed layer's content maps through the quad: take its whole box.
-    push(layer.dirty === undefined || composed.transform !== "" ? composed.box : layer.dirty)
+    if (layer.dirty === undefined || composed.transform !== "") push(composed.box)
+    else if (Array.isArray(layer.dirty)) layer.dirty.forEach(push)
+    else push(layer.dirty as DamageRect)
   }
   return rects
 }
