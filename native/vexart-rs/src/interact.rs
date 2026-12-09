@@ -42,6 +42,8 @@ pub struct State {
     pub(crate) resize: bool,
     /// The terminal window has keyboard focus (focus-in/out events).
     pub window_focused: bool,
+    /// Wheel distance applied since the last frame (for the `scroll_speed` cap).
+    pub(crate) wheel_acc: [f32; 2],
 }
 
 impl Default for State {
@@ -59,6 +61,7 @@ impl Default for State {
             quit: false,
             resize: false,
             window_focused: true,
+            wheel_acc: [0.0; 2],
         }
     }
 }
@@ -322,7 +325,7 @@ impl App {
     /// (or else hovered) node.
     fn key_scroll(&mut self, key: Key) {
         let Some(start) = self.focused().or_else(|| self.hovered()) else { return };
-        let line = self.wheel_step / 3.0;
+        let line = self.wheel_step;
         let mut cur = Some(start);
         while let Some(id) = cur {
             let view = self.tree.rect(id).map_or(0.0, |r| r[3]);
@@ -450,7 +453,7 @@ impl App {
                     self.ix.thumb = Some(ThumbDrag { node: id, axis, grab: rel - off });
                 } else {
                     // Track click: one page toward the pointer.
-                    let page = (view - self.wheel_step / 3.0).max(self.wheel_step / 3.0);
+                    let page = (view - self.wheel_step).max(self.wheel_step);
                     let d = if rel < off { -page } else { page };
                     if axis == 1 {
                         self.tree.scroll_by(id, 0.0, d);
@@ -491,6 +494,14 @@ impl App {
         if m.mods.shift && dx == 0.0 {
             dx = dy;
             dy = 0.0;
+        }
+        if let Some(cap) = self.scroll_speed {
+            // Between two frames the wheel moves at most `cap` lines (ticks beyond that are dropped).
+            let max = cap * step;
+            let acc = &mut self.ix.wheel_acc;
+            let (cx, cy) = ((acc[0] + dx).clamp(-max, max), (acc[1] + dy).clamp(-max, max));
+            (dx, dy) = (cx - acc[0], cy - acc[1]);
+            *acc = [cx, cy];
         }
         let out = self.fire(target, Class::Scroll, EventKind::Scroll { dx, dy }, true);
         if !out.prevented {

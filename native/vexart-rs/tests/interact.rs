@@ -156,14 +156,14 @@ fn test_wheel_scrolls_the_container_under_the_pointer_and_bubbles_out() {
     a.build_only();
     let outer = scene_root(&a);
     let inner = kids(&a)[1];
-    // Wheel over the inner list scrolls it (3 ticks * 48px = 144, max 200).
+    // Wheel over the inner list scrolls it (3 ticks * 16px = 48, max 200).
     a.feed(&sgr(65, 10, 150, true));
     a.feed(&sgr(65, 10, 150, true));
     a.feed(&sgr(65, 10, 150, true));
-    assert_eq!(a.tree().scroll_offset(inner), [0.0, 144.0]);
+    assert_eq!(a.tree().scroll_offset(inner), [0.0, 48.0]);
     assert_eq!(a.tree().scroll_offset(outer), [0.0, 0.0]);
     // At its end the inner list passes the wheel to the outer container.
-    for _ in 0..3 {
+    for _ in 0..14 {
         a.feed(&sgr(65, 10, 150, true));
     }
     assert_eq!(a.tree().scroll_offset(inner), [0.0, 200.0]);
@@ -193,7 +193,7 @@ fn test_wheel_handler_can_prevent_the_default_scroll() {
     });
     a.build_only();
     a.feed(&sgr(65, 10, 10, true));
-    assert_eq!(*seen.borrow(), vec![(0.0, 48.0)]);
+    assert_eq!(*seen.borrow(), vec![(0.0, 16.0)]);
     assert_eq!(a.tree().scroll_offset(scene_root(&a)), [0.0, 0.0]);
 }
 
@@ -404,4 +404,23 @@ fn test_focus_scope_traps_tab_and_clicks_and_restores_on_pop() {
     a.pop_focus_scope();
     assert_eq!(a.focused(), Some(outside), "the previous focus comes back");
     let _ = root;
+}
+
+#[test]
+fn test_wheel_tick_is_one_cell_and_the_per_frame_cap_limits_a_burst() {
+    use vexart_core::{Gpu, TransportMode};
+    use vexart_rs::{App, AppConfig, Presentation};
+    let mut a = App::new(
+        AppConfig { width: 200, height: 100, gpu: Gpu::Lazy, transport: TransportMode::Direct, presentation: Presentation::Discard, scroll_speed: Some(2.0), ..AppConfig::default() },
+        || boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..20).map(|_| boxed().height(30.0).shrink(0.0)).collect::<Vec<_>>()),
+    )
+    .expect("lazy");
+    a.update();
+    for _ in 0..14 {
+        a.feed(&sgr(65, 10, 10, true));
+    }
+    assert_eq!(a.tree().scroll_offset(scene_root(&a))[1], 32.0, "two lines of 16 px in one frame");
+    a.update();
+    a.feed(&sgr(65, 10, 10, true));
+    assert_eq!(a.tree().scroll_offset(scene_root(&a))[1], 48.0, "the next frame moves again");
 }

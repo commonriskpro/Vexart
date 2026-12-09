@@ -27,6 +27,7 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
     let winch = term::watch_resize();
     if let Some((w, h, cw, ch)) = term_pixels() {
         app.resize(w, h)?;
+        app.set_wheel_step(ch);
         if opts.mouse == MouseMode::Cells {
             app.parser.coords = MouseCoords::Cells { cell_w: cw, cell_h: ch };
         }

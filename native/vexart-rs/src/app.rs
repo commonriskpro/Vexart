@@ -60,8 +60,12 @@ pub struct AppConfig {
     /// `Gpu::Lazy` builds no device until something is drawn: input, focus, layout and tree
     /// logic run without an adapter (headless tests).
     pub gpu: Gpu,
-    /// Pixels one wheel tick scrolls.
+    /// Pixels one wheel tick scrolls: the terminal's cell height, like the TypeScript engine
+    /// (the run loop sets the real one; 16 until then).
     pub wheel_step: f32,
+    /// Most lines (of `wheel_step` pixels) the wheel may scroll between two frames, like the
+    /// TypeScript engine's `scrollSpeed`; `None` accumulates every tick.
+    pub scroll_speed: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -75,7 +79,8 @@ impl Default for AppConfig {
             clear: Color::rgba(0, 0, 0, 255),
             kitty_image_id: 1,
             gpu: Gpu::Eager,
-            wheel_step: 48.0,
+            wheel_step: 16.0,
+            scroll_speed: None,
         }
     }
 }
@@ -130,6 +135,7 @@ pub struct App {
     pub(crate) inbuf: Vec<Input>,
     pub(crate) ix: crate::interact::State,
     pub(crate) wheel_step: f32,
+    pub(crate) scroll_speed: Option<f32>,
     loader: crate::media::Loader,
 }
 
@@ -184,6 +190,7 @@ impl App {
             inbuf: Vec::new(),
             ix: Default::default(),
             wheel_step: config.wheel_step,
+            scroll_speed: config.scroll_speed,
             loader: Default::default(),
         })
     }
@@ -228,6 +235,7 @@ impl App {
     /// own initial values, so this runs until quiet) and lay it out. Returns
     /// `(applied, layout_ran)`.
     pub fn update(&mut self) -> (u32, bool) {
+        self.ix.wheel_acc = [0.0; 2];
         let mut applied = 0;
         loop {
             reactive::take_pending(&mut self.pending);
@@ -650,6 +658,11 @@ impl App {
         self.update();
         self.scratch.build(&self.tree, self.width as f32, self.height as f32);
         self.tree.finish_frame();
+    }
+
+    /// Pixels one wheel tick (and one arrow key) scrolls; the run loop sets the terminal's cell height.
+    pub fn set_wheel_step(&mut self, px: f32) {
+        self.wheel_step = px.max(1.0);
     }
 
     pub fn frame_root(&self) -> NodeId {
