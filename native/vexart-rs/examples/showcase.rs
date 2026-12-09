@@ -10,6 +10,8 @@
 #[path = "common/png.rs"]
 mod png_out;
 use png_out::png;
+#[path = "common/dump.rs"]
+mod dump;
 use std::rc::Rc;
 use vexart_core::TransportMode;
 use vexart_rs::headless::code::{Highlighter, Token};
@@ -661,6 +663,7 @@ fn script(dir: &str, bench: bool) {
         }
         let rgba = app.render_rgba().unwrap();
         png(&format!("{dir}/{n}.png"), &rgba, w as usize, h as usize, 1);
+        std::fs::write(format!("{dir}/{n}.json"), dump::layout_json(&app)).unwrap();
         println!("{n}: {} nodes", app.tree().len());
     }
     if !bench {
@@ -679,6 +682,7 @@ fn overlay_shots(dir: &str, app: &mut App, tab: Signal<usize>, w: u32, h: u32) {
     let shot = |app: &mut App, name: &str| {
         let rgba = app.render_rgba().unwrap();
         png(&format!("{dir}/{name}.png"), &rgba, w as usize, h as usize, 1);
+        std::fs::write(format!("{dir}/{name}.json"), dump::layout_json(app)).unwrap();
     };
     app.in_root(|| tab.set(4));
     app.frame().unwrap();

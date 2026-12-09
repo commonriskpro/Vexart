@@ -205,6 +205,11 @@ pub struct Style {
     pub border: Border,
     /// Per-side widths `[top, right, bottom, left]` overriding `border.width`.
     pub border_sides: Option<[f32; 4]>,
+    /// Layout-only minimum border width, in pixels: the content is inset by at least this much
+    /// even while the painted border is thinner. A control whose focus ring is a 2 px border
+    /// reserves 2 px so that focusing it does not move its content (the TypeScript engine does
+    /// the same with the widest `hoverStyle`/`activeStyle`/`focusStyle` border).
+    pub border_reserve: f32,
     /// Multiplies the alpha of the box's paint and, inherited, of its whole subtree.
     pub opacity: f32,
     /// Thumb colour of a scroll container's scrollbar (transparent hides it).
@@ -266,6 +271,7 @@ impl Default for Style {
             radius: [0.0; 4],
             border: Border::default(),
             border_sides: None,
+            border_reserve: 0.0,
             opacity: 1.0,
             scrollbar: Color::rgba(255, 255, 255, 64),
         }
@@ -273,9 +279,15 @@ impl Default for Style {
 }
 
 impl Style {
-    /// Border widths `[top, right, bottom, left]` in effect.
+    /// Border widths `[top, right, bottom, left]` that are painted.
     pub fn border_widths(&self) -> [f32; 4] {
         self.border_sides.unwrap_or([self.border.width.max(0.0); 4])
+    }
+
+    /// Border widths that take part in layout: the painted widths, or `border_reserve` where
+    /// that is larger and no per-side widths are given.
+    pub fn layout_border_widths(&self) -> [f32; 4] {
+        self.border_sides.unwrap_or([self.border.width.max(self.border_reserve).max(0.0); 4])
     }
 }
 

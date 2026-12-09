@@ -234,6 +234,11 @@ impl El {
         self.prop(v, |e, v| e.style.border = v, Change::Border)
     }
 
+    /// Reserve layout space for a border of at least `v` pixels (see `Style::border_reserve`).
+    pub fn border_reserve(self, v: impl IntoReactive<f32>) -> Self {
+        self.prop(v, |e, v| e.style.border_reserve = v, Change::BorderReserve)
+    }
+
     /// Per-side border widths `[top, right, bottom, left]` (colour from `border`).
     pub fn border_sides(self, v: impl IntoReactive<Option<[f32; 4]>>) -> Self {
         self.prop(v, |e, v| e.style.border_sides = v, Change::BorderSides)

@@ -38,6 +38,8 @@ pub enum Change {
     Border(Border),
     /// Per-side border widths `[top, right, bottom, left]`.
     BorderSides(Option<[f32; 4]>),
+    /// Layout-only minimum border width.
+    BorderReserve(f32),
     Margin([f32; 4]),
     Min([Option<f32>; 2]),
     Max([Option<f32>; 2]),
@@ -98,6 +100,7 @@ impl Change {
                 | Change::TextMaxLines(_)
                 | Change::Border(_)
                 | Change::BorderSides(_)
+                | Change::BorderReserve(_)
                 | Change::Margin(_)
                 | Change::Min(_)
                 | Change::Max(_)
@@ -195,6 +198,8 @@ pub struct Node {
     /// Extent of the node and everything it paints or can be hit at, relative to its own
     /// top-left: `[min_x, min_y, max_x, max_y]`. Equals the box unless children overflow it.
     pub(crate) reach: [f32; 4],
+    /// Layout rectangle relative to the parent, snapped to whole pixels (`round_pass`).
+    rl: [f32; 4],
     /// The box size `reach` was computed for (NaN: never), and whether something below this
     /// node changed layout since (see `update_reach`).
     reach_size: [f32; 2],
@@ -317,6 +322,7 @@ pub struct Tree {
     pub(crate) families: Vec<String>,
     /// Scratch stack for subtree removal.
     stack: Vec<u32>,
+    round_stack: Vec<(u32, f32, f32)>,
     /// Text nodes with an ellipsis (stale entries are dropped when seen).
     pub(crate) ellipsis: Vec<u32>,
     /// Set by a layout pass: `reach` of every node must be recomputed.
@@ -347,10 +353,9 @@ impl Tree {
             nodes: Vec::new(),
             free: Vec::new(),
             taffy: {
+                // Pixel snapping is ours (`round_pass`): it has to follow the TypeScript engine.
                 let mut t = TaffyTree::new();
-                if std::env::var_os("VEXART_NO_ROUND").is_some() {
-                    t.disable_rounding();
-                }
+                t.disable_rounding();
                 t
             },
             root: NONE,
@@ -359,6 +364,7 @@ impl Tree {
             paint_dirty: true,
             families: vec!["sans-serif".to_owned()],
             stack: Vec::new(),
+            round_stack: Vec::new(),
             ellipsis: Vec::new(),
             reach_dirty: true,
             image_requests: Vec::new(),
@@ -399,6 +405,7 @@ impl Tree {
                     dirty: 0,
                     flags: 0,
                     reach: [0.0; 4],
+                    rl: [0.0; 4],
                     fx: None,
                     reach_size: [f32::NAN; 2],
                     reach_stale: true,
@@ -793,6 +800,7 @@ impl Tree {
             Change::Radius(v) => replace(&mut node.style.radius, v),
             Change::Border(v) => replace(&mut node.style.border, v),
             Change::BorderSides(v) => replace(&mut node.style.border_sides, v),
+            Change::BorderReserve(v) => replace(&mut node.style.border_reserve, v),
             Change::Margin(v) => replace(&mut node.style.margin, v),
             Change::Min(v) => replace(&mut node.style.min, v),
             Change::Max(v) => replace(&mut node.style.max, v),
@@ -1044,22 +1052,44 @@ impl Tree {
                 },
             )
             .expect("taffy layout");
+        self.round_pass();
         self.reach_dirty = true;
         true
     }
 
+    /// Snap the layout to whole pixels the way the TypeScript engine (Flexily, Yoga-compatible)
+    /// does: a node's position relative to its parent is rounded on its own, except for text
+    /// leaves, which are floored (Yoga floors the position of measured leaves, so a label
+    /// centred in an odd-sized box sits one pixel higher, not lower); its size is the difference
+    /// of its rounded absolute edges, so neighbours share exact boundaries.
+    fn round_pass(&mut self) {
+        let mut work = std::mem::take(&mut self.round_stack);
+        work.clear();
+        work.push((self.root, 0.0f32, 0.0f32));
+        while let Some((idx, ax, ay)) = work.pop() {
+            let node = &self.nodes[idx as usize];
+            let l = self.taffy.layout(node.taffy).expect("layout");
+            let (x, y) = (ax + l.location.x, ay + l.location.y);
+            let snap: fn(f32) -> f32 = if node.kind == Kind::Text { f32::floor } else { f32::round };
+            let rl = [snap(l.location.x), snap(l.location.y), (x + l.size.width).round() - x.round(), (y + l.size.height).round() - y.round()];
+            let node = &mut self.nodes[idx as usize];
+            node.rl = rl;
+            for &c in &self.nodes[idx as usize].children {
+                work.push((c, x, y));
+            }
+        }
+        self.round_stack = work;
+    }
+
     /// Layout of a node relative to its parent: `(x, y, w, h)`.
     pub fn rect(&self, id: NodeId) -> Option<[f32; 4]> {
-        let node = self.node(id)?;
-        let l = self.taffy.layout(node.taffy).ok()?;
-        Some([l.location.x, l.location.y, l.size.width, l.size.height])
+        Some(self.node(id)?.rl)
     }
 
     /// Layout rectangle of the slot `idx`, relative to its parent.
     #[inline]
     pub(crate) fn lay(&self, idx: u32) -> [f32; 4] {
-        let l = self.taffy.layout(self.nodes[idx as usize].taffy).expect("layout");
-        [l.location.x, l.location.y, l.size.width, l.size.height]
+        self.nodes[idx as usize].rl
     }
 
     /// Absolute rectangle of a node in target pixels, with the scroll offsets of its
@@ -1625,7 +1655,7 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         Align::End => AlignItems::FLEX_END,
     };
     let clips = s.overflow != [Overflow::Visible; 2];
-    let bw = s.border_widths();
+    let bw = s.layout_border_widths();
     // An explicit pixel size of a clipping box is rigid: it has no automatic minimum otherwise.
     let rigid = |d: Dim| match d {
         Dim::Px(v) if clips => Lpa::length(nz(v)),

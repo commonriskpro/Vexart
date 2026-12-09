@@ -141,6 +141,7 @@ impl Button {
                 .height(px(ss.height))
                 .padding_xy(ss.px, ss.py)
                 .radius(radius::MD)
+                .border_reserve(2.0)
                 .bg(move || {
                     let c = colors(&ts.get());
                     if press.get() {
