@@ -21,7 +21,7 @@ pub struct Shared {
 
 fn nav_item(r: &Router, path: &'static str, label: &'static str) -> El {
     let (active, go) = (r.clone(), r.clone());
-    boxed()
+    boxed().width(grow())
         .padding_xy(space::S3, space::S2)
         .radius(radius::MD)
         .bg(move || if active.is_active(path) { theme::now().accent } else { theme::now().transparent })
@@ -42,6 +42,7 @@ fn sidebar(r: &Router) -> El {
         .column()
         .gap(space::S1)
         .width(px(180.0))
+        .height(grow())
         .padding(space::S3)
         .bg(tok(|t| t.card))
         .border_right(1.0, Theme::dark().border)
@@ -165,7 +166,7 @@ pub fn view(rows: usize) -> (El, Router) {
     let (s_form, s_set) = (shared.clone(), shared);
     let r = router([
         route("").layout(|p, outlet| {
-            boxed().row().width(pct(100.0)).height(pct(100.0)).bg(tok(|t| t.background)).children((sidebar(&p.router), boxed().column().flex(1.0).child(outlet)))
+            boxed().row().width(pct(100.0)).height(pct(100.0)).bg(tok(|t| t.background)).children((sidebar(&p.router), boxed().column().flex(1.0).height(grow()).child(outlet)))
         })
         .children([
             route("/").view(|p| home(p.router)),

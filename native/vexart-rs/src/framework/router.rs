@@ -15,6 +15,7 @@
 
 use crate::reactive::{batch, create_selector, create_signal, push_focus, FocusOp, ReadSignal, Signal};
 use crate::dynamic::each;
+use crate::style::grow;
 use crate::ui::{boxed, El};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -535,7 +536,7 @@ impl Router {
             });
             move || sel.get().into_iter().collect::<Vec<usize>>()
         };
-        each(items, |k| *k, move |k| me.build_level(depth, k)).column().flex(1.0)
+        each(items, |k| *k, move |k| me.build_level(depth, k)).column().flex(1.0).width(grow()).height(grow())
     }
 
     fn build_level(&self, depth: usize, key: usize) -> El {

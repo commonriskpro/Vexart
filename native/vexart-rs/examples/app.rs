@@ -35,6 +35,9 @@ fn script(dir: &str) {
         app.frame().unwrap();
         let rgba = app.render_rgba().unwrap();
         png(&format!("{dir}/{name}.png"), &rgba, w as usize, h as usize, 1);
+        if std::env::var_os("VEXART_DUMP_TREE").is_some() {
+            println!("{}", app.debug_dump_tree());
+        }
         println!("{name}: {path} -> {} ({} nodes)", router.path_untracked(), app.tree().len());
     }
 }

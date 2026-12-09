@@ -11,6 +11,7 @@ use vexart_core::TransportMode;
 use vexart_rs::reactive::{batch, create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::term::{self, TermGuard};
+use vexart_rs::style::Align;
 use vexart_rs::{boxed, sys, text, App, AppConfig, El, Presentation};
 
 #[cfg(feature = "count-alloc")]
@@ -24,6 +25,13 @@ fn allocs() -> u64 {
 #[cfg(not(feature = "count-alloc"))]
 fn allocs() -> u64 {
     0
+}
+
+/// A box that stretches its children across the cross axis: the layout default these benchmark
+/// scenes were written against (and the one the TypeScript scenes they mirror are measured with
+/// for stretched children), kept so the benchmark stays comparable across commits.
+fn stretching() -> El {
+    boxed().align(Align::Stretch)
 }
 
 const TEXT_LINES: usize = 40;
@@ -44,15 +52,15 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
     let now = move || tick.map_or(0, |t| t.get());
     let card_colors = [0x4eaed0ffu32, 0xa78bfaff, 0x34d399ff, 0xfbbf24ff];
     let rows = if height >= 1000 { 18 } else { 8 };
-    let tick_box = boxed().width(220.0).height(64.0).bg(move || rgba(0x1000a0ffu32.wrapping_add(now().wrapping_mul(0x05030100) & 0x7f7f7f00))).radius(12.0).padding(16.0).child(text(move || format!("Frame {}", now())).color(rgba(0xfafafaff)).size(18.0));
-    let mut header = boxed()
+    let tick_box = stretching().width(220.0).height(64.0).bg(move || rgba(0x1000a0ffu32.wrapping_add(now().wrapping_mul(0x05030100) & 0x7f7f7f00))).radius(12.0).padding(16.0).child(text(move || format!("Frame {}", now())).color(rgba(0xfafafaff)).size(18.0));
+    let mut header = stretching()
         .row()
         .gap(16.0)
         .width(pct(100.0))
         .height(64.0)
         .children((
-            boxed().width(64.0).height(64.0).bg(rgba(0x4eaed0ff)).radius(32.0).shadow(Some(BoxShadow { dx: 0.0, dy: 4.0, blur: 12.0, color: rgba(0x00000060) })),
-            boxed().height(64.0).grow(1.0).bg(rgba(0x262626ff)).radius(12.0).padding(16.0).children((
+            stretching().width(64.0).height(64.0).bg(rgba(0x4eaed0ff)).radius(32.0).shadow(Some(BoxShadow { dx: 0.0, dy: 4.0, blur: 12.0, color: rgba(0x00000060) })),
+            stretching().height(64.0).grow(1.0).bg(rgba(0x262626ff)).radius(12.0).padding(16.0).children((
                 text("Vexart 120fps Dashboard Benchmark").color(rgba(0xfafafaff)).size(18.0),
                 text(format!("Retained Rust runtime · {width}×{height}")).color(rgba(0xa3a3a3ff)).size(12.0),
             )),
@@ -60,12 +68,12 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
     if tick.is_some() {
         header = header.child(tick_box);
     }
-    let cards = boxed().row().gap(16.0).width(pct(100.0)).children(
+    let cards = stretching().row().gap(16.0).width(pct(100.0)).children(
         card_colors
             .iter()
             .enumerate()
             .map(|(i, &color)| {
-                boxed()
+                stretching()
                     .grow(1.0)
                     .height(112.0)
                     .bg(rgba(0x1e1e2eff))
@@ -73,14 +81,14 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
                     .padding(18.0)
                     .shadow(Some(BoxShadow { dx: 0.0, dy: 2.0, blur: 8.0, color: rgba(0x00000040) }))
                     .children((
-                        boxed().width(32.0).height(32.0).bg(rgba(color)).radius(8.0),
+                        stretching().width(32.0).height(32.0).bg(rgba(color)).radius(8.0),
                         text(format!("Metric {}", i + 1)).color(rgba(0xa3a3a3ff)).size(12.0),
                         text(format!("{}%", (i + 1) * 24)).color(rgba(0xfafafaff)).size(18.0),
                     ))
             })
             .collect::<Vec<_>>(),
     );
-    let list = boxed()
+    let list = stretching()
         .width(pct(100.0))
         .grow(1.0)
         .gradient(Some(LinearGradient { from: rgba(0x1a1a2eff), to: rgba(0x0a0a0fff), angle: 135.0 }))
@@ -91,7 +99,7 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
         .children(
             (0..rows)
                 .map(|i| {
-                    boxed()
+                    stretching()
                         .row()
                         .width(pct(100.0))
                         .height(34.0)
@@ -101,7 +109,7 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
                         .gap(10.0)
                         .children((
                             text(format!("{:02}", i + 1)).color(rgba(0x6b7280ff)).size(12.0),
-                            boxed()
+                            stretching()
                                 .width(move || pct(32.0 + ((i as u32 + now()) % 9) as f32 * 7.0))
                                 .height(18.0)
                                 .bg(rgba(0x4eaed020))
@@ -111,12 +119,12 @@ fn dashboard(width: u32, height: u32, tick: Option<Signal<u32>>) -> El {
                 })
                 .collect::<Vec<_>>(),
         );
-    boxed().width(width as f32).height(height as f32).bg(rgba(0x141414ff)).column().gap(18.0).padding(32.0).children((header, cards, list))
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x141414ff)).column().gap(18.0).padding(32.0).children((header, cards, list))
 }
 
 /// TypeScript `TextHeavyScene`.
 fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
-    boxed().width(width as f32).height(height as f32).bg(rgba(0x101014ff)).column().padding(24.0).gap(4.0).children(
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x101014ff)).column().padding(24.0).gap(4.0).children(
         lines.iter().map(|&line| text(move || line.get_clone()).color(rgba(0xd4d4d4ff)).size(14.0)).collect::<Vec<_>>(),
     )
 }
@@ -129,7 +137,7 @@ fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
     let cell_w = (width as f32 - 20.0) / cols as f32;
     let cell_h = (height as f32 - 20.0) / rows as f32;
     let cards = (0..rows * cols).map(|i| {
-        boxed()
+        stretching()
             .absolute(10.0 + (i % cols) as f32 * cell_w, 10.0 + (i / cols) as f32 * cell_h)
             .width(cell_w - 8.0)
             .height(cell_h - 8.0)
@@ -139,19 +147,19 @@ fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
             .shadow(Some(BoxShadow { dx: 0.0, dy: 3.0, blur: 8.0, color: rgba(0x00000070) }))
             .children((text(format!("Card {i}")).size(13.0).color(rgba(0xfafafaff)), text("static content line").size(11.0).color(rgba(0x9ca3afff))))
     });
-    let mover = boxed()
+    let mover = stretching()
         .absolute(0.0, 0.0)
         .width(120.0)
         .height(60.0)
         .radius(12.0)
         .bg(rgba(0xf97316ff))
         .transform(move || Some(Transform { translate: [(tick.get() % 600) as f32 * 2.0, 300.0], ..Transform::default() }));
-    boxed().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cards.collect::<Vec<_>>()).child(mover)
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cards.collect::<Vec<_>>()).child(mover)
 }
 
 /// A 1000-row list scrolled a few pixels per frame.
 fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
-    boxed()
+    stretching()
         .width(width as f32)
         .height(height as f32)
         .bg(rgba(0x101014ff))
@@ -161,7 +169,7 @@ fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
         .children(
             (0..1000)
                 .map(|i| {
-                    boxed()
+                    stretching()
                         .row()
                         .gap(12.0)
                         .height(36.0)
@@ -170,7 +178,7 @@ fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
                         .bg(rgba(if i % 2 == 0 { 0x1a1a24ff } else { 0x15151cff }))
                         .radius(6.0)
                         .children((
-                            boxed().width(20.0).height(20.0).radius(10.0).bg(rgba(0x4eaed0ff)),
+                            stretching().width(20.0).height(20.0).radius(10.0).bg(rgba(0x4eaed0ff)),
                             text(format!("List item {i} with some text")).size(14.0).color(rgba(0xe5e5e5ff)),
                         ))
                 })
