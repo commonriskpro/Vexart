@@ -798,10 +798,6 @@ pub fn select(
             }
             let is_open = untrack(|| open.get());
             match k.key {
-                Key::Escape if is_open => {
-                    open.set(false);
-                    e.stop_propagation();
-                }
                 Key::Enter | Key::Char(' ') if is_open && !k.mods.ctrl => {
                     if let Some(i) = untrack(|| hi.get()) {
                         km.set(ko[i].value.clone());

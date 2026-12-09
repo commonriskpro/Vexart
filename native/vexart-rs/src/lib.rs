@@ -87,6 +87,7 @@ pub mod canvas;
 pub mod particles;
 pub mod interact;
 pub mod media;
+pub mod overlay;
 pub mod paint;
 pub mod portal;
 pub mod reactive;
