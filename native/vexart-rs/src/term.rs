@@ -18,12 +18,17 @@ thread_local! {
 /// alone while `f` runs on this thread: worker threads (image decode, background tasks) report the
 /// failure to the app, which keeps running and drawing.
 pub(crate) fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    catch(f).map_err(|text| format!("panicked: {text}"))
+}
+
+/// [`contain`] with the bare panic message as the error.
+pub(crate) fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let outer = CONTAINED.with(|c| c.replace(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     CONTAINED.with(|c| c.set(outer));
     result.map_err(|payload| {
         let text = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned());
-        format!("panicked: {}", text.unwrap_or_else(|| "(no message)".to_owned()))
+        text.unwrap_or_else(|| "(no message)".to_owned())
     })
 }
 

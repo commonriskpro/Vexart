@@ -74,6 +74,14 @@ pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done:
 /// task panicked, or its thread could not start). The panic is contained: it does not reach the
 /// panic hook that restores the terminal, and the app keeps running.
 pub fn spawn_result<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(Result<T, String>) + 'static) {
+    // A completion made inside an error boundary reports its panics there (see `error`).
+    let boundary = crate::error::guard_for_new_closure();
+    let done = move |r: Result<T, String>| match boundary {
+        None => done(r),
+        Some(b) => {
+            crate::error::guarded(&b, crate::error::Source::Update, || done(r));
+        }
+    };
     let (id, tx, wake) = LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         let l = l.get_or_insert_with(|| {

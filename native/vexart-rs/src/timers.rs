@@ -30,7 +30,14 @@ thread_local! {
     static TIMERS: RefCell<Timers> = RefCell::new(Timers::default());
 }
 
-fn add(after: Duration, every: Option<Duration>, callback: Box<dyn FnMut()>) -> TimerId {
+fn add(after: Duration, every: Option<Duration>, mut callback: Box<dyn FnMut()>) -> TimerId {
+    // A timer made inside an error boundary reports its panics there (see `error`).
+    if let Some(b) = crate::error::guard_for_new_closure() {
+        let mut inner = callback;
+        callback = Box::new(move || {
+            crate::error::guarded(&b, crate::error::Source::Update, &mut inner);
+        });
+    }
     TIMERS.with(|t| {
         let mut t = t.borrow_mut();
         t.next += 1;

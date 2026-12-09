@@ -158,3 +158,8 @@ required-features = ["styled"]
 name = "overlays"
 path = "tests/overlays.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "error_boundary"
+path = "tests/error_boundary.rs"
+required-features = ["styled"]
