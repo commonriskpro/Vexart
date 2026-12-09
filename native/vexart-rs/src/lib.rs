@@ -121,7 +121,7 @@ pub use app::{App, AppConfig, FrameTimes, Presentation};
 pub use dynamic::{each, show};
 pub use events::{Event, EventKind, Input, Key, KeyEvent, Mods, MouseEvent, MouseKind};
 pub use style::*;
-pub use vexart_core::BackdropFilter;
+pub use vexart_core::{BackdropFilter, Color};
 pub use tree::{Change, NodeId, Tree};
 pub use media::{Fit, Pixmap};
 pub use portal::{Alignment, Anchor, Placement};
