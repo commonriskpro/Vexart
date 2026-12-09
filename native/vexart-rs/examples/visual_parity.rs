@@ -1,4 +1,4 @@
-//! Renders the scenes of `scripts/visual-test/scenes` (their Rust equivalents live in
+//! Optional cross-check: renders the scenes of `scripts/visual-test/scenes` (their Rust equivalents live in
 //! `tests/scenes`) and compares them with the TypeScript goldens.
 //!
 //!   cargo run --release -p vexart-rs --example visual_parity -- OUTDIR [scene...]
