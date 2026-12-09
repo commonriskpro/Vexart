@@ -12,6 +12,7 @@ pub mod app;
 pub mod alloc_count;
 pub mod dynamic;
 pub mod events;
+pub mod host;
 pub mod grid;
 pub mod input;
 pub mod anim;

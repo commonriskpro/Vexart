@@ -35,6 +35,7 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         app.frame()?;
+        crate::host::flush();
         if app.quit_requested() {
             return Ok(());
         }
