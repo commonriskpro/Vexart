@@ -92,14 +92,14 @@ fn colours(app: &App) -> Vec<(String, Color)> {
         add("bg", n.style.bg);
         add("border", n.style.border.color);
         add("text", n.tstyle.color);
-        if let Some(g) = n.style.gradient {
+        if let Some(g) = n.fx().gradient {
             add("gradient.from", g.from);
             add("gradient.to", g.to);
         }
-        if let Some(g) = n.style.glow {
+        if let Some(g) = n.fx().glow {
             add("glow", g.color);
         }
-        n.style.shadows.iter().flatten().for_each(|s| add("shadow", s.color));
+        n.fx().shadows.iter().flatten().for_each(|s| add("shadow", s.color));
         if let Some(e) = n.ext() {
             for (i, s) in e.states.iter().enumerate() {
                 let name = ["hover", "focus", "active"][i];

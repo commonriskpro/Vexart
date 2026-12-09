@@ -205,19 +205,36 @@ pub struct Style {
     pub border: Border,
     /// Per-side widths `[top, right, bottom, left]` overriding `border.width`.
     pub border_sides: Option<[f32; 4]>,
+    /// Multiplies the alpha of the box's paint and, inherited, of its whole subtree.
+    pub opacity: f32,
+    /// Thumb colour of a scroll container's scrollbar (transparent hides it).
+    pub scrollbar: Color,
+}
+
+/// The rarely used visual effects of a box. Stored out of line (`Node::fx`, `El::fx`): most
+/// boxes have none of them, and together they are two thirds of what `Style` would weigh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fx {
     pub gradient: Option<GradientFill>,
     /// Shadows, painted first to last.
     pub shadows: [Option<BoxShadow>; MAX_SHADOWS],
     pub glow: Option<Glow>,
-    /// Multiplies the alpha of the box's paint and, inherited, of its whole subtree.
-    pub opacity: f32,
     pub transform: Option<Transform>,
     /// CSS-like filter on the box's own rendered pixels (its subtree included).
     pub filter: Option<BackdropFilter>,
     /// Blur and colour filter on what was painted behind the box (glassmorphism).
     pub backdrop: Option<BackdropFilter>,
-    /// Thumb colour of a scroll container's scrollbar (transparent hides it).
-    pub scrollbar: Color,
+}
+
+impl Fx {
+    /// No effects.
+    pub const NONE: Fx = Fx { gradient: None, shadows: [None; MAX_SHADOWS], glow: None, transform: None, filter: None, backdrop: None };
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Fx::NONE
+    }
 }
 
 impl Default for Style {
@@ -249,13 +266,7 @@ impl Default for Style {
             radius: [0.0; 4],
             border: Border::default(),
             border_sides: None,
-            gradient: None,
-            shadows: [None; MAX_SHADOWS],
-            glow: None,
             opacity: 1.0,
-            transform: None,
-            filter: None,
-            backdrop: None,
             scrollbar: Color::rgba(255, 255, 255, 64),
         }
     }

@@ -346,14 +346,14 @@ impl PaintScratch {
     /// The pixel bounds of a node's own visual (shadows and glow included) in absolute pixels.
     fn visual_bounds(node: &Node, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
         let mut b = [x, y, x + w, y + h];
-        for sh in node.style.shadows.iter().flatten() {
+        for sh in node.fx().shadows.iter().flatten() {
             let pad = sh.blur.max(0.0).ceil() * 2.0;
             b[0] = b[0].min(x + sh.dx.min(0.0) - pad);
             b[1] = b[1].min(y + sh.dy.min(0.0) - pad);
             b[2] = b[2].max(x + w + sh.dx.max(0.0) + pad);
             b[3] = b[3].max(y + h + sh.dy.max(0.0) + pad);
         }
-        if let Some(g) = node.style.glow {
+        if let Some(g) = node.fx().glow {
             let r = g.radius.max(0.0);
             b = [b[0].min(x - r), b[1].min(y - r), b[2].max(x + w + r), b[3].max(y + h + r)];
         }
@@ -368,8 +368,8 @@ impl PaintScratch {
     fn paint_box(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32) {
         let style = &node.style;
         let visual = Self::visual_bounds(node, x, y, w, h);
-        let transformed = style.transform.is_some_and(|t| !t.is_identity());
-        let filtered = style.filter.is_some();
+        let transformed = node.fx().transform.is_some_and(|t| !t.is_identity());
+        let filtered = node.fx().filter.is_some();
         let outer_clip = self.clip;
         if !transformed && !filtered && (visual[0] >= outer_clip[2] || visual[1] >= outer_clip[3] || visual[2] <= outer_clip[0] || visual[3] <= outer_clip[1]) {
             // Culling is exact only without a transform (a transformed box can land elsewhere).
@@ -389,7 +389,7 @@ impl PaintScratch {
             }
         }
 
-        if let Some(b) = style.backdrop {
+        if let Some(b) = node.fx().backdrop {
             self.backdrop(x, y, w, h, clamp_radii(style.radius, w, h), b);
         }
         self.push_box(node, x, y, w, h);
@@ -487,7 +487,7 @@ impl PaintScratch {
         let parent_scissor = self.scissor_of(self.clip);
         // Where the surface's corners land, in the parent surface's pixels.
         let mut corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        if let Some(t) = node.style.transform.filter(|t| !t.is_identity()) {
+        if let Some(t) = node.fx().transform.filter(|t| !t.is_identity()) {
             let c = [rect[0] + rect[2] * t.origin[0], rect[1] + rect[3] * t.origin[1]];
             let (sin, cos) = t.rotate.to_radians().sin_cos();
             for p in &mut corners {
@@ -502,7 +502,7 @@ impl PaintScratch {
         }
         self.push_op(Op::Push { w: sw as u32, h: sh as u32 }, parent_scissor, None);
         self.enter_surface([x0, y0], sw, sh);
-        Some(EffectSurface { corners, filter: node.style.filter, opacity: 1.0 })
+        Some(EffectSurface { corners, filter: node.fx().filter, opacity: 1.0 })
     }
 
     fn end_effect_surface(&mut self, e: EffectSurface, outer_clip: [f32; 4]) {
@@ -661,17 +661,18 @@ impl PaintScratch {
             return;
         }
         let alpha = self.alpha;
+        let fx = node.fx();
         let bg = scale_alpha(node.eff_bg(), alpha);
         let border_color = scale_alpha(node.eff_border(), alpha);
         let bw = s.border_widths();
         let uniform_border = s.border_sides.is_none();
         let has_border = bw.iter().any(|&b| b > 0.0) && border_color.is_visible();
-        if !(bg.is_visible() || has_border || s.gradient.is_some() || s.shadows.iter().any(Option::is_some) || s.glow.is_some()) {
+        if !(bg.is_visible() || has_border || fx.gradient.is_some() || fx.shadows.iter().any(Option::is_some) || fx.glow.is_some()) {
             return;
         }
         let radii = clamp_radii(s.radius, w, h);
         let mut foot = [x, y, x + w, y + h];
-        for sh in s.shadows.iter().flatten() {
+        for sh in fx.shadows.iter().flatten() {
             let color = scale_alpha(sh.color, alpha);
             if !color.is_visible() {
                 continue;
@@ -694,7 +695,7 @@ impl PaintScratch {
                 blur,
             });
         }
-        if let Some(g) = s.glow {
+        if let Some(g) = fx.glow {
             let color = scale_alpha(g.color, alpha);
             let r = g.radius.max(0.0);
             if color.is_visible() && r > 0.0 {
@@ -706,7 +707,7 @@ impl PaintScratch {
         self.order(foot[0], foot[1], foot[2], foot[3]);
         let rect = self.rect(x, y, w, h);
         let uniform = radii.iter().all(|&r| r == radii[0]);
-        if let Some(g) = s.gradient {
+        if let Some(g) = fx.gradient {
             let (from, to) = (scale_alpha(g.from, alpha), scale_alpha(g.to, alpha));
             let size = Size { w, h };
             // The gradient pipelines have one corner radius. Non-uniform radii draw the (square)
@@ -734,7 +735,7 @@ impl PaintScratch {
                 self.end_clip_surface(r, window);
             }
         }
-        let fill = if s.gradient.is_some() { Color::TRANSPARENT } else { bg };
+        let fill = if fx.gradient.is_some() { Color::TRANSPARENT } else { bg };
         let stroke_all = has_border && uniform_border;
         if fill.is_visible() || stroke_all {
             let radii = if uniform {

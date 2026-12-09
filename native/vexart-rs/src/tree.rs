@@ -200,9 +200,15 @@ pub struct Node {
     reach_size: [f32; 2],
     reach_stale: bool,
     pub(crate) ext: Option<Box<Ext>>,
+    /// Gradient, shadows, glow, transform and filters; `None` for the many boxes without any.
+    pub(crate) fx: Option<Box<Fx>>,
 }
 
 impl Node {
+    pub fn fx(&self) -> &Fx {
+        self.fx.as_deref().unwrap_or(&Fx::NONE)
+    }
+
     pub fn ext(&self) -> Option<&Ext> {
         self.ext.as_deref()
     }
@@ -393,6 +399,7 @@ impl Tree {
                     dirty: 0,
                     flags: 0,
                     reach: [0.0; 4],
+                    fx: None,
                     reach_size: [f32::NAN; 2],
                     reach_stale: true,
                     ext: None,
@@ -415,6 +422,7 @@ impl Tree {
         node.flags = 0;
         node.ext = None;
         node.reach = [0.0; 4];
+        node.fx = None;
         node.reach_size = [f32::NAN; 2];
         node.reach_stale = true;
         if kind == Kind::Text && (node.tstyle.ellipsis || node.tstyle.max_lines > 0) {
@@ -777,14 +785,14 @@ impl Tree {
             Change::Max(v) => replace(&mut node.style.max, v),
             Change::Shrink(v) => replace(&mut node.style.shrink, v),
             Change::AlignSelf(v) => replace(&mut node.style.align_self, v),
-            Change::Gradient(v) => replace(&mut node.style.gradient, v),
-            Change::Shadow(v) => replace(&mut node.style.shadows, [v, None, None, None]),
-            Change::Shadows(v) => replace(&mut node.style.shadows, v),
-            Change::Glow(v) => replace(&mut node.style.glow, v),
+            Change::Gradient(v) => fx_set(node, |f| &mut f.gradient, v),
+            Change::Shadow(v) => fx_set(node, |f| &mut f.shadows, [v, None, None, None]),
+            Change::Shadows(v) => fx_set(node, |f| &mut f.shadows, v),
+            Change::Glow(v) => fx_set(node, |f| &mut f.glow, v),
             Change::Opacity(v) => replace(&mut node.style.opacity, v.clamp(0.0, 1.0)),
-            Change::Transform(v) => replace(&mut node.style.transform, v),
-            Change::Filter(v) => replace(&mut node.style.filter, v),
-            Change::Backdrop(v) => replace(&mut node.style.backdrop, v),
+            Change::Transform(v) => fx_set(node, |f| &mut f.transform, v),
+            Change::Filter(v) => fx_set(node, |f| &mut f.filter, v),
+            Change::Backdrop(v) => fx_set(node, |f| &mut f.backdrop, v),
             Change::Passthrough(v) => replace(&mut node.style.passthrough, v),
             Change::Z(v) => {
                 let changed = replace(&mut node.style.z, v);
@@ -1417,7 +1425,7 @@ impl Tree {
         let l = self.lay(idx);
         let (x, y) = (ox + l[0], oy + l[1]);
         // A transformed box is hit where it is drawn: map the pointer back through the inverse.
-        let (px, py) = match node.style.transform.filter(|t| !t.is_identity()) {
+        let (px, py) = match node.fx().transform.filter(|t| !t.is_identity()) {
             Some(t) => {
                 let (cx, cy) = (x + l[2] * t.origin[0], y + l[3] * t.origin[1]);
                 let (sin, cos) = t.rotate.to_radians().sin_cos();
@@ -1573,6 +1581,21 @@ fn dim(d: Dim) -> taffy::Dimension {
 /// Text leaves shrink (and so wrap) when their row is too narrow, down to their longest word.
 pub(crate) fn text_to_taffy(s: &Style) -> taffy::Style {
     taffy::Style { flex_shrink: s.shrink.unwrap_or(1.0), ..to_taffy(s, None) }
+}
+
+/// Set one effect field, allocating the node's effect block only when the value is not the
+/// default; returns whether it changed.
+fn fx_set<T: PartialEq + Copy>(node: &mut Node, field: fn(&mut Fx) -> &mut T, v: T) -> bool {
+    let mut none = Fx::NONE;
+    let cur = match node.fx.as_deref_mut() {
+        Some(f) => *field(f),
+        None => *field(&mut none),
+    };
+    if cur == v {
+        return false;
+    }
+    *field(node.fx.get_or_insert_with(|| Box::new(Fx::NONE))) = v;
+    true
 }
 
 pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {

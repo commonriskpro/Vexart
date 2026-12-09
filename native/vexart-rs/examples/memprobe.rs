@@ -42,5 +42,9 @@ fn main() {
     core.set_transport_mode(TransportMode::Shm);
     for _ in 0..5 { let (h, _) = core.emit_frame_shm_owned(t, 1).unwrap(); core.shm_release(h, true).unwrap(); }
     fp("5 shm emits");
+    if let Some(secs) = std::env::var("MEMPROBE_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+        eprintln!("holding {secs}s (pid {}) for vmmap/footprint", std::process::id());
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
     eprintln!("peak rss {:.1} MB", vexart_rs::sys::peak_rss() as f64 / 1048576.0);
 }

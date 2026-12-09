@@ -48,6 +48,7 @@ pub fn canvas(w: u32, h: u32, draw: impl Fn(&mut Pixmap) + 'static) -> El {
 pub struct El {
     pub(crate) text: Option<String>,
     pub(crate) style: Style,
+    pub(crate) fx: Option<Box<Fx>>,
     pub(crate) tstyle: TextStyle,
     pub(crate) family: Option<String>,
     pub(crate) ext: Option<Box<Ext>>,
@@ -57,10 +58,17 @@ pub struct El {
     pub(crate) portal: Option<PortalSpec>,
 }
 
+impl El {
+    pub(crate) fn fx_mut(&mut self) -> &mut Fx {
+        self.fx.get_or_insert_with(|| Box::new(Fx::NONE))
+    }
+}
+
 pub fn boxed() -> El {
     El {
         text: None,
         style: Style::default(),
+        fx: None,
         tstyle: TextStyle::default(),
         family: None,
         ext: None,
@@ -264,16 +272,16 @@ impl El {
     }
 
     pub fn gradient(self, v: impl IntoReactive<Option<LinearGradient>>) -> Self {
-        self.prop(v, |e, v| e.style.gradient = v.map(Into::into), |v| Change::Gradient(v.map(Into::into)))
+        self.prop(v, |e, v| e.fx_mut().gradient = v.map(Into::into), |v| Change::Gradient(v.map(Into::into)))
     }
 
     /// A linear, radial or conic gradient fill.
     pub fn fill(self, v: impl IntoReactive<Option<GradientFill>>) -> Self {
-        self.prop(v, |e, v| e.style.gradient = v, Change::Gradient)
+        self.prop(v, |e, v| e.fx_mut().gradient = v, Change::Gradient)
     }
 
     pub fn shadow(self, v: impl IntoReactive<Option<BoxShadow>>) -> Self {
-        self.prop(v, |e, v| e.style.shadows = [v, None, None, None], Change::Shadow)
+        self.prop(v, |e, v| e.fx_mut().shadows = [v, None, None, None], Change::Shadow)
     }
 
     /// Several shadows (at most `MAX_SHADOWS`), painted first to last.
@@ -282,11 +290,11 @@ impl El {
         for (slot, s) in slots.iter_mut().zip(list) {
             *slot = Some(*s);
         }
-        self.prop(slots, |e, v| e.style.shadows = v, Change::Shadows)
+        self.prop(slots, |e, v| e.fx_mut().shadows = v, Change::Shadows)
     }
 
     pub fn glow(self, v: impl IntoReactive<Option<Glow>>) -> Self {
-        self.prop(v, |e, v| e.style.glow = v, Change::Glow)
+        self.prop(v, |e, v| e.fx_mut().glow = v, Change::Glow)
     }
 
     /// Alpha multiplier of the box's paint and, inherited, its subtree (0..=1).
@@ -296,18 +304,18 @@ impl El {
 
     /// Scale, rotate and translate the box and its subtree (layout is unaffected).
     pub fn transform(self, v: impl IntoReactive<Option<Transform>>) -> Self {
-        self.prop(v, |e, v| e.style.transform = v, Change::Transform)
+        self.prop(v, |e, v| e.fx_mut().transform = v, Change::Transform)
     }
 
     /// CSS-like filter on the box's own pixels (blur, brightness, ...; `100` is the identity of
     /// brightness/contrast/saturate, `0` of the rest).
     pub fn filter(self, v: impl IntoReactive<Option<BackdropFilter>>) -> Self {
-        self.prop(v, |e, v| e.style.filter = v, Change::Filter)
+        self.prop(v, |e, v| e.fx_mut().filter = v, Change::Filter)
     }
 
     /// Filter on what was painted behind the box.
     pub fn backdrop(self, v: impl IntoReactive<Option<BackdropFilter>>) -> Self {
-        self.prop(v, |e, v| e.style.backdrop = v, Change::Backdrop)
+        self.prop(v, |e, v| e.fx_mut().backdrop = v, Change::Backdrop)
     }
 
     /// Backdrop blur of `radius` pixels (glassmorphism).
@@ -747,6 +755,11 @@ impl Tree {
             (Some(content), None) => self.create_text_with(content, tstyle, el.style),
             (None, None) => self.create_box(el.style),
         };
+        if let Some(fx) = el.fx {
+            if let Some(node) = self.node_mut(id) {
+                node.fx = Some(fx);
+            }
+        }
         if let Some(ext) = el.ext {
             let grid = ext.grid.is_some() || ext.grid_area.is_some();
             if let Some(node) = self.node_mut(id) {
