@@ -353,7 +353,7 @@ impl PaintScratch {
             b[2] = b[2].max(x + w + sh.dx.max(0.0) + pad);
             b[3] = b[3].max(y + h + sh.dy.max(0.0) + pad);
         }
-        if let Some(g) = node.fx().glow {
+        if let Some(g) = node.eff_glow() {
             let r = g.radius.max(0.0);
             b = [b[0].min(x - r), b[1].min(y - r), b[2].max(x + w + r), b[3].max(y + h + r)];
         }
@@ -669,7 +669,7 @@ impl PaintScratch {
         let bw = s.border_widths();
         let uniform_border = s.border_sides.is_none();
         let has_border = bw.iter().any(|&b| b > 0.0) && border_color.is_visible();
-        if !(bg.is_visible() || has_border || fx.gradient.is_some() || fx.shadows.iter().any(Option::is_some) || fx.glow.is_some()) {
+        if !(bg.is_visible() || has_border || fx.gradient.is_some() || fx.shadows.iter().any(Option::is_some) || node.eff_glow().is_some()) {
             return;
         }
         let radii = clamp_radii(s.radius, w, h);
@@ -697,7 +697,7 @@ impl PaintScratch {
                 blur,
             });
         }
-        if let Some(g) = fx.glow {
+        if let Some(g) = node.eff_glow() {
             let color = scale_alpha(g.color, alpha);
             let r = g.radius.max(0.0);
             if color.is_visible() && r > 0.0 {

@@ -792,7 +792,7 @@ pub fn scene(name: &str) -> Option<Scene> {
                 frame(
                     "Interaction · Hover",
                     "Pointer hover styles after movement",
-                    panel(Some("Hover target"), grow(), b(180.0, 96.0).bg(c(0x1f2937ff)).radius(16.0).hover_bg(c(0x2563ebff))),
+                    panel(Some("Hover target"), grow(), b(180.0, 96.0).bg(c(0x1f2937ff)).radius(16.0).hover_bg(c(0x2563ebff)).hover_glow(Glow { radius: 14.0, color: c(0x38bdf8ff), intensity: 70.0 })),
                 )
             }),
             Some(|app| hover(app, 72, 122)),

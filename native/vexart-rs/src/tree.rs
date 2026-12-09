@@ -271,6 +271,20 @@ impl Node {
         self.style.border.color
     }
 
+    /// The glow to draw now: that of the active state, else the node's own.
+    pub fn eff_glow(&self) -> Option<Glow> {
+        if self.flags & (FLAG_HOVER | FLAG_FOCUS | FLAG_ACTIVE) != 0 {
+            for (bit, which) in [(FLAG_ACTIVE, 2), (FLAG_FOCUS, 1), (FLAG_HOVER, 0)] {
+                if self.flags & bit != 0 {
+                    if let Some(g) = self.state(which).and_then(|s| s.glow) {
+                        return Some(g);
+                    }
+                }
+            }
+        }
+        self.fx().glow
+    }
+
     pub fn eff_text_color(&self) -> Color {
         if self.flags & (FLAG_HOVER | FLAG_FOCUS | FLAG_ACTIVE) != 0 {
             for (bit, which) in [(FLAG_ACTIVE, 2), (FLAG_FOCUS, 1), (FLAG_HOVER, 0)] {

@@ -493,6 +493,12 @@ impl El {
         self
     }
 
+    /// A glow while the node is hovered.
+    pub fn hover_glow(mut self, g: Glow) -> Self {
+        self.ext().states[0].glow = Some(g);
+        self
+    }
+
     pub fn hover_bg(mut self, c: Color) -> Self {
         self.ext().states[0].bg = Some(c);
         self
@@ -509,6 +515,12 @@ impl El {
     }
 
     /// Paint overrides while the node has keyboard focus (the focus-visible hook).
+    /// A glow while the node has focus.
+    pub fn focus_glow(mut self, g: Glow) -> Self {
+        self.ext().states[1].glow = Some(g);
+        self
+    }
+
     pub fn focus_bg(mut self, c: Color) -> Self {
         self.ext().states[1].bg = Some(c);
         self
@@ -525,6 +537,12 @@ impl El {
     }
 
     /// Paint overrides while the mouse button is held on the node.
+    /// A glow while the node is activeed.
+    pub fn active_glow(mut self, g: Glow) -> Self {
+        self.ext().states[2].glow = Some(g);
+        self
+    }
+
     pub fn active_bg(mut self, c: Color) -> Self {
         self.ext().states[2].bg = Some(c);
         self

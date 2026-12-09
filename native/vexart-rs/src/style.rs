@@ -351,6 +351,8 @@ pub struct StatePaint {
     pub bg: Option<Color>,
     pub border: Option<Color>,
     pub text: Option<Color>,
+    /// A glow while the state holds (`hoverStyle={{ glow }}`).
+    pub glow: Option<Glow>,
     /// A ring around the border box while the state holds (the focus ring).
     pub ring: Option<Ring>,
 }
