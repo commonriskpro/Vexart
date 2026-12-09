@@ -254,6 +254,8 @@ pub struct Loader {
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Decoded>>,
     wake: [i32; 2],
+    /// Requests that could not reach a worker, reported as failed decodes by `poll`.
+    failed: Vec<Done>,
     /// Decoded images by `src`.
     pub cache: HashMap<String, Entry>,
     /// Nodes waiting for the decode of each `src`.
@@ -262,7 +264,7 @@ pub struct Loader {
 
 impl Default for Loader {
     fn default() -> Self {
-        Loader { tx: None, rx: None, wake: [-1, -1], cache: HashMap::new(), waiting: HashMap::new() }
+        Loader { tx: None, rx: None, wake: [-1, -1], failed: Vec::new(), cache: HashMap::new(), waiting: HashMap::new() }
     }
 }
 
@@ -285,12 +287,13 @@ impl Loader {
         !self.waiting.is_empty()
     }
 
-    fn start(&mut self) {
+    /// Start the worker unless it runs. `Err` carries why it could not start.
+    fn start(&mut self) -> Result<(), String> {
         if self.tx.is_some() {
-            return;
+            return Ok(());
         }
         let mut fds = [-1i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+        if self.wake[0] < 0 && unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
             for fd in fds {
                 unsafe {
                     let fl = libc::fcntl(fd, libc::F_GETFL);
@@ -303,12 +306,12 @@ impl Loader {
         let (jtx, jrx) = channel::<Job>();
         let (rtx, rrx) = channel::<Decoded>();
         let wake_w = self.wake[1];
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("vexart-image-decode".into())
             .stack_size(512 * 1024)
             .spawn(move || {
                 while let Ok(job) = jrx.recv() {
-                    let result = decode(&job.src);
+                    let result = decode_contained(&job.src, decode);
                     if rtx.send(Decoded { src: job.src, result }).is_err() {
                         return;
                     }
@@ -318,27 +321,42 @@ impl Loader {
                     }
                 }
             })
-            .expect("spawn the image decode thread");
+            .map_err(|e| format!("cannot start the image decode thread: {e}"))?;
         self.tx = Some(jtx);
         self.rx = Some(rrx);
+        Ok(())
     }
 
     /// Queue a decode of `src` (the caller checked the cache and the waiting list).
     pub fn request(&mut self, src: &str) {
-        self.start();
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { src: src.to_owned() });
+        let sent = match self.start() {
+            Ok(()) => self.tx.as_ref().ok_or_else(|| "no image decode thread".to_owned()).and_then(|tx| tx.send(Job { src: src.to_owned() }).map_err(|_| "the image decode thread ended".to_owned())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            // The waiting entry must not stay forever: report the image as failed.
+            self.failed.push((src.to_owned(), Err(format!("{src}: {e}"))));
+            if self.wake[1] >= 0 {
+                let one = 1u8;
+                unsafe { libc::write(self.wake[1], &one as *const u8 as *const _, 1) };
+            }
         }
     }
 
     /// Finished decodes, if any (non-blocking).
     pub fn poll(&mut self) -> Option<Done> {
+        if let Some(done) = self.failed.pop() {
+            return Some(done);
+        }
         let d = self.rx.as_ref()?.try_recv().ok()?;
         Some((d.src, d.result))
     }
 
     /// Wait up to `ms` milliseconds for a finished decode.
     pub fn wait(&mut self, ms: u64) -> Option<Done> {
+        if let Some(done) = self.failed.pop() {
+            return Some(done);
+        }
         let d = self.rx.as_ref()?.recv_timeout(std::time::Duration::from_millis(ms)).ok()?;
         Some((d.src, d.result))
     }
@@ -361,4 +379,40 @@ fn decode(src: &str) -> Result<(Vec<u8>, u32, u32), String> {
     let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((rgba.into_raw(), w, h))
+}
+
+/// Decode with `decode`, and report a panic in it as a failed decode: the worker thread keeps
+/// serving the next request, and the app never sees the image stay pending.
+fn decode_contained(src: &str, decode: impl FnOnce(&str) -> Result<(Vec<u8>, u32, u32), String>) -> Result<(Vec<u8>, u32, u32), String> {
+    crate::term::contain(|| decode(src)).unwrap_or_else(|e| Err(format!("{src}: decoder {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_panicking_decode_is_a_failed_decode() {
+        let r = decode_contained("a.png", |_| panic!("boom"));
+        let e = r.expect_err("failed");
+        assert!(e.contains("a.png") && e.contains("boom"), "{e}");
+        // The same worker goes on.
+        assert_eq!(decode_contained("b.png", |_| Ok((vec![1, 2, 3, 4], 1, 1))).expect("ok").1, 1);
+    }
+
+    #[test]
+    fn test_a_request_that_cannot_reach_a_worker_fails_instead_of_waiting() {
+        let mut l = Loader::default();
+        l.start().expect("worker");
+        // The worker is gone: the job channel has no receiver.
+        l.tx = {
+            let (tx, rx) = channel::<Job>();
+            drop(rx);
+            Some(tx)
+        };
+        l.request("x.png");
+        let (src, r) = l.poll().expect("the failure is reported");
+        assert_eq!(src, "x.png");
+        assert!(r.is_err());
+    }
 }

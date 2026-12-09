@@ -86,3 +86,19 @@ fn test_canvas_draws_from_a_callback() {
     assert!(near(pixel(&img, w, 5, 5), [255, 0, 255], 3), "{:?}", pixel(&img, w, 5, 5));
     assert!(near(pixel(&img, w, 15, 5), [0, 255, 0], 3));
 }
+
+#[test]
+fn test_a_file_that_fails_to_decode_ends_the_wait_and_the_scene_still_renders() {
+    let path = format!("{}/corrupt.png", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, b"\x89PNG not really a png").expect("write file");
+    let missing = format!("{}/does-not-exist.png", env!("CARGO_TARGET_TMPDIR"));
+    let mut app = App::new(
+        AppConfig { width: 40, height: 20, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
+        move || boxed().width(px(40.0)).height(px(20.0)).bg(rgba(0x102030ff)).children((image(path).width(px(10.0)).height(px(10.0)), image(missing).width(px(10.0)).height(px(10.0)))),
+    )
+    .expect("adapter");
+    app.update();
+    assert!(app.wait_media(5000), "a failed decode is a finished decode, not a pending one");
+    let img = app.render_rgba().expect("render");
+    assert!(near(pixel(&img, 40, 35, 15), [0x10, 0x20, 0x30], 3));
+}

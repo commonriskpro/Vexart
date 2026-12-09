@@ -15,14 +15,17 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 type Boxed = Box<dyn Any + Send>;
+/// What a task's thread sends back: its result, or why there is none (it panicked, or its thread
+/// could not start).
+type Outcome = Result<Boxed, String>;
 
 struct Local {
-    rx: Receiver<(u64, Boxed)>,
-    tx: Sender<(u64, Boxed)>,
+    rx: Receiver<(u64, Outcome)>,
+    tx: Sender<(u64, Outcome)>,
     wake_r: i32,
     wake_w: i32,
     next: u64,
-    pending: HashMap<u64, Box<dyn FnOnce(Boxed)>>,
+    pending: HashMap<u64, Box<dyn FnOnce(Outcome)>>,
 }
 
 // One queue per app thread (tests run several apps on several threads).
@@ -56,8 +59,21 @@ pub fn active() -> usize {
 }
 
 /// Run `work` on a thread and call `done` with its result on the app thread (from
-/// [`run_ready`], which the run loop calls when [`wake_fd`] is readable).
+/// [`run_ready`], which the run loop calls when [`wake_fd`] is readable). A task that panics or
+/// whose thread cannot start never calls `done`; it is still counted as finished. Use
+/// [`spawn_result`] to hear about the failure.
 pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
+    spawn_result(work, move |r| {
+        if let Ok(v) = r {
+            done(v);
+        }
+    });
+}
+
+/// Like [`spawn`], and `done` always runs: with the result, or with the reason there is none (the
+/// task panicked, or its thread could not start). The panic is contained: it does not reach the
+/// panic hook that restores the terminal, and the app keeps running.
+pub fn spawn_result<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(Result<T, String>) + 'static) {
     let (id, tx, wake) = LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         let l = l.get_or_insert_with(|| {
@@ -69,25 +85,28 @@ pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done:
         l.next += 1;
         l.pending.insert(
             id,
-            Box::new(move |b: Boxed| {
-                if let Ok(v) = b.downcast::<T>() {
-                    done(*v);
-                }
+            Box::new(move |outcome: Outcome| {
+                done(outcome.and_then(|b| b.downcast::<T>().map(|v| *v).map_err(|_| "task result of an unexpected type".to_owned())));
             }),
         );
         (id, l.tx.clone(), l.wake_w)
     });
     ACTIVE.with(|a| a.set(a.get() + 1));
-    std::thread::Builder::new()
-        .name("vexart-task".into())
-        .stack_size(512 * 1024)
-        .spawn(move || {
-            let out: Boxed = Box::new(work());
-            let _ = tx.send((id, out));
-            let b = 1u8;
-            unsafe { libc::write(wake, &b as *const u8 as *const _, 1) };
-        })
-        .ok();
+    let report = move |outcome: Outcome| {
+        let _ = tx.send((id, outcome));
+        let b = 1u8;
+        unsafe { libc::write(wake, &b as *const u8 as *const _, 1) };
+    };
+    let reply = report.clone();
+    let started = std::thread::Builder::new().name("vexart-task".into()).stack_size(512 * 1024).spawn(move || {
+        let outcome = crate::term::contain(|| Box::new(work()) as Boxed);
+        report(outcome);
+    });
+    if let Err(e) = started {
+        // No thread ran the task: the app thread hears it the way it hears any other finish, so
+        // the pending entry and the count are released by `run_ready`.
+        reply(Err(format!("cannot start the task thread: {e}")));
+    }
 }
 
 /// Deliver every finished task's result (drains the wake pipe). Returns how many ran.
@@ -177,13 +196,25 @@ impl<T: 'static> Deferred<T> {
         }
     }
 
-    /// Resolved with the result of `work`, computed on a thread.
+    /// Resolved with the result of `work`, computed on a thread. If `work` panics (or its thread
+    /// cannot start) the deferred stays pending; see [`Deferred::spawn_or`].
     pub fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Deferred<T>
     where
         T: Send,
     {
         let (d, done) = Deferred::pending();
         spawn(work, done);
+        d
+    }
+
+    /// Resolved with the result of `work`, or with `failed(reason)` when `work` panics or its
+    /// thread cannot start: a deferred a form or a caller waits on always resolves.
+    pub fn spawn_or(work: impl FnOnce() -> T + Send + 'static, failed: impl FnOnce(String) -> T + 'static) -> Deferred<T>
+    where
+        T: Send,
+    {
+        let (d, done) = Deferred::pending();
+        spawn_result(work, move |r| done(r.unwrap_or_else(failed)));
         d
     }
 

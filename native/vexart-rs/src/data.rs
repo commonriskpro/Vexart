@@ -74,7 +74,9 @@ pub fn use_query<T: Clone + Send + 'static>(fetch: impl Fn() -> Result<T, String
         Rc::new(move |n: u32| {
             let my = generation.get();
             let (f, m, g, rt, at) = (fetch.clone(), mounted.clone(), generation.clone(), retry_timer.clone(), attempt.clone());
-            tasks::spawn(move || f(), move |res| {
+            tasks::spawn_result(move || f(), move |res| {
+                // A fetch that panicked is an error of the query like any other.
+                let res = res.and_then(|r| r);
                 if !m.get() || g.get() != my {
                     return;
                 }
@@ -212,7 +214,8 @@ pub fn use_mutation<T: Clone + Send + 'static, V: Clone + Send + 'static>(
                 }
             }
             let (mu, o, mt, vv) = (mutator.clone(), opts.clone(), mounted.clone(), v.clone());
-            tasks::spawn(move || mu(v), move |res| {
+            tasks::spawn_result(move || mu(v), move |res| {
+                let res = res.and_then(|r| r);
                 if !mt.get() {
                     return;
                 }

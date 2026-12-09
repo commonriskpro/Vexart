@@ -172,3 +172,44 @@ fn test_reset_drops_the_result_of_a_validation_in_flight() {
     wait(&a);
     assert!(out.borrow().is_empty(), "the stale validation did not submit");
 }
+
+#[test]
+fn test_a_panicking_task_reports_an_error_and_releases_its_count() {
+    let got: Rc<RefCell<Option<Result<u32, String>>>> = Rc::default();
+    let g = got.clone();
+    let a = app(10, 10, move || {
+        tasks::spawn_result(|| -> u32 { panic!("task blew up") }, move |r| *g.borrow_mut() = Some(r));
+        boxed()
+    });
+    wait(&a);
+    let r = got.borrow_mut().take().expect("done ran");
+    assert!(r.as_ref().is_err_and(|e| e.contains("task blew up")), "{r:?}");
+    assert_eq!(tasks::active(), 0, "the count is released");
+    // The plain `spawn` stays quiet but is counted as finished too.
+    a.in_root(|| tasks::spawn(|| -> u32 { panic!("quiet") }, |_| unreachable!()));
+    wait(&a);
+    assert_eq!(tasks::active(), 0);
+    // And the next task still runs.
+    let ok = Rc::new(Cell::new(0));
+    let o = ok.clone();
+    a.in_root(|| tasks::spawn(|| 5, move |v| o.set(v)));
+    wait(&a);
+    assert_eq!(ok.get(), 5);
+}
+
+#[test]
+fn test_a_panicking_query_fetch_is_a_query_error_and_a_deferred_can_fall_back() {
+    let q: Rc<RefCell<Option<Query<u32>>>> = Rc::default();
+    let q2 = q.clone();
+    let a = app(10, 10, move || {
+        *q2.borrow_mut() = Some(use_query(|| -> Result<u32, String> { panic!("fetch exploded") }, QueryOptions::default()));
+        boxed()
+    });
+    wait(&a);
+    let q = q.borrow_mut().take().unwrap();
+    assert!(a.in_root(|| q.error.get_clone_untracked()).is_some_and(|e| e.contains("fetch exploded")));
+    assert!(!a.in_root(|| q.loading.get_untracked()), "no longer loading");
+    let d = a.in_root(|| Deferred::spawn_or(|| -> u32 { panic!("x") }, |_| 99));
+    wait(&a);
+    assert_eq!(d.get(), Some(99));
+}
