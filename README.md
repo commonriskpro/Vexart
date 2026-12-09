@@ -318,10 +318,12 @@ terminals without `t=s`. Producer-side frame times that skip the terminal
 (stdout to `/dev/null`) are not what the user sees; see
 [`docs/perf-audit-2026-12-pass3.md`](docs/perf-audit-2026-12-pass3.md).
 
-**Experimental: partial emission.** `VEXART_PARTIAL_EMIT=1` makes Vexart send only the changed
-rectangles of a frame (Kitty `a=f` edits of the displayed image) instead of the whole frame. It is off by
-default, byte-identical to before when off, falls back to full frames whenever it cannot be exact, and has
-only been validated against a protocol stand-in, not yet on a real terminal. See
+**Partial emission (on by default).** Vexart sends only the changed rectangles of a frame (Kitty `a=f`
+edits of the displayed image) while at most half of the screen changed, and the whole frame otherwise. It is
+armed only after the terminal answers a capability probe, never inside tmux, and falls back to whole frames
+whenever it cannot be exact. Validated on Ghostty 1.4.0 and against a protocol stand-in; not yet tested on Kitty
+or WezTerm (the probe and the rejection fallback are what protect them). `VEXART_PARTIAL_EMIT=0` (or `false`,
+`off`) opts out and gives the previous whole-frame output byte for byte; `force` skips the probe. See
 [`docs/packages/native-wgpu-boundary.md`](docs/packages/native-wgpu-boundary.md) (section 6.5).
 
 ---

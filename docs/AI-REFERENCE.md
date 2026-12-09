@@ -1239,11 +1239,13 @@ The following matrix documents the most frequent critical hallucinations made by
 | **14**| Omitting `onCleanup` for intervals/subscriptions | Relying on garbage collection or component re-renders. | Severe memory leaks and background zombie CPU utilization. | Always register disposal via `onCleanup(() => unsub())`. |
 
 
-## Experimental: partial (dirty-region) emission
+## Partial (dirty-region) emission (default on)
 
-`VEXART_PARTIAL_EMIT=1` (or `force` to skip the terminal probe) enables sending only damaged rectangles as Kitty
-`a=f,r=1` edits. Off by default; UNVALIDATED on real terminals. The capability probe edits an undisplayed image, so it is NOT an end-to-end check: a terminal may accept edits and still not repaint a displayed image; verify by eye with `scripts/partial-visual-check.tsx`. Engine: `packages/engine/src/ffi/partial-emit.ts`
-(damage computation, `setPartialEmit`), composition in `gpu-layer-compositor.ts` via `vexart_composite_recompose`.
-Rust: `Context::recompose`, `Context::set_partial_emit`, `Context::observe_terminal_input`. Design, fallbacks and
+Sending only damaged rectangles as Kitty `a=f,r=1` edits is ON by default behind a terminal capability probe, while at most 50 % of the
+screen changed (whole frames above that); `VEXART_PARTIAL_EMIT=0|false|off` opts out, `force` skips the probe. It is never used inside tmux.
+Validated on Ghostty 1.4.0 and a stand-in; not tested on Kitty or WezTerm. The capability probe edits an undisplayed image, so it is NOT an end-to-end check: a terminal may accept edits and still not repaint a displayed image; verify by eye with `scripts/partial-visual-check.tsx`. Engine: `packages/engine/src/ffi/partial-emit.ts`
+(shared env rule `partialEmitMode`, damage computation, `setPartialEmit`), composition in `gpu-layer-compositor.ts` via `vexart_composite_recompose`
+(only once the mode is armed).
+Rust: `Context::recompose`, `Context::plan_recompose`, `Context::mark_composed`, `Context::set_partial_emit`, `Context::observe_terminal_input`; `ContextConfig::default()` leaves the mode off, `ContextConfig::from_env()` turns it on. Design, fallbacks and
 validation commands: `docs/packages/native-wgpu-boundary.md` section 6.5. Equivalence harness:
 `scripts/partial-equivalence.tsx`.
