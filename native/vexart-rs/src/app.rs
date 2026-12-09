@@ -104,6 +104,22 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// A configuration for tests and embedders: `width` x `height` pixels, no GPU device until
+    /// something is drawn (`Gpu::Lazy`), direct transport and frames discarded. Input, focus,
+    /// layout and the tree all work, so an app crate can drive its own view in tests without
+    /// a dependency on `vexart-core`.
+    ///
+    /// ```
+    /// use vexart_rs::{boxed, text, App, AppConfig};
+    ///
+    /// let mut app = App::new(AppConfig::headless(200, 80), || boxed().child(text("hi"))).unwrap();
+    /// app.frame().unwrap();
+    /// assert!(app.tree().children(app.frame_root()).next().is_some());
+    /// ```
+    pub fn headless(width: u32, height: u32) -> Self {
+        Self { width, height, gpu: Gpu::Lazy, transport: TransportMode::Direct, presentation: Presentation::Discard, ..Self::default() }
+    }
+
     /// The default configuration plus the environment: partial emission is ON, with the
     /// capability probe, unless `VEXART_PARTIAL_EMIT` is `0`, `false` or `off` (`force` skips
     /// the probe), read the way the TypeScript engine's native shim reads it; and never inside
