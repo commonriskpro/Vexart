@@ -1,10 +1,7 @@
-//! Rust equivalents of the TypeScript visual-test scenes in `scripts/visual-test/scenes`.
-//!
-//! Each scene is the same tree as its TSX counterpart, written with the Rust builders; the
-//! interaction scenes carry the same pointer script. `scene(name)` returns the size, the element
-//! and the interaction to run before the frame is read. The scenes are shared by the
-//! `scene_parity` test (compares against the goldens) and the `visual_parity` example (writes
-//! PNGs for looking at).
+//! The visual regression scenes, written with the Rust builders; the interaction scenes carry
+//! a pointer script. `scene(name)` returns the size, the element and the interaction to run
+//! before the frame is read. The `scene_parity` test renders each one and compares it with the
+//! snapshot checked in under `tests/snapshots`.
 #![allow(dead_code)]
 
 use vexart_rs::headless::inputs::{ComboOption, SelectOption};
@@ -22,7 +19,7 @@ use vexart_rs::{boxed, text, App, El};
 #[path = "../../examples/common/dump.rs"]
 mod dump;
 
-/// The 42 scenes with a golden image, in the order of the report.
+/// The 42 scenes with a snapshot, in alphabetical order.
 pub const NAMES: [&str; 42] = [
     "app-framework",
     "colors",
@@ -975,17 +972,6 @@ fn render_here(name: &str) -> Option<(u32, u32, Vec<u8>, String)> {
     }
     let pixels = app.render_rgba().expect("render");
     Some((s.width, s.height, pixels, dump::layout_json(&app)))
-}
-
-/// The golden image of a scene, as RGBA. `VEXART_TS_SCENES` names a directory of fresh
-/// TypeScript renders to use instead of the checked-in goldens.
-pub fn reference(name: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let path = match std::env::var("VEXART_TS_SCENES") {
-        Ok(dir) => format!("{dir}/{name}.png"),
-        Err(_) => format!("{}/../../scripts/visual-test/references/{name}.png", env!("CARGO_MANIFEST_DIR")),
-    };
-    let img = image::open(path).ok()?.to_rgba8();
-    Some((img.width(), img.height(), img.into_raw()))
 }
 
 /// Where the Rust-rendered snapshot of a scene lives (checked in, owned by this crate).

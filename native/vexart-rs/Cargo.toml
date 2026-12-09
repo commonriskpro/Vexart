@@ -158,11 +158,6 @@ name = "fonts"
 path = "tests/fonts.rs"
 required-features = ["headless"]
 
-[[example]]
-name = "visual_parity"
-path = "examples/visual_parity.rs"
-required-features = ["styled"]
-
 [[test]]
 name = "scene_parity"
 path = "tests/scene_parity.rs"
