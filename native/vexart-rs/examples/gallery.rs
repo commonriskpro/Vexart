@@ -11,7 +11,7 @@ mod png_out;
 use png_out::png;
 use vexart_core::TransportMode;
 use vexart_rs::style::*;
-use vexart_rs::{boxed, text, App, AppConfig, BackdropFilter, El, Presentation};
+use vexart_rs::{boxed, canvas, image, text, Alignment, Anchor, App, AppConfig, BackdropFilter, El, Fit, Placement, Presentation};
 
 const BG: u32 = 0x0b0b10ff;
 const PANEL: u32 = 0x1a1a24ff;
@@ -198,6 +198,54 @@ fn scene_b() -> El {
         ))
 }
 
+/// A 120x60 test picture: a diagonal colour ramp with a white frame.
+fn make_picture(path: &str) {
+    let mut img = ::image::RgbaImage::new(120, 60);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let edge = x < 3 || y < 3 || x >= 117 || y >= 57;
+        *p = if edge { ::image::Rgba([255, 255, 255, 255]) } else { ::image::Rgba([(x * 2) as u8, (y * 4) as u8, 200, 255]) };
+    }
+    img.save(path).expect("write picture");
+}
+
+fn scene_c(picture: String) -> El {
+    let (p1, p2, p3, p4) = (picture.clone(), picture.clone(), picture.clone(), picture);
+    boxed().column().gap(14.0).padding(16.0).bg(rgba(BG)).children((
+        boxed().row().gap(14.0).children((
+            cell("contain 70x70", boxed().bg(rgba(PANEL)).child(image(p1).width(px(70.0)).height(px(70.0)).fit(Fit::Contain))),
+            cell("cover 70x70", boxed().bg(rgba(PANEL)).child(image(p2).width(px(70.0)).height(px(70.0)).fit(Fit::Cover))),
+            cell("fill 70x70", boxed().bg(rgba(PANEL)).child(image(p3).width(px(70.0)).height(px(70.0)).fit(Fit::Fill))),
+            cell("rounded 24", boxed().bg(rgba(PANEL)).child(image(p4).width(px(70.0)).height(px(70.0)).radius(24.0).fit(Fit::Cover))),
+        )),
+        cell(
+            "canvas 200x60 (sine + dots)",
+            canvas(200, 60, |pm| {
+                pm.clear(rgba(0x14141eff));
+                let mut prev = (0.0, 30.0);
+                for x in 0..200 {
+                    let y = 30.0 + (x as f32 / 12.0).sin() * 20.0;
+                    pm.line(prev.0, prev.1, x as f32, y, 2.0, rgba(0x34d399ff));
+                    prev = (x as f32, y);
+                }
+                for i in 0..8 {
+                    pm.fill_circle(12.0 + i as f32 * 24.0, 50.0, 4.0, rgba(0xf59e0bff));
+                }
+            })
+            .width(px(200.0))
+            .height(px(60.0)),
+        ),
+        boxed().width(px(120.0)).height(px(26.0)).radius(6.0).bg(rgba(0x3b82f6ff)).child(text("anchor".to_owned()).color(rgba(0xffffffff)).size(12.0)).child(
+            boxed()
+                .padding_xy(8.0, 4.0)
+                .radius(4.0)
+                .bg(rgba(0x171717f2))
+                .border(Border { width: 1.0, color: rgba(0x404040ff) })
+                .child(text("portal below, centred".to_owned()).size(12.0).color(rgba(0xe5e5e5ff)))
+                .portal(Anchor::Point(300.0, 238.0), Placement::Below, Alignment::Center, 6.0),
+        ),
+    ))
+}
+
 fn render(dir: &str, name: &str, w: u32, h: u32, scene: fn() -> El, focus_first: bool) {
     let mut app = App::new(
         AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
@@ -210,6 +258,21 @@ fn render(dir: &str, name: &str, w: u32, h: u32, scene: fn() -> El, focus_first:
         app.tree().focus_order(&mut order);
         app.set_focus(order.first().copied());
     }
+    app.update();
+    assert!(app.wait_media(5000), "images decoded");
+    let rgba = app.render_rgba().expect("render");
+    png(&format!("{dir}/{name}.png"), &rgba, w as usize, h as usize, 1);
+    println!("{name}: {} surfaces, {} segments", app.paint().surfaces, app.paint().segments().len());
+}
+
+fn render_boxed(dir: &str, name: &str, w: u32, h: u32, scene: Box<dyn FnOnce() -> El>) {
+    let mut app = App::new(
+        AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
+        scene,
+    )
+    .expect("app");
+    app.update();
+    assert!(app.wait_media(5000), "images decoded");
     let rgba = app.render_rgba().expect("render");
     png(&format!("{dir}/{name}.png"), &rgba, w as usize, h as usize, 1);
     println!("{name}: {} surfaces, {} segments", app.paint().surfaces, app.paint().segments().len());
@@ -220,4 +283,9 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     render(&dir, "a", 560, 330, scene_a, false);
     render(&dir, "b", 560, 330, scene_b, true);
+    let picture = format!("{dir}/picture.png");
+    make_picture(&picture);
+    let scene = move || scene_c(picture.clone());
+    render_boxed(&dir, "c", 560, 330, Box::new(scene));
+    let _ = std::fs::remove_file(format!("{dir}/picture.png"));
 }
