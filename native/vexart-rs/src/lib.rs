@@ -91,6 +91,8 @@ pub mod particles;
 pub mod interact;
 pub mod media;
 pub mod overlay;
+#[cfg(feature = "hot-restart")]
+pub mod persist;
 pub mod paint;
 pub mod portal;
 pub mod reactive;

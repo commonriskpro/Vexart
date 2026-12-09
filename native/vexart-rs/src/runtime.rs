@@ -49,6 +49,8 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
     let stdin = if terminal.is_some() { 0 } else { -1 };
     #[cfg(feature = "devtools")]
     let mut dev = crate::devtools::Devtools::from_env();
+    #[cfg(feature = "hot-restart")]
+    let state_fd = crate::persist::activate();
     let mut buf = vec![0u8; 64 * 1024];
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(8);
     loop {
@@ -87,6 +89,8 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             libc::pollfd { fd: app.media_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: crate::tasks::wake_fd(), events: libc::POLLIN, revents: 0 },
         ]);
+        #[cfg(feature = "hot-restart")]
+        fds.push(libc::pollfd { fd: state_fd, events: libc::POLLIN, revents: 0 });
         #[cfg(feature = "devtools")]
         if let Some(d) = dev.as_ref() {
             d.push_fds(&mut fds);
@@ -123,6 +127,10 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
         if fds[3].revents & libc::POLLIN != 0 {
             // Finished background tasks deliver their results inside the reactive root.
             app.in_root(crate::tasks::run_ready);
+        }
+        #[cfg(feature = "hot-restart")]
+        if fds[4].revents & libc::POLLIN != 0 {
+            crate::persist::service();
         }
         if timers::next_deadline(Instant::now()).is_some_and(|d| d.is_zero()) {
             app.in_root(|| timers::run_due(Instant::now()));

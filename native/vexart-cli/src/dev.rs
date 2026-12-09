@@ -18,7 +18,7 @@ use std::time::Duration;
 use vexart_rs::term::TermOptions;
 
 pub const USAGE: &str = "\
-Usage: vexart dev [cargo options] [--watch <path>]... [--debounce <ms>] [--devtools] [-- <app arguments>]
+Usage: vexart dev [cargo options] [--watch <path>]... [--debounce <ms>] [--devtools] [--keep-state] [-- <app arguments>]
 
 Build the project in the current directory, run it, and rebuild and restart it whenever a `.rs` or
 `.toml` file of the workspace changes. Options before `--` that `dev` does not know go to
@@ -30,6 +30,9 @@ follows `--` goes to the app.
   --debounce <ms>    wait this long after the last change before rebuilding (default 200)
   --devtools         build the app with `vexart-rs/devtools` and run it with a devtools socket
                      (path printed at start, stable across restarts); `vexart inspect` drives it
+  --keep-state       keep the state the app opted in with `vexart_rs::persist::persist` across restarts:
+                     the app is built with `vexart-rs/hot-restart`, asked (SIGUSR1) to save before it is
+                     stopped, and the new run starts from what it saved
 
 The terminal is restored before the compiler's output is shown. A build error keeps `dev` waiting
 for the next change; an app that quits (`q`, Ctrl+C) ends `dev`, an app that crashes waits for a
@@ -46,6 +49,7 @@ struct Options {
     watch: Vec<PathBuf>,
     debounce: Duration,
     devtools: bool,
+    keep_state: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -53,7 +57,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some(at) => (&args[..at], args[at + 1..].to_vec()),
         None => (args, Vec::new()),
     };
-    let mut options = Options { cargo: Vec::new(), app, watch: Vec::new(), debounce: Duration::from_millis(200), devtools: false };
+    let mut options = Options { cargo: Vec::new(), app, watch: Vec::new(), debounce: Duration::from_millis(200), devtools: false, keep_state: false };
     let mut it = before.iter();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -63,6 +67,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let mut value = |what: &str| inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs {what}"));
         match flag {
             "--devtools" => options.devtools = true,
+            "--keep-state" => options.keep_state = true,
             "--watch" => options.watch.push(PathBuf::from(value("a path")?)),
             "--debounce" => {
                 let ms = value("milliseconds")?;
@@ -105,14 +110,24 @@ pub fn run(args: &[String]) -> i32 {
     let mut roots = vec![Root { path: root.clone(), any_file: false }];
     roots.extend(options.watch.iter().map(|path| Root { path: path.clone(), any_file: true }));
     install_signals();
-    let socket = vexart_rs::devtools::default_dir().join(format!("dev-{}.sock", std::process::id()));
-    let mut dev = Dev { options, roots, tty: Tty::capture(), socket };
+    let dir = match vexart_rs::devtools::ensure_default_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("vexart dev: {e}");
+            return 1;
+        }
+    };
+    let socket = dir.join(format!("dev-{}.sock", std::process::id()));
+    let state = dir.join(format!("dev-{}.state", std::process::id()));
+    let mut dev = Dev { options, roots, tty: Tty::capture(), socket, state };
     status(&format!("watching {} (Ctrl+C to quit)", root.display()));
     if dev.options.devtools {
         status(&format!("devtools socket: {} (`vexart inspect --socket {0}`)", dev.socket.display()));
     }
     let code = dev.main_loop();
     dev.tty.reclaim();
+    let _ = std::fs::remove_file(&dev.state);
+    let _ = std::fs::remove_file(dev.pid_file());
     code
 }
 
@@ -126,6 +141,8 @@ struct Dev {
     tty: Tty,
     /// The devtools socket path the app is told to listen on (stable across restarts).
     socket: PathBuf,
+    /// The state file the app saves to and restores from (`--keep-state`).
+    state: PathBuf,
 }
 
 /// What `build` and `run_app` tell the loop to do next.
@@ -162,10 +179,18 @@ impl Dev {
     fn cargo(&self, subcommand: &str) -> Command {
         let mut cmd = Command::new("cargo");
         cmd.arg(subcommand).args(&self.options.cargo);
+        // The features of the app's own `vexart-rs` dependency: no change to the project's manifest.
+        let mut features = Vec::new();
         if self.options.devtools {
-            // The feature of the app's own `vexart-rs` dependency: no change to the project's manifest.
-            cmd.args(["--features", "vexart-rs/devtools"]);
+            features.push("vexart-rs/devtools");
             cmd.env(vexart_rs::devtools::ENV, &self.socket);
+        }
+        if self.options.keep_state {
+            features.push("vexart-rs/hot-restart");
+            cmd.env(vexart_rs::persist::ENV, &self.state);
+        }
+        if !features.is_empty() {
+            cmd.args(["--features", &features.join(",")]);
         }
         cmd
     }
@@ -231,13 +256,49 @@ impl Dev {
             }
             if let Some(changed) = first_difference(snapshot, &scan(&self.roots)) {
                 status(&format!("{} changed; restarting", shown(&changed)));
+                if self.options.keep_state {
+                    self.save_state();
+                }
                 let exit = job.stop(GRACE);
+                let _ = std::fs::remove_file(self.pid_file());
                 self.after_exit(exit);
                 self.settle();
                 return Next::Rebuild;
             }
             std::thread::sleep(TICK);
         }
+    }
+
+    fn pid_file(&self) -> PathBuf {
+        let mut p = self.state.clone().into_os_string();
+        p.push(".pid");
+        PathBuf::from(p)
+    }
+
+    /// Ask the running app to save its persisted state (SIGUSR1) and wait for the file: it is
+    /// written atomically, so its appearance is the acknowledgement. An app that never announced
+    /// itself (no pid file: still starting, or built without the feature) or that does not answer
+    /// keeps whatever state file there already was.
+    fn save_state(&self) {
+        let pid = std::fs::read_to_string(self.pid_file()).ok().and_then(|t| t.trim().parse::<i32>().ok());
+        let Some(pid) = pid else {
+            status("the app has not announced itself; its state is not saved");
+            return;
+        };
+        let _ = std::fs::remove_file(&self.state);
+        // SAFETY: kill(2) with a pid read from the app's own file and a plain signal number.
+        if unsafe { libc::kill(pid, libc::SIGUSR1) } != 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !self.state.exists() {
+            if std::time::Instant::now() > deadline {
+                status("the app did not save its state in time");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        status("state saved");
     }
 
     /// Leave the terminal usable after the app is gone: the foreground and the input modes are
@@ -315,6 +376,8 @@ mod tests {
         assert_eq!(o.debounce, Duration::from_millis(50));
         assert!(!o.devtools);
         assert!(parse(&args(&["--devtools", "--release"])).unwrap().devtools);
+        let k = parse(&args(&["--keep-state", "--example", "counter"])).unwrap();
+        assert!(k.keep_state && k.cargo == ["--example", "counter"]);
         assert!(parse(&args(&["--debounce", "soon"])).is_err());
         assert!(parse(&args(&["--watch"])).is_err());
     }

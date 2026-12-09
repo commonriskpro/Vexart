@@ -151,6 +151,13 @@ pub fn default_dir() -> PathBuf {
     base.join(format!("vexart-{}", unsafe { libc::getuid() }))
 }
 
+/// [`default_dir`], created if it does not exist and checked to be private to this user.
+pub fn ensure_default_dir() -> std::io::Result<PathBuf> {
+    let dir = default_dir();
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Create `dir` (mode 0700) or check an existing one belongs to this user and is closed to others:
 /// a directory someone else made in `/tmp` must not be trusted with a socket.
 fn private_dir(dir: &Path) -> std::io::Result<()> {

@@ -18,7 +18,7 @@ path = "src/main.rs"
 # `inspect` is the client of the frontend's devtools protocol (JSON and socket client from there).
 # `doctor` reports with the detection code the frontend itself uses (environment inference, DSR
 # round trip, terminal size). Only the framework feature: no markdown, no image formats.
-vexart-rs = { version = "0.1.0", path = "../vexart-rs", default-features = false, features = ["framework", "devtools"] }
+vexart-rs = { version = "0.1.0", path = "../vexart-rs", default-features = false, features = ["framework", "devtools", "hot-restart"] }
 # `doctor` asks the engine for the GPU adapter, a shared-memory segment and the partial-emission verdict.
 vexart-core = { version = "0.1.0", path = "../vexart-core" }
 # Process groups, controlling-terminal hand-over, termios and signals for `dev` and `doctor`. Already

@@ -47,6 +47,8 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
   changes (polled, debounced), stops the app, rebuilds on a normal terminal (compiler errors stay on screen, `dev` keeps
   waiting) and starts it again. The terminal is restored between runs; one Ctrl+C quits the app and `dev`; no process
   of the app's group outlives it.
+- `vexart dev --keep-state` restarts as above but keeps the signals the app opted in with `persist("key", signal)`
+  (feature `hot-restart`): see `docs/RUST-FRONTEND.md` ("Hot reload") for why this is a restart and not live patching.
 - `vexart dev --devtools` also builds the app with `vexart-rs/devtools` and runs it with a devtools socket (below).
 - `vexart inspect <tree|find|state|screenshot|key|type|click|scroll|resize|idle|stats|quit>` inspects and drives a
   running app from a shell; `vexart mcp` serves the same operations as an MCP server on stdio.
@@ -113,6 +115,7 @@ allocations, footprint; `--features count-alloc` for allocation counts).
 | `image-tiff` | TIFF decoding | off |
 | `gpu-tests` | tests that need a GPU | off |
 | `count-alloc` | counting allocator and per-frame allocation counters | off |
+| `hot-restart` | `persist(key, signal)`: state kept across `vexart dev --keep-state` restarts | off |
 | `devtools` | inspect/drive socket for `vexart inspect` and `vexart mcp` | off |
 
 ## Terminal requirements
