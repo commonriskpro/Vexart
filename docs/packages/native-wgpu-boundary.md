@@ -336,7 +336,7 @@ are not lost.
 **Validation commands for a real terminal (Ghostty):**
 ```bash
 VEXART_PARTIAL_EMIT=1 bun --conditions=browser scripts/kitty-animation-probe.ts   # protocol probe
-VEXART_PARTIAL_EMIT=1 bun --conditions=browser run scripts/frame-breakdown.tsx --consumer=real --transport=shm --scenario=dirty-region,text-heavy,dashboard-animated
+VEXART_PARTIAL_EMIT=1 bun --conditions=browser run scripts/frame-breakdown.tsx --consumer=auto --transport=shm --scenarios=dirty-region,text-heavy,dashboard-animated   # auto = the real terminal you run it in
 bun --conditions=browser scripts/partial-equivalence.tsx --transport=shm   # stand-in equivalence (no terminal needed)
 ```
 Look for tearing or stale rectangles while a window animates, and compare against `VEXART_PARTIAL_EMIT` unset.
