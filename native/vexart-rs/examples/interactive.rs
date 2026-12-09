@@ -96,6 +96,31 @@ pub(crate) fn build(config: AppConfig) -> (App, Model) {
     (app, slot.unwrap())
 }
 
+/// `build` with an `error_boundary` whose timer panics after `ms` milliseconds (see `--contained-panic-after`).
+fn contained(config: AppConfig, ms: u64) -> (App, Model) {
+    use vexart_rs::error::{error_boundary, set_reporter};
+    let mut slot = None;
+    let app = App::new(config, || {
+        let m = Model { count: create_signal(0), selected: create_signal(0), input: create_signal(String::new()), clock: create_signal(0) };
+        set_reporter(|info| {
+            // Stderr is the terminal here: a line the pty test can look for.
+            eprint!("CONTAINED-PANIC {} (panicked: {})\r\n", info.message, info.panicked);
+        });
+        let guarded = error_boundary(
+            move || {
+                timers::set_timeout(Duration::from_millis(ms), || panic!("deliberate panic inside a boundary"));
+                Ok::<_, std::convert::Infallible>(text("guarded"))
+            },
+            |info, _retry| text(format!("failed: {}", info.message)),
+        );
+        let v = boxed().column().width(Dim::Pct(100.0)).height(Dim::Pct(100.0)).child(guarded).child(view(&m));
+        slot = Some(m);
+        v
+    })
+    .expect("app");
+    (app, slot.unwrap())
+}
+
 pub(crate) fn sgr(button: u32, x: u32, y: u32, press: bool) -> Vec<u8> {
     format!("\x1b[<{};{};{}{}", button, x + 1, y + 1, if press { 'M' } else { 'm' }).into_bytes()
 }
@@ -133,17 +158,24 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut tick = false;
     let mut panic_after = None::<u64>;
+    let mut contained_panic_after = None::<u64>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--tick" => tick = true,
             // Test hook (tests/pty_lifecycle.rs): panic inside the run loop after N milliseconds,
             // to check that the terminal is restored on a panic.
             "--panic-after" => panic_after = Some(args.next().and_then(|v| v.parse().ok()).expect("--panic-after MILLIS")),
+            // Test hook: the same panic, in a timer inside an `error_boundary`: it must be contained
+            // (reported, the fallback shown), the app keeps running and the terminal is not restored.
+            "--contained-panic-after" => contained_panic_after = Some(args.next().and_then(|v| v.parse().ok()).expect("--contained-panic-after MILLIS")),
             "--script" => return script(&args.next().expect("--script OUTDIR")),
             other => panic!("unknown flag {other}"),
         }
     }
-    let (mut app, m) = build(AppConfig::from_env());
+    let (mut app, m) = match contained_panic_after {
+        Some(ms) => contained(AppConfig::from_env(), ms),
+        None => build(AppConfig::from_env()),
+    };
     // No timer unless asked: an idle app must not wake up.
     if tick {
         app.in_root(|| {
