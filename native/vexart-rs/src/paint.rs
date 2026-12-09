@@ -1,44 +1,121 @@
-//! Tree walk: absolute layout -> draw segments. A `Segment` is a `CommandBuffer` of shapes plus
-//! the text items that go on top of them, under one hardware scissor. All scratch is owned by
-//! `PaintScratch` and reused, so a steady frame does not allocate.
+//! Tree walk: absolute layout -> draw segments. A `Segment` is either a draw unit (a
+//! `CommandBuffer` of shapes plus the text that goes on top of them, under one hardware scissor)
+//! or an operation between draw units (open/close an offscreen surface, a backdrop filter).
+//! All scratch is owned by `PaintScratch` and reused, so a steady frame does not allocate.
 //!
-//! Z-order: the walk emits in tree order. Shapes and text are drawn by different pipelines
-//! (all shapes of a segment, then all its text), so a shape that comes after text in tree order
-//! and overlaps it must start a new segment; the common case (text over backgrounds, no later
-//! shape over earlier text) stays one segment. Overlap is tested on a coarse 64x64 grid of the
-//! target, which can only add segments, never reorder.
+//! Z-order: the walk emits in tree order (children sorted by `z` when any has one). Shapes and
+//! text are drawn by different pipelines (all shapes of a segment, then all its text), so a
+//! shape that comes after text in tree order and overlaps it must start a new segment; the
+//! common case (text over backgrounds, no later shape over earlier text) stays one segment.
+//! Overlap is tested on a coarse grid of the target, which can only add segments, never reorder.
 //!
 //! Clipping: an `overflow` box opens a segment with the hardware scissor of its (clipped)
 //! rectangle and another one when it closes. Children outside the visible window are culled;
 //! in long lists the window is found by binary search, so a frame costs O(visible).
+//!
+//! Surfaces: what a scissor cannot express is drawn on an offscreen surface that is composited
+//! back as a quad: a rounded clip (`overflow` with a radius whose content can reach the
+//! corners), a transform, a self-filter. A surface is a pooled target the size of the box, so
+//! it costs memory only while the frame is drawn.
+//!
+//! Opacity is inherited multiplicatively and applied to every colour (shapes, shadows, text).
 
 use crate::style::*;
-use crate::tree::{Kind, Node, Tree};
+use crate::tree::{Kind, Node, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
 use vexart_core::{
-    Color, CommandBuffer, Context, CornerRadii, Gradient, LayoutOptions, LineRecord, Radii, Rect, Shadow, ShapeRect,
-    Size, TextRun, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LayoutOptions, LineRecord, Radii, Rect, Shadow,
+    ShapeRect, Size, TextRun, WhiteSpaceMode, WordBreakMode,
 };
 
+/// A text node to draw in a segment.
 pub struct TextItem {
+    /// Tree node index of the text node.
     pub node: u32,
+    /// Position in the coordinates of the surface the item is drawn on.
     pub x: f32,
+    /// Top edge in pixels.
     pub y: f32,
+    /// Width in pixels.
     pub w: f32,
+    /// Height in pixels.
     pub h: f32,
+    /// Inherited opacity.
+    pub alpha: f32,
 }
 
-/// One draw unit: the shapes of a stretch of the tree in order, then its text, under one scissor.
+/// What a segment does.
+#[derive(Clone, Copy, Default)]
+pub enum Op {
+    /// Draw the segment's commands, then its text.
+    #[default]
+    Draw,
+    /// Start drawing onto a fresh transparent surface of `w` x `h` pixels.
+    Push {
+        /// Surface width in pixels.
+        w: u32,
+        /// Surface height in pixels.
+        h: u32,
+    },
+    /// Finish the surface and composite it into the previous one as the quad `corners`
+    /// (top-left, top-right, bottom-right, bottom-left, in that surface's pixels), optionally
+    /// rounded by `radius` and filtered first.
+    Pop {
+        /// Destination quad corners.
+        corners: [[f32; 2]; 4],
+        /// Corner radii in pixels (top-left, top-right, bottom-right, bottom-left).
+        radii: [f32; 4],
+        /// Filter applied to the surface before compositing.
+        filter: Option<BackdropFilter>,
+        /// Opacity of the composite, 0..=1.
+        opacity: f32,
+    },
+    /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
+    Backdrop {
+        /// Left edge in pixels.
+        x: u32,
+        /// Top edge in pixels.
+        y: u32,
+        /// Width in pixels.
+        w: u32,
+        /// Height in pixels.
+        h: u32,
+        /// Corner radii in pixels (top-left, top-right, bottom-right, bottom-left).
+        radii: [f32; 4],
+        /// The filter applied to the pixels behind.
+        filter: BackdropFilter,
+    },
+    /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
+    /// crop/inset pair, `radius` rounds it.
+    Image {
+        /// Destination `[x, y, w, h]` in pixels.
+        rect: [f32; 4],
+        /// The texture to draw.
+        image: vexart_core::ImageId,
+        /// Crop/inset pair of the fit mode.
+        fit: [f32; 2],
+        /// Corner radius in pixels.
+        radius: f32,
+        /// Opacity, 0..=1.
+        opacity: f32,
+    },
+}
+
+/// One unit of the draw plan.
 #[derive(Default)]
 pub struct Segment {
+    /// What the segment does.
+    pub op: Op,
+    /// Draw commands of the segment.
     pub commands: CommandBuffer,
+    /// Text items drawn after the commands.
     pub texts: Vec<TextItem>,
-    /// Hardware scissor `[x, y, w, h]` in target pixels; `None` is the whole target.
+    /// Hardware scissor `[x, y, w, h]` in the surface's pixels; `None` is the whole surface.
     pub scissor: Option<[u32; 4]>,
 }
 
 impl Segment {
     fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.texts.is_empty()
+        matches!(self.op, Op::Draw) && self.commands.is_empty() && self.texts.is_empty()
     }
 }
 
@@ -114,6 +191,15 @@ impl Occupancy {
     }
 }
 
+/// The drawing surface being painted: its origin in absolute pixels and its size.
+#[derive(Clone, Copy)]
+struct Surface {
+    org: [f32; 2],
+    w: f32,
+    h: f32,
+}
+
+/// Reusable state that turns the tree into a list of draw segments.
 #[derive(Default)]
 pub struct PaintScratch {
     segs: Vec<Segment>,
@@ -122,10 +208,22 @@ pub struct PaintScratch {
     /// Allocation recycled between frames for `Vec<TextRun<'frame>>`.
     runs: Vec<TextRun<'static>>,
     lines: Vec<LineRecord>,
+    /// Size of the whole target.
     tw: f32,
     th: f32,
-    /// Visible window `[x0, y0, x1, y1]` (target bounds intersected with the open clips).
+    /// The surface in use (the target itself, or an offscreen surface).
+    surf: Option<Surface>,
+    /// Visible window `[x0, y0, x1, y1]` in absolute pixels (surface bounds intersected with the
+    /// open clips).
     clip: [f32; 4],
+    /// Inherited opacity.
+    alpha: f32,
+    /// Children of z-ordered parents, sorted, used as a stack by the recursion.
+    zbuf: Vec<u32>,
+    /// The surfaces enclosing the one being painted (innermost last).
+    stack: Vec<Surface>,
+    /// Surfaces opened this frame (a statistic for tests and benchmarks).
+    pub surfaces: u32,
 }
 
 fn clamp_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
@@ -136,6 +234,16 @@ fn clamp_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }
+
+fn scale_alpha(c: Color, alpha: f32) -> Color {
+    if alpha >= 1.0 {
+        return c;
+    }
+    Color { a: (c.a as f32 * alpha).round() as u8, ..c }
+}
+
+/// Largest area (in target areas) an offscreen surface may take.
+const MAX_SURFACE_AREAS: f32 = 4.0;
 
 impl PaintScratch {
     /// The segments of the last build, in draw order.
@@ -152,27 +260,54 @@ impl PaintScratch {
         &mut self.segs[self.used - 1]
     }
 
-    /// Close the open segment and start a new one with `scissor` (reusing the open one when
-    /// it is still empty).
-    fn open_segment(&mut self, scissor: Option<[u32; 4]>) {
-        if self.used > 0 && self.segs[self.used - 1].is_empty() {
-            self.segs[self.used - 1].scissor = scissor;
-            return;
-        }
+    fn surface(&self) -> Surface {
+        self.surf.unwrap_or(Surface { org: [0.0; 2], w: self.tw, h: self.th })
+    }
+
+    /// Take the next segment slot (cleared) and make it current.
+    fn next_slot(&mut self) -> &mut Segment {
         if self.used == self.segs.len() {
             self.segs.push(Segment::default());
         }
         let seg = &mut self.segs[self.used];
         seg.commands.clear();
         seg.texts.clear();
-        seg.scissor = scissor;
+        seg.op = Op::Draw;
         self.used += 1;
         self.occ.reset();
+        seg
     }
 
-    /// The hardware scissor for a visible window (`None` when it is the whole target).
+    /// Close the open segment and start a new draw segment with `scissor` (reusing the open one
+    /// when it is still empty).
+    fn open_segment(&mut self, scissor: Option<[u32; 4]>) {
+        if self.used > 0 && self.segs[self.used - 1].is_empty() {
+            self.segs[self.used - 1].scissor = scissor;
+            return;
+        }
+        self.next_slot().scissor = scissor;
+    }
+
+    /// Append an operation segment, then reopen a draw segment under `scissor`.
+    fn push_op(&mut self, op: Op, op_scissor: Option<[u32; 4]>, scissor: Option<[u32; 4]>) {
+        if self.used > 0 && self.segs[self.used - 1].is_empty() {
+            let seg = &mut self.segs[self.used - 1];
+            seg.op = op;
+            seg.scissor = op_scissor;
+        } else {
+            let seg = self.next_slot();
+            seg.op = op;
+            seg.scissor = op_scissor;
+        }
+        self.next_slot().scissor = scissor;
+    }
+
+    /// The hardware scissor for a visible window in the current surface (`None` when it is the
+    /// whole surface).
     fn scissor_of(&self, c: [f32; 4]) -> Option<[u32; 4]> {
-        if c[0] <= 0.0 && c[1] <= 0.0 && c[2] >= self.tw && c[3] >= self.th {
+        let s = self.surface();
+        let c = [c[0] - s.org[0], c[1] - s.org[1], c[2] - s.org[0], c[3] - s.org[1]];
+        if c[0] <= 0.0 && c[1] <= 0.0 && c[2] >= s.w && c[3] >= s.h {
             return None;
         }
         let x0 = c[0].floor().max(0.0) as u32;
@@ -182,18 +317,48 @@ impl PaintScratch {
         Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
     }
 
+    fn set_surface(&mut self, surf: Option<Surface>) {
+        self.surf = surf;
+        let s = self.surface();
+        self.occ.cw = (s.w / GRID as f32).max(1.0);
+        self.occ.ch = (s.h / GRID as f32).max(1.0);
+    }
+
     /// Rebuild the segments from the laid-out tree for a `tw` x `th` target.
     pub fn build(&mut self, tree: &Tree, tw: f32, th: f32) {
         self.used = 0;
         self.tw = tw;
         self.th = th;
+        self.surfaces = 0;
+        self.stack.clear();
+        self.alpha = 1.0;
         self.clip = [0.0, 0.0, tw, th];
-        self.occ.cw = (tw / GRID as f32).max(1.0);
-        self.occ.ch = (th / GRID as f32).max(1.0);
+        self.set_surface(None);
         self.occ.reset();
         self.open_segment(None);
         let Some(root) = tree.root() else { return };
         self.paint_node(tree, tree.slot(root), 0.0, 0.0);
+    }
+
+    /// Paint the children of `idx` (content origin `(cx, cy)`) that may be visible in the window.
+    fn paint_children(&mut self, tree: &Tree, idx: u32, node: &Node, cx: f32, cy: f32) {
+        if node.flags & FLAG_ZORDER != 0 {
+            let start = self.zbuf.len();
+            self.zbuf.extend_from_slice(&node.children);
+            self.zbuf[start..].sort_by_key(|&c| tree.nodes[c as usize].style.z);
+            let end = self.zbuf.len();
+            for i in start..end {
+                let c = self.zbuf[i];
+                self.paint_node(tree, c, cx, cy);
+            }
+            self.zbuf.truncate(start);
+            return;
+        }
+        let win = self.clip;
+        let (lo, hi) = if node.style.dir == Dir::Column { (win[1] - cy, win[3] - cy) } else { (win[0] - cx, win[2] - cx) };
+        for &c in &node.children[tree.child_range(idx, lo, hi)] {
+            self.paint_node(tree, c, cx, cy);
+        }
     }
 
     fn paint_node(&mut self, tree: &Tree, idx: u32, ox: f32, oy: f32) {
@@ -204,86 +369,302 @@ impl PaintScratch {
         let l = tree.lay(idx);
         let (x, y, w, h) = (ox + l[0], oy + l[1], l[2], l[3]);
         let clip = self.clip;
+        let saved_alpha = self.alpha;
+        self.alpha *= node.style.opacity;
+        if self.alpha <= 0.0 {
+            self.alpha = saved_alpha;
+            return;
+        }
         match node.kind {
             Kind::Text => {
-                if x >= clip[2] || y >= clip[3] || x + w <= clip[0] || y + h <= clip[1] {
-                    return;
-                }
-                self.cur().texts.push(TextItem { node: idx, x, y, w, h });
-                self.occ.mark([x, y, x + w, y + h]);
-            }
-            Kind::Box => {
-                // Shadows extend past the box: cull on the extended rectangle.
-                let pad = node.style.shadow.map_or(0.0, |s| s.blur.max(0.0).ceil() * 2.0 + s.dx.abs().max(s.dy.abs()));
-                if x - pad >= clip[2] || y - pad >= clip[3] || x + w + pad <= clip[0] || y + h + pad <= clip[1] {
-                    return;
-                }
-                self.push_box(node, x, y, w, h);
-                if node.children.is_empty() {
-                    return;
-                }
-                let clips = node.clips();
-                if clips {
-                    let c = intersect(clip, [x, y, x + w, y + h]);
-                    if c[0] >= c[2] || c[1] >= c[3] {
-                        return;
+                if x < clip[2] && y < clip[3] && x + w > clip[0] && y + h > clip[1] {
+                    let s = self.surface();
+                    let (lx, ly) = (x - s.org[0], y - s.org[1]);
+                    let alpha = self.alpha;
+                    if let Some((n, x0, x1)) = tree.sel_hl.filter(|h| h.0 == idx) {
+                        let _ = n;
+                        self.shape(x + x0, y, (x1 - x0).max(0.0), h, 0.0, scale_alpha(Color { r: 99, g: 102, b: 241, a: 110 }, alpha));
                     }
-                    self.clip = c;
-                    let sc = self.scissor_of(c);
-                    self.open_segment(sc);
+                    self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
+                    self.occ.mark([lx, ly, lx + w, ly + h]);
                 }
-                let s = tree.scroll_eff(idx);
-                let (cx, cy) = (x - s[0], y - s[1]);
-                let win = self.clip;
-                let (lo, hi) = if node.style.dir == Dir::Column { (win[1] - cy, win[3] - cy) } else { (win[0] - cx, win[2] - cx) };
-                for &c in &node.children[tree.child_range(idx, lo, hi)] {
-                    self.paint_node(tree, c, cx, cy);
-                }
-                if clips {
-                    self.scrollbars(tree, idx, node, x, y, w, h, s);
-                    self.clip = clip;
-                    let sc = self.scissor_of(clip);
-                    self.open_segment(sc);
-                }
+            }
+            Kind::Box | Kind::Image => self.paint_box(tree, idx, node, x, y, w, h),
+        }
+        self.alpha = saved_alpha;
+    }
+
+    /// The pixel bounds of a node's own visual (shadows and glow included) in absolute pixels.
+    fn visual_bounds(node: &Node, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        let mut b = [x, y, x + w, y + h];
+        for sh in node.fx().shadows.iter().flatten() {
+            let pad = sh.blur.max(0.0).ceil() * 2.0;
+            b[0] = b[0].min(x + sh.dx.min(0.0) - pad);
+            b[1] = b[1].min(y + sh.dy.min(0.0) - pad);
+            b[2] = b[2].max(x + w + sh.dx.max(0.0) + pad);
+            b[3] = b[3].max(y + h + sh.dy.max(0.0) + pad);
+        }
+        if let Some(g) = node.eff_glow() {
+            let r = g.radius.max(0.0);
+            b = [b[0].min(x - r), b[1].min(y - r), b[2].max(x + w + r), b[3].max(y + h + r)];
+        }
+        if let Some(ring) = node.ring() {
+            let r = ring.offset + ring.width;
+            b = [b[0].min(x - r), b[1].min(y - r), b[2].max(x + w + r), b[3].max(y + h + r)];
+        }
+        b
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_box(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+        let style = &node.style;
+        let visual = Self::visual_bounds(node, x, y, w, h);
+        let transformed = node.fx().transform.is_some_and(|t| !t.is_identity());
+        let filtered = node.fx().filter.is_some();
+        let outer_clip = self.clip;
+        if !transformed && !filtered && (visual[0] >= outer_clip[2] || visual[1] >= outer_clip[3] || visual[2] <= outer_clip[0] || visual[3] <= outer_clip[1]) {
+            // Culling is exact only without a transform (a transformed box can land elsewhere).
+            return;
+        }
+        // A box with children and an opacity below one fades as a group (like CSS): its subtree is
+        // painted at full strength on a surface that is composited back at that opacity.
+        let grouped = style.opacity < 1.0 && !node.children.is_empty();
+        // Self-effect surface: a transform, filter or group opacity acts on the node and its subtree.
+        let mut effect = if transformed || filtered || grouped { self.begin_effect_surface(node, [x, y, w, h], visual) } else { None };
+        if let Some(e) = effect.as_mut() {
+            let s = self.surface();
+            self.clip = [s.org[0], s.org[1], s.org[0] + s.w, s.org[1] + s.h];
+            if grouped {
+                e.opacity = self.alpha;
+                self.alpha = 1.0;
             }
         }
+
+        if let Some(b) = node.fx().backdrop {
+            self.backdrop(x, y, w, h, clamp_radii(style.radius, w, h), b);
+        }
+        self.push_box(node, x, y, w, h);
+        if node.kind == Kind::Image {
+            self.image(node, x, y, w, h);
+        }
+        self.paint_content(tree, idx, node, x, y, w, h);
+        if let Some(ring) = node.ring() {
+            let g = ring.offset + ring.width;
+            let radii = clamp_radii(style.radius, w, h).map(|r| if r > 0.0 { r + g } else { 0.0 });
+            self.stroke(x - g, y - g, w + 2.0 * g, h + 2.0 * g, radii, ring.color, ring.width);
+        }
+        if let Some(e) = effect {
+            self.end_effect_surface(e, outer_clip);
+        }
+    }
+
+    /// The children of a box, clipped to it when it clips, on a rounded-clip surface when the
+    /// scissor cannot express the clip.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_content(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+        if node.children.is_empty() {
+            return;
+        }
+        if !node.clips() {
+            let s = tree.scroll_eff(idx);
+            self.paint_children(tree, idx, node, x - s[0], y - s[1]);
+            return;
+        }
+        let window = self.clip;
+        let c = intersect(window, [x, y, x + w, y + h]);
+        if c[0] >= c[2] || c[1] >= c[3] {
+            return;
+        }
+        let radii = clamp_radii(node.style.radius, w, h);
+        let rounded = radii.iter().any(|&r| r > 0.0) && self.needs_rounded_surface(tree, idx, node, radii, w, h);
+        let surface = if rounded { self.begin_clip_surface(x, y, w, h, radii, window) } else { None };
+        self.clip = if surface.is_some() { self.clip } else { c };
+        let sc = self.scissor_of(self.clip);
+        self.open_segment(sc);
+        let s = tree.scroll_eff(idx);
+        self.paint_children(tree, idx, node, x - s[0], y - s[1]);
+        self.scrollbars(tree, idx, node, x, y, w, h, s);
+        match surface {
+            Some(r) => self.end_clip_surface(r, window),
+            None => {
+                self.clip = window;
+                let sc = self.scissor_of(window);
+                self.open_segment(sc);
+            }
+        }
+    }
+
+    /// Whether the content of a rounded clipping box can reach its rounded-off corners (and so
+    /// needs a mask), as opposed to a plain scissor.
+    fn needs_rounded_surface(&self, tree: &Tree, idx: u32, node: &Node, radii: [f32; 4], w: f32, h: f32) -> bool {
+        if node.scrolls() != [false, false] {
+            return true;
+        }
+        // The content inside the box inset by r(1 - 1/sqrt 2) at each corner cannot touch the
+        // cut-off area of the corner. Conservative: one inset per side from its two corners.
+        let inner = tree.content_extent(idx);
+        let k = 1.0 - std::f32::consts::FRAC_1_SQRT_2;
+        let [tl, tr, br, bl] = radii.map(|r| r * k);
+        !(inner[0] >= tl.max(bl) && inner[2] <= w - tr.max(br) && inner[1] >= tl.max(tr) && inner[3] <= h - bl.max(br))
+    }
+
+    fn enter_surface(&mut self, org: [f32; 2], w: f32, h: f32) {
+        let parent = self.surface();
+        self.stack.push(parent);
+        self.set_surface(Some(Surface { org, w, h }));
+        self.surfaces += 1;
+    }
+
+    fn leave_surface(&mut self) -> Surface {
+        let parent = self.stack.pop().unwrap_or(Surface { org: [0.0; 2], w: self.tw, h: self.th });
+        self.set_surface(Some(parent));
+        parent
+    }
+
+    /// Open a surface for a transform / filter: the node's visual bounds, widened to what the
+    /// subtree reaches when it is not clipped. `None` when it would be unreasonably large.
+    fn begin_effect_surface(&mut self, node: &Node, rect: [f32; 4], visual: [f32; 4]) -> Option<EffectSurface> {
+        let mut b = visual;
+        if !node.clips() {
+            let r = node.reach;
+            b = [b[0].min(rect[0] + r[0]), b[1].min(rect[1] + r[1]), b[2].max(rect[0] + r[2]), b[3].max(rect[1] + r[3])];
+        }
+        let (x0, y0, x1, y1) = (b[0].floor(), b[1].floor(), b[2].ceil(), b[3].ceil());
+        let (sw, sh) = (x1 - x0, y1 - y0);
+        if sw < 1.0 || sh < 1.0 || sw * sh > self.tw * self.th * MAX_SURFACE_AREAS {
+            return None;
+        }
+        let parent = self.surface();
+        let parent_scissor = self.scissor_of(self.clip);
+        // Where the surface's corners land, in the parent surface's pixels.
+        let mut corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        if let Some(t) = node.fx().transform.filter(|t| !t.is_identity()) {
+            let c = [rect[0] + rect[2] * t.origin[0], rect[1] + rect[3] * t.origin[1]];
+            let (sin, cos) = t.rotate.to_radians().sin_cos();
+            for p in &mut corners {
+                let (kx, ky) = (t.skew[0].to_radians().tan(), t.skew[1].to_radians().tan());
+                let (ox, oy) = (p[0] - c[0], p[1] - c[1]);
+                let (dx, dy) = ((ox + kx * oy) * t.scale[0], (ky * ox + oy) * t.scale[1]);
+                p[0] = c[0] + dx * cos - dy * sin + t.translate[0];
+                p[1] = c[1] + dx * sin + dy * cos + t.translate[1];
+            }
+        }
+        for p in &mut corners {
+            p[0] -= parent.org[0];
+            p[1] -= parent.org[1];
+        }
+        self.push_op(Op::Push { w: sw as u32, h: sh as u32 }, parent_scissor, None);
+        self.enter_surface([x0, y0], sw, sh);
+        Some(EffectSurface { corners, filter: node.fx().filter, opacity: 1.0 })
+    }
+
+    fn end_effect_surface(&mut self, e: EffectSurface, outer_clip: [f32; 4]) {
+        self.leave_surface();
+        self.clip = outer_clip;
+        let sc = self.scissor_of(outer_clip);
+        self.push_op(Op::Pop { corners: e.corners, radii: [0.0; 4], filter: e.filter, opacity: e.opacity }, sc, sc);
+    }
+
+    /// Open a surface for the content of a rounded clipping box (its own paint is already in the
+    /// parent). Returns the radii the surface is composited back with. A box that is only
+    /// partly inside the window (or huge) falls back to the plain scissor.
+    fn begin_clip_surface(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], window: [f32; 4]) -> Option<[f32; 4]> {
+        if x < window[0] || y < window[1] || x + w > window[2] || y + h > window[3] {
+            return None;
+        }
+        let (x0, y0, x1, y1) = (x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil());
+        let (sw, sh) = (x1 - x0, y1 - y0);
+        if sw < 1.0 || sh < 1.0 || sw * sh > self.tw * self.th * MAX_SURFACE_AREAS {
+            return None;
+        }
+        let parent_scissor = self.scissor_of(window);
+        self.push_op(Op::Push { w: sw as u32, h: sh as u32 }, parent_scissor, None);
+        self.enter_surface([x0, y0], sw, sh);
+        self.clip = [x0, y0, x1, y1];
+        Some(radii)
+    }
+
+    fn end_clip_surface(&mut self, radii: [f32; 4], window: [f32; 4]) {
+        let s = self.surface();
+        let child = [[s.org[0], s.org[1]], [s.org[0] + s.w, s.org[1]], [s.org[0] + s.w, s.org[1] + s.h], [s.org[0], s.org[1] + s.h]];
+        let parent = self.leave_surface();
+        self.clip = window;
+        let corners = child.map(|p| [p[0] - parent.org[0], p[1] - parent.org[1]]);
+        let sc = self.scissor_of(window);
+        self.push_op(Op::Pop { corners, radii, filter: None, opacity: 1.0 }, sc, sc);
+    }
+
+    /// The picture of an image or canvas node, fitted into its box.
+    fn image(&mut self, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+        let Some(img) = node.ext().and_then(|e| e.image.as_ref()) else { return };
+        let Some(tex) = img.id else { return };
+        let s = self.surface();
+        let visible = intersect(self.clip, [x, y, x + w, y + h]);
+        if visible[0] >= visible[2] || visible[1] >= visible[3] {
+            return;
+        }
+        let fit = crate::media::fit_quad(img.fit, [img.size[0] as f32, img.size[1] as f32], w, h);
+        let radii = clamp_radii(node.style.radius, w, h);
+        let radius = radii.iter().copied().fold(0.0, f32::max);
+        let sc = self.scissor_of(self.clip);
+        let rect = [x - s.org[0], y - s.org[1], w, h];
+        self.push_op(Op::Image { rect, image: tex, fit, radius, opacity: self.alpha }, sc, sc);
+    }
+
+    /// A backdrop filter over the box: everything painted so far behind it is filtered.
+    fn backdrop(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], filter: BackdropFilter) {
+        let s = self.surface();
+        let visible = intersect(self.clip, [x, y, x + w, y + h]);
+        if visible[0] >= visible[2] || visible[1] >= visible[3] {
+            return;
+        }
+        let (x0, y0) = ((x - s.org[0]).floor().max(0.0), (y - s.org[1]).floor().max(0.0));
+        let (x1, y1) = (((x + w) - s.org[0]).ceil().min(s.w), ((y + h) - s.org[1]).ceil().min(s.h));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let sc = self.scissor_of(self.clip);
+        self.push_op(Op::Backdrop { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32, radii, filter }, sc, sc);
     }
 
     /// Scrollbar thumbs of a scroll container (drawn inside its clip, above the content).
     #[allow(clippy::too_many_arguments)]
     fn scrollbars(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32, s: [f32; 2]) {
-        let color = node.style.scrollbar;
+        let color = scale_alpha(node.style.scrollbar, self.alpha);
         if !color.is_visible() {
             return;
         }
         let max = tree.scroll_max(idx);
-        const THICK: f32 = 3.0;
-        const INSET: f32 = 2.0;
         if max[1] > 0.0 {
-            let thumb = (h * h / (h + max[1])).max(16.0).min(h);
-            let ty = y + (s[1] / max[1]) * (h - thumb);
-            self.shape(x + w - THICK - INSET, ty, THICK, thumb, THICK / 2.0, color);
+            let (ty, thumb) = scrollbar_thumb(h, max[1], s[1]);
+            self.shape(x + w - SCROLLBAR_THICK - SCROLLBAR_INSET, y + ty, SCROLLBAR_THICK, thumb, SCROLLBAR_THICK / 2.0, color);
         }
         if max[0] > 0.0 {
-            let thumb = (w * w / (w + max[0])).max(16.0).min(w);
-            let tx = x + (s[0] / max[0]) * (w - thumb);
-            self.shape(tx, y + h - THICK - INSET, thumb, THICK, THICK / 2.0, color);
+            let (tx, thumb) = scrollbar_thumb(w, max[0], s[0]);
+            self.shape(x + tx, y + h - SCROLLBAR_THICK - SCROLLBAR_INSET, thumb, SCROLLBAR_THICK, SCROLLBAR_THICK / 2.0, color);
         }
     }
 
-    /// Start a new segment when a shape over `[x0,y0,x1,y1]` would otherwise land under text.
+    /// Start a new segment when a shape over `[x0,y0,x1,y1]` (absolute) would otherwise land
+    /// under text.
     fn order(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        if self.occ.hits([x0, y0, x1, y1]) {
+        let s = self.surface();
+        if self.occ.hits([x0 - s.org[0], y0 - s.org[1], x1 - s.org[0], y1 - s.org[1]]) {
             let scissor = self.cur().scissor;
             self.open_segment(scissor);
         }
     }
 
+    /// Clip-space rectangle of an absolute pixel rectangle on the current surface.
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        let s = self.surface();
+        Rect::from_pixels((x - s.org[0]) as f64, (y - s.org[1]) as f64, w as f64, h as f64, s.w as f64, s.h as f64)
+    }
+
     /// A plain filled rounded rectangle.
     fn shape(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Color) {
         self.order(x, y, x + w, y + h);
-        let (twd, thd) = (self.tw as f64, self.th as f64);
-        let rect = Rect::from_pixels(x as f64, y as f64, w as f64, h as f64, twd, thd);
+        let rect = self.rect(x, y, w, h);
         self.cur()
             .commands
             .push_shape_rect(&ShapeRect {
@@ -298,57 +679,118 @@ impl PaintScratch {
             .expect("no emulated clip requested");
     }
 
+    /// A stroked (outline only) rounded rectangle; the stroke is inside the rectangle.
+    #[allow(clippy::too_many_arguments)]
+    fn stroke(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], color: Color, width: f32) {
+        let color = scale_alpha(color, self.alpha);
+        if !color.is_visible() || w <= 0.0 || h <= 0.0 || width <= 0.0 {
+            return;
+        }
+        self.order(x, y, x + w, y + h);
+        let rect = self.rect(x, y, w, h);
+        let radii = clamp_radii(radii, w, h);
+        let radii = if radii.iter().all(|&r| r == radii[0]) {
+            Radii::Uniform(radii[0])
+        } else {
+            Radii::PerCorner(CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] })
+        };
+        self.cur()
+            .commands
+            .push_shape_rect(&ShapeRect {
+                rect,
+                size: Size { w, h },
+                radii,
+                fill: Color::TRANSPARENT,
+                stroke: color,
+                stroke_width: width,
+                emulated_clip: false,
+            })
+            .expect("no emulated clip requested");
+    }
+
     fn push_box(&mut self, node: &Node, x: f32, y: f32, w: f32, h: f32) {
         let s = &node.style;
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let bg = node.eff_bg();
-        let border_color = node.eff_border();
-        let has_border = s.border.width > 0.0 && border_color.is_visible();
-        if !(bg.is_visible() || has_border || s.gradient.is_some() || s.shadow.is_some()) {
+        let alpha = self.alpha;
+        let fx = node.fx();
+        let bg = scale_alpha(node.eff_bg(), alpha);
+        let border_color = scale_alpha(node.eff_border(), alpha);
+        let bw = s.border_widths();
+        let uniform_border = s.border_sides.is_none();
+        let has_border = bw.iter().any(|&b| b > 0.0) && border_color.is_visible();
+        if !(bg.is_visible() || has_border || fx.gradient.is_some() || fx.shadows.iter().any(Option::is_some) || node.eff_glow().is_some()) {
             return;
         }
-        let (xd, yd, wd, hd, twd, thd) = (x as f64, y as f64, w as f64, h as f64, self.tw as f64, self.th as f64);
         let radii = clamp_radii(s.radius, w, h);
         let mut foot = [x, y, x + w, y + h];
-        if let Some(sh) = s.shadow {
+        for sh in fx.shadows.iter().flatten() {
+            let color = scale_alpha(sh.color, alpha);
+            if !color.is_visible() {
+                continue;
+            }
             let blur = sh.blur.max(0.0);
-            let pad = blur.ceil() as f64 * 2.0;
-            let left = xd + (sh.dx as f64).min(0.0) - pad;
-            let top = yd + (sh.dy as f64).min(0.0) - pad;
-            let right = xd + wd + (sh.dx as f64).max(0.0) + pad;
-            let bottom = yd + hd + (sh.dy as f64).max(0.0) + pad;
-            foot = [left as f32, top as f32, right as f32, bottom as f32];
-            self.order(foot[0], foot[1], foot[2], foot[3]);
+            let pad = blur.ceil() * 2.0;
+            let left = x + sh.dx.min(0.0) - pad;
+            let top = y + sh.dy.min(0.0) - pad;
+            let right = x + w + sh.dx.max(0.0) + pad;
+            let bottom = y + h + sh.dy.max(0.0) + pad;
+            foot = [foot[0].min(left), foot[1].min(top), foot[2].max(right), foot[3].max(bottom)];
+            self.order(left, top, right, bottom);
+            let rect = self.rect(left, top, right - left, bottom - top);
             self.cur().commands.push_shadow(&Shadow {
-                rect: Rect::from_pixels(left, top, right - left, bottom - top, twd, thd),
-                color: sh.color,
+                rect,
+                color,
                 radii: CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] },
                 size: Size { w, h },
                 offset: [sh.dx, sh.dy],
                 blur,
             });
-        } else {
-            self.order(foot[0], foot[1], foot[2], foot[3]);
         }
-        let rect = Rect::from_pixels(xd, yd, wd, hd, twd, thd);
+        if let Some(g) = node.eff_glow() {
+            let color = scale_alpha(g.color, alpha);
+            let r = g.radius.max(0.0);
+            if color.is_visible() && r > 0.0 {
+                self.order(x - r, y - r, x + w + r, y + h + r);
+                let rect = self.rect(x - r, y - r, w + 2.0 * r, h + 2.0 * r);
+                self.cur().commands.push_glow(&vexart_core::Glow { rect, color, intensity: g.intensity });
+            }
+        }
+        self.order(foot[0], foot[1], foot[2], foot[3]);
+        let rect = self.rect(x, y, w, h);
         let uniform = radii.iter().all(|&r| r == radii[0]);
-        if let Some(g) = s.gradient {
-            // Kind 12 has one radius: per-corner radii fall back to the top-left one.
-            let rad = radii[0];
-            let a = g.angle.to_radians();
-            self.cur().commands.push_gradient(&Gradient::Linear {
-                rect,
-                size: Size { w, h },
-                radius: rad,
-                from: g.from,
-                to: g.to,
-                direction: [a.cos(), a.sin()],
-            });
+        if let Some(g) = fx.gradient {
+            let (from, to) = (scale_alpha(g.from, alpha), scale_alpha(g.to, alpha));
+            let size = Size { w, h };
+            // The gradient pipelines have one corner radius. Non-uniform radii draw the (square)
+            // gradient on a surface that is composited back through a per-corner mask.
+            let window = self.clip;
+            let masked = if uniform { None } else { self.begin_clip_surface(x, y, w, h, radii, window) };
+            let (rect, rad) = match masked {
+                Some(_) => {
+                    let c = self.clip;
+                    self.open_segment(self.scissor_of(c));
+                    (self.rect(x, y, w, h), 0.0)
+                }
+                None => (rect, radii.iter().fold(0.0f32, |m, &r| m.max(r))),
+            };
+            let gradient = match g.kind {
+                GradientKind::Linear(angle) => {
+                    let a = angle.to_radians();
+                    Gradient::Linear { rect, size, radius: rad, from, to, direction: [a.cos(), a.sin()] }
+                }
+                GradientKind::Radial => Gradient::Radial { rect, size, radius: rad, from, to },
+                GradientKind::Conic(start) => Gradient::Conic { rect, size, radius: rad, from, to, start_angle: start.to_radians() },
+            };
+            self.cur().commands.push_gradient(&gradient);
+            if let Some(r) = masked {
+                self.end_clip_surface(r, window);
+            }
         }
-        let fill = if s.gradient.is_some() { Color::TRANSPARENT } else { bg };
-        if fill.is_visible() || has_border {
+        let fill = if fx.gradient.is_some() { Color::TRANSPARENT } else { bg };
+        let stroke_all = has_border && uniform_border;
+        if fill.is_visible() || stroke_all {
             let radii = if uniform {
                 Radii::Uniform(radii[0])
             } else {
@@ -362,10 +804,26 @@ impl PaintScratch {
                     radii,
                     fill,
                     stroke: border_color,
-                    stroke_width: if has_border { s.border.width } else { 0.0 },
+                    stroke_width: if stroke_all { bw[0] } else { 0.0 },
                     emulated_clip: false,
                 })
                 .expect("no emulated clip requested");
+        }
+        if has_border && !uniform_border {
+            // Per-side borders are plain bars along the sides, inside the box.
+            let (t, r, b, l) = (bw[0], bw[1], bw[2], bw[3]);
+            if t > 0.0 {
+                self.shape(x, y, w, t, 0.0, border_color);
+            }
+            if b > 0.0 {
+                self.shape(x, y + h - b, w, b, 0.0, border_color);
+            }
+            if l > 0.0 {
+                self.shape(x, y + t, l, (h - t - b).max(0.0), 0.0, border_color);
+            }
+            if r > 0.0 {
+                self.shape(x + w - r, y + t, r, (h - t - b).max(0.0), 0.0, border_color);
+            }
         }
     }
 
@@ -384,21 +842,25 @@ impl PaintScratch {
             let ts = &n.tstyle;
             let families: &'a str = &tree.families[ts.family as usize];
             let lh = ts.line_px();
-            let color = n.eff_text_color();
+            let color = scale_alpha(n.eff_text_color(), t.alpha);
+            let content: &'a str = match n.ext().and_then(|e| e.ellipsized.as_deref()) {
+                Some(s) => s,
+                None => &n.text,
+            };
             let base = TextRun {
                 x: t.x,
                 y: t.y,
                 font_size: ts.size,
                 line_height: lh,
                 // Exactly the width the text was measured at, so lines break where they were counted.
-                max_width: if ts.nowrap { 1.0e6 } else { t.w },
+                max_width: if ts.no_wrap() { 1.0e6 } else { t.w },
                 color,
                 weight: ts.weight,
                 italic: ts.italic,
                 families,
-                text: &n.text,
+                text: content,
             };
-            if ts.align == TextAlign::Left || n.text.is_empty() {
+            if ts.align == TextAlign::Left || content.is_empty() {
                 runs.push(base);
                 continue;
             }
@@ -415,18 +877,18 @@ impl PaintScratch {
             }
             let options = LayoutOptions {
                 italic: ts.italic,
-                white_space: if ts.nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
+                white_space: if ts.no_wrap() { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
                 word_break: WordBreakMode::Normal,
             };
-            let limit = if ts.nowrap { 1.0e6 } else { t.w };
-            let Ok(m) = core.layout_measure(&n.text, &names[..fam], ts.size, lh, limit, ts.weight, options, Some(&mut lines[..count])) else {
+            let limit = if ts.no_wrap() { 1.0e6 } else { t.w };
+            let Ok(m) = core.layout_measure(content, &names[..fam], ts.size, lh, limit, ts.weight, options, Some(&mut lines[..count])) else {
                 runs.push(base);
                 continue;
             };
             let factor = if ts.align == TextAlign::Center { 0.5 } else { 1.0 };
             for (i, rec) in lines.iter().take((m.line_count as usize).min(count)).enumerate() {
                 let (a, b) = (rec.start_byte as usize, rec.end_byte as usize);
-                let Some(slice) = n.text.get(a..b).map(|s| s.trim_end_matches(['\n', '\r'])) else { continue };
+                let Some(slice) = content.get(a..b).map(|s| s.trim_end_matches(['\n', '\r'])) else { continue };
                 if slice.is_empty() {
                     continue;
                 }
@@ -448,3 +910,23 @@ impl PaintScratch {
         self.runs = runs.into_iter().map(|_| unreachable!("cleared")).collect();
     }
 }
+
+struct EffectSurface {
+    corners: [[f32; 2]; 4],
+    filter: Option<BackdropFilter>,
+    /// Group opacity the surface is composited back with.
+    opacity: f32,
+}
+
+pub(crate) const SCROLLBAR_THICK: f32 = 3.0;
+pub(crate) const SCROLLBAR_INSET: f32 = 2.0;
+
+/// Offset and length of a scrollbar thumb along a track of `view` pixels for content that
+/// overflows by `max` and is scrolled by `scroll`.
+pub(crate) fn scrollbar_thumb(view: f32, max: f32, scroll: f32) -> (f32, f32) {
+    let thumb = (view * view / (view + max)).max(16.0).min(view);
+    ((scroll / max) * (view - thumb), thumb)
+}
+
+#[allow(dead_code)]
+const _: (u8, u8) = (FLAG_FOCUS, FLAG_HOVER);

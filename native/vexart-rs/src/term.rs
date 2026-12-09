@@ -10,12 +10,17 @@ static mut SAVED: Option<libc::termios> = None;
 /// Terminal size: character cells and pixels (pixels are 0 when the terminal does not report them).
 #[derive(Debug, Clone, Copy)]
 pub struct TermSize {
+    /// Width in character cells.
     pub cols: u16,
+    /// Height in character cells.
     pub rows: u16,
+    /// Width in pixels (0 when unreported).
     pub px_width: u32,
+    /// Height in pixels (0 when unreported).
     pub px_height: u32,
 }
 
+/// The terminal size, or `None` when no standard stream is a terminal.
 pub fn size() -> Option<TermSize> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     for fd in [1, 0, 2] {
@@ -29,6 +34,7 @@ pub fn size() -> Option<TermSize> {
 /// Which mouse reporting to ask the terminal for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseMode {
+    /// No mouse reporting.
     Off,
     /// SGR cell coordinates (1006) with any-motion tracking (1003).
     Cells,
@@ -36,8 +42,10 @@ pub enum MouseMode {
     Pixels,
 }
 
+/// What to enable on the terminal while the app runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TermOptions {
+    /// Mouse reporting mode.
     pub mouse: MouseMode,
     /// Focus in/out reports (1004).
     pub focus: bool,
@@ -45,6 +53,7 @@ pub struct TermOptions {
     pub paste: bool,
     /// Kitty keyboard protocol, flag 1 ("disambiguate"); tmux gets its own extended-keys mode.
     pub kitty_keys: bool,
+    /// Running under tmux (wraps escape sequences and uses its extended-keys mode).
     pub tmux: bool,
 }
 

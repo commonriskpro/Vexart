@@ -16,9 +16,38 @@ pub use sycamore_reactive::{
 
 /// Something an effect asks the app to do on the tree at the next frame.
 pub enum Pending {
+    /// Apply a property change to a node.
     Change(NodeId, Change),
     /// Structural change of a dynamic region (see `dynamic`).
     Op(Op),
+    /// A keyboard-focus request (see `FocusOp`), applied after the frame's changes.
+    Focus(FocusOp),
+}
+
+/// A focus request from component code, which has no `App`. The node is given by a cell filled
+/// from `El::on_mount`, so the request can be queued before the node exists.
+pub enum FocusOp {
+    /// Confine focus to the subtree of the node (a dialog, a menu).
+    Scope(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Leave the innermost focus scope, restoring the previous focus.
+    Release,
+    /// Focus the node.
+    Focus(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Focus the first focusable node inside the node (or clear focus when it has none).
+    FirstIn(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Clear keyboard focus.
+    Clear,
+    /// Scroll the node to an absolute offset.
+    ScrollTo(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, [f32; 2]),
+    /// Scroll the node by a distance.
+    ScrollBy(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, [f32; 2]),
+    /// Scroll the containers of the node so it is visible, with a padding.
+    IntoView(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, f32),
+}
+
+/// Queue a focus request.
+pub fn push_focus(op: FocusOp) {
+    QUEUE.with(|q| q.borrow_mut().push(Pending::Focus(op)));
 }
 
 thread_local! {
@@ -50,17 +79,22 @@ pub fn take_pending(scratch: &mut Vec<Pending>) {
     QUEUE.with(|q| std::mem::swap(&mut *q.borrow_mut(), scratch));
 }
 
+/// Number of queued pending operations.
 pub fn pending_len() -> usize {
     QUEUE.with(|q| q.borrow().len())
 }
 
 /// A prop value: fixed, or recomputed from signals.
 pub enum Reactive<T> {
+    /// A fixed value.
     Static(T),
+    /// A value recomputed from signals each time it is read.
     Dyn(Box<dyn Fn() -> T>),
 }
 
+/// Conversion of values and closures into a `Reactive` prop.
 pub trait IntoReactive<T> {
+    /// Wrap `self` as a static or dynamic prop.
     fn into_reactive(self) -> Reactive<T>;
 }
 
@@ -96,7 +130,18 @@ static_into_reactive!(
     crate::style::TextAlign,
     bool,
     Option<crate::style::LinearGradient>,
+    Option<crate::style::GradientFill>,
     Option<crate::style::BoxShadow>,
+    [Option<crate::style::BoxShadow>; crate::style::MAX_SHADOWS],
+    Option<crate::style::Glow>,
+    Option<crate::style::Transform>,
+    Option<vexart_core::BackdropFilter>,
+    Option<f32>,
+    Option<[f32; 4]>,
+    [Option<f32>; 2],
+    Option<crate::style::Align>,
+    i32,
+    crate::media::Fit,
     String,
 );
 
@@ -115,5 +160,11 @@ impl IntoReactive<crate::style::Dim> for f32 {
 impl<T: Copy + 'static> IntoReactive<T> for Signal<T> {
     fn into_reactive(self) -> Reactive<T> {
         Reactive::Dyn(Box::new(move || self.get()))
+    }
+}
+
+impl<T> IntoReactive<T> for Reactive<T> {
+    fn into_reactive(self) -> Reactive<T> {
+        self
     }
 }

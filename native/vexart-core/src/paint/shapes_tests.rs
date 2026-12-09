@@ -314,3 +314,27 @@ fn test_typed_pushes_write_exactly_the_bytes_the_typescript_packer_writes() {
         assert_eq!(typed, both.oracle.finish(), "mix {name}");
     }
 }
+
+#[test]
+fn test_conic_gradient_writes_kind_14_with_the_start_angle() {
+    let mut buffer = CommandBuffer::new();
+    buffer.push_gradient(&Gradient::Conic {
+        rect: Rect { x: -1.0, y: 1.0, w: 2.0, h: -2.0 },
+        size: Size { w: 100.0, h: 50.0 },
+        radius: 8.0,
+        from: Color::rgba(255, 0, 0, 255),
+        to: Color::rgba(0, 0, 255, 255),
+        start_angle: 1.5,
+    });
+    let command = buffer.commands().next().expect("one command");
+    assert_eq!((command.kind, command.count), (14, 1));
+    let words: Vec<f32> = command.instances.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    assert_eq!(&words[4..8], &[100.0, 50.0, 8.0, 0.0]);
+    assert_eq!(words[16], 1.5);
+    // The typed push and the wire decode agree on the instance layout.
+    let mut wire = Vec::new();
+    buffer.encode_wire(&mut wire);
+    let mut decoded = CommandBuffer::new();
+    decoded.decode(&wire).unwrap();
+    assert_eq!(decoded, buffer);
+}

@@ -191,7 +191,7 @@ fn test_layout_produces_the_expected_commands() {
     let mut top = None;
     let root = create_root(|| {
         top = Some(tree.mount(boxed().column().width(px(200.0)).height(px(100.0)).bg(rgba(0x101010ff)).padding(10.0).gap(4.0).children((
-            boxed().height(40.0).bg(rgba(0xff0000ff)).radius(8.0),
+            boxed().height(40.0).stretch().bg(rgba(0xff0000ff)).radius(8.0),
             text("hello").size(14.0),
         ))));
     });
@@ -224,9 +224,9 @@ fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     let mut top = None;
     let root = create_root(|| {
         top = Some(tree.mount(boxed().column().width(px(100.0)).height(px(100.0)).children((
-            boxed().height(30.0).bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
-            boxed().height(30.0).gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
-            boxed().height(30.0).shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
+            boxed().height(30.0).stretch().bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
+            boxed().height(30.0).stretch().gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
+            boxed().height(30.0).stretch().shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
         ))));
     });
     tree.set_root(top.unwrap());
@@ -255,4 +255,34 @@ fn test_paint_scratch_reuses_its_allocations() {
     let cap = scratch.segments()[0].commands.staged_bytes();
     scratch.build(&tree, 200.0, 100.0);
     assert_eq!(scratch.segments()[0].commands.staged_bytes(), cap, "a rebuild produces the same bytes");
+}
+
+#[test]
+fn test_removing_the_last_absolute_child_of_an_empty_container_does_not_leave_a_stale_layout_list() {
+    use vexart_rs::Style;
+    let mut c = core();
+    let mut tree = Tree::new();
+    let root = tree.create_box(Style { width: Dim::Px(200.0), height: Dim::Px(100.0), ..Default::default() });
+    // A container whose only child is absolute, laid out once, then emptied.
+    let holder = tree.create_box(Style { width: Dim::Px(50.0), height: Dim::Px(50.0), ..Default::default() });
+    let abs = tree.create_box(Style { abs: Some([5.0, 5.0]), width: Dim::Px(10.0), height: Dim::Px(10.0), ..Default::default() });
+    tree.append(holder, abs);
+    tree.append(root, holder);
+    tree.set_root(root);
+    layout(&mut tree, &mut c, 200.0, 100.0);
+    assert_eq!(tree.rect(abs).map(|r| [r[0], r[1]]), Some([5.0, 5.0]));
+    tree.remove(abs);
+    layout(&mut tree, &mut c, 200.0, 100.0);
+    assert_eq!(tree.rect(holder).map(|r| [r[2], r[3]]), Some([50.0, 50.0]));
+    // And again after refilling, and when the container is hidden before the child goes away.
+    let abs2 = tree.create_box(Style { abs: Some([1.0, 1.0]), width: Dim::Px(4.0), height: Dim::Px(4.0), ..Default::default() });
+    tree.append(holder, abs2);
+    layout(&mut tree, &mut c, 200.0, 100.0);
+    assert_eq!(tree.rect(abs2).map(|r| [r[0], r[1]]), Some([1.0, 1.0]));
+    tree.apply(holder, Change::Hidden(true));
+    tree.remove(abs2);
+    layout(&mut tree, &mut c, 200.0, 100.0);
+    tree.apply(holder, Change::Hidden(false));
+    layout(&mut tree, &mut c, 200.0, 100.0);
+    assert_eq!(tree.layout_node_count(), tree.len(), "no layout node leaks");
 }
