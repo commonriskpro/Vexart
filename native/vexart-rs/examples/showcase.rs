@@ -24,6 +24,17 @@ use vexart_rs::term::TermOptions;
 use vexart_rs::theme::{self, radius, space, tok, Theme};
 use vexart_rs::{boxed, host, runtime, text, App, AppConfig, El, EventKind, Key, Placement, Presentation};
 
+#[cfg(feature = "count-alloc")]
+#[global_allocator]
+static ALLOC: vexart_rs::alloc_count::Counting = vexart_rs::alloc_count::Counting;
+
+fn allocs() -> u64 {
+    #[cfg(feature = "count-alloc")]
+    return vexart_rs::alloc_count::snapshot().0;
+    #[cfg(not(feature = "count-alloc"))]
+    0
+}
+
 const KEYWORDS: [&str; 11] = ["const", "function", "return", "type", "import", "export", "from", "async", "await", "let", "var"];
 const TYPES: [&str; 5] = ["number", "string", "boolean", "any", "void"];
 
@@ -598,21 +609,67 @@ fn script(dir: &str, bench: bool) {
         app.in_root(|| tab.set(i));
         app.frame().unwrap();
         if bench {
-            let mut v = Vec::new();
+            let pct50 = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v[v.len() / 2]
+            };
+            // Tab switch: the whole tab is built and painted.
+            let (mut sw, a0) = (Vec::new(), allocs());
             for _ in 0..30 {
+                app.in_root(|| tab.set((i + 1) % 6));
+                app.frame().unwrap();
                 app.in_root(|| tab.set(i));
                 let t = std::time::Instant::now();
                 app.frame().unwrap();
-                v.push(t.elapsed().as_secs_f64() * 1e3);
+                sw.push(t.elapsed().as_secs_f64() * 1e3);
             }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!("{n}: frame p50 {:.2} ms", v[v.len() / 2]);
+            let sw_allocs = (allocs() - a0) as f64 / 60.0;
+            // Steady state: the pointer moves between two spots (hover changes repaint).
+            let sgr = |x: u32, y: u32| format!("\x1b[<35;{};{}M", x + 1, y + 1).into_bytes();
+            let (mut st, a1) = (Vec::new(), allocs());
+            for k in 0..60 {
+                let (x, y) = if k % 2 == 0 { (84, 76) } else { (440, 76) };
+                app.feed(&sgr(x, y));
+                let t = std::time::Instant::now();
+                app.frame().unwrap();
+                st.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let st_allocs = (allocs() - a1) as f64 / 60.0;
+            println!("{n}: switch p50 {:.2} ms ({:.0} allocs/frame) | steady hover p50 {:.2} ms ({:.0} allocs/frame) | {} nodes", pct50(&mut sw), sw_allocs, pct50(&mut st), st_allocs, app.tree().len());
             continue;
         }
         let rgba = app.render_rgba().unwrap();
         png(&format!("{dir}/{n}.png"), &rgba, w as usize, h as usize, 1);
         println!("{n}: {} nodes", app.tree().len());
     }
+    if !bench {
+        overlay_shots(dir, &mut app, tab, w, h);
+    }
+}
+
+fn click(app: &mut App, x: u32, y: u32) {
+    for press in [true, false] {
+        app.feed(format!("\x1b[<0;{};{}{}", x + 1, y + 1, if press { 'M' } else { 'm' }).as_bytes());
+    }
+}
+
+/// Interaction shots on the Overlays tab: dialog open, then dropdown open, then a toast.
+fn overlay_shots(dir: &str, app: &mut App, tab: Signal<usize>, w: u32, h: u32) {
+    let shot = |app: &mut App, name: &str| {
+        let rgba = app.render_rgba().unwrap();
+        png(&format!("{dir}/{name}.png"), &rgba, w as usize, h as usize, 1);
+    };
+    app.in_root(|| tab.set(4));
+    app.frame().unwrap();
+    click(app, 98, 197);
+    shot(app, "overlays-dialog");
+    app.feed(b"\x1b");
+    app.frame().unwrap();
+    click(app, 99, 332);
+    shot(app, "overlays-dropdown");
+    app.feed(b"\x1b");
+    click(app, 85, 465);
+    shot(app, "overlays-toast");
 }
 
 fn main() {
