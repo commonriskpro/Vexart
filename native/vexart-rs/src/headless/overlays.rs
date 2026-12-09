@@ -30,6 +30,8 @@ pub fn menu_layer(
     content: impl Fn() -> El + 'static,
 ) -> El {
     let close = Rc::new(close);
+    // Absolute: the region only holds two portal placeholders and must not take a flex gap (or
+    // widen the trigger button it is a child of) while the menu is open.
     show(open, move || {
         let close = close.clone();
         boxed().children((
@@ -41,6 +43,7 @@ pub fn menu_layer(
             content().portal(anchor.clone(), placement, align, gap),
         ))
     })
+    .absolute(0.0, 0.0)
 }
 
 // ---- dialog ----

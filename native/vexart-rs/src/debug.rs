@@ -59,6 +59,12 @@ impl App {
             let Some(n) = app.tree().node(id) else { return };
             let r = app.tree().rect(id).unwrap_or([0.0; 4]);
             let _ = write!(out, "{:indent$}{:?} [{:.0},{:.0} {:.0}x{:.0}]", "", n.kind, r[0], r[1], r[2], r[3], indent = depth * 2);
+            if n.style.hidden {
+                out.push_str(" hidden");
+            }
+            if n.style.abs.is_some() {
+                out.push_str(" abs");
+            }
             if !n.text.is_empty() {
                 let _ = write!(out, " {:?}", n.text);
             }

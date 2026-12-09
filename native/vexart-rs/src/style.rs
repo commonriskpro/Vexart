@@ -10,6 +10,9 @@ pub enum Dim {
     Px(f32),
     /// Percent of the parent, 0..=100.
     Pct(f32),
+    /// The TypeScript `"grow"`: fill the parent. Along the parent's main axis the box grows into
+    /// the free space (`flex-grow: 1`); across it, the box stretches to the parent's size.
+    Grow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,7 +261,7 @@ impl Default for Style {
             shrink: None,
             basis0: false,
             wrap: false,
-            align: Align::Stretch,
+            align: Align::Start,
             align_self: None,
             justify: Justify::Start,
             overflow: [Overflow::Visible; 2],
@@ -362,4 +365,9 @@ pub const fn px(v: f32) -> Dim {
 /// Percent of the parent, 0..=100.
 pub const fn pct(v: f32) -> Dim {
     Dim::Pct(v)
+}
+
+/// Fill the parent: grow along its main axis, stretch across it (see [`Dim::Grow`]).
+pub const fn grow() -> Dim {
+    Dim::Grow
 }

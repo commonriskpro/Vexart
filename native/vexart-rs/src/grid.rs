@@ -114,6 +114,9 @@ pub struct GridContainer {
     /// Template rows of area names separated by spaces; `.` is an empty cell.
     pub areas: Vec<String>,
     pub justify_items: Option<Align>,
+    /// Alignment of the items inside their cells across the block axis (`None`: stretch, like
+    /// the TypeScript grid, whatever the box's own `align`).
+    pub align_items: Option<Align>,
     pub justify_content: Option<Justify>,
     pub align_content: Option<Justify>,
 }

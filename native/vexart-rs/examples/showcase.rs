@@ -24,7 +24,7 @@ use vexart_rs::style::*;
 use vexart_rs::styled::*;
 use vexart_rs::term::TermOptions;
 use vexart_rs::theme::{self, radius, space, tok, Theme};
-use vexart_rs::{boxed, host, runtime, text, App, AppConfig, El, EventKind, Key, Placement, Presentation};
+use vexart_rs::{boxed, host, show, runtime, text, App, AppConfig, El, EventKind, Key, Placement, Presentation};
 
 #[cfg(feature = "count-alloc")]
 #[global_allocator]
@@ -158,8 +158,7 @@ fn inputs_tab() -> El {
                         select(
                             lang,
                             vec![SelectOption::new("ts", "TypeScript"), SelectOption::new("rs", "Rust"), SelectOption::new("go", "Go"), SelectOption::new("py", "Python")],
-                        )
-                        .width(148.0),
+                        ),
                     ),
                     field(
                         "VoidCombobox",
@@ -167,7 +166,7 @@ fn inputs_tab() -> El {
                             combo,
                             vec![ComboOption::new("vexart", "Vexart"), ComboOption::new("ink", "Ink"), ComboOption::new("bubbletea", "Bubbletea"), ComboOption::new("textual", "Textual")],
                         )
-                        .placeholder("Search frameworks...").width(148.0),
+                        .placeholder("Search frameworks..."),
                     ),
                 )),
             ),
@@ -404,7 +403,7 @@ fn overlays_tab() -> El {
         .radius(radius::MD)
         .child(text("Secondary Rim").size(10.0).weight(500).color(tok(|t| t.foreground)));
     let dlg = dialog(dialog_open, move || {
-        col(0.0).children((
+        col(space::S4).children((
             dialog_title("Confirm Action"),
             dialog_description("Are you sure you want to proceed? This action cannot be undone."),
             dialog_footer((
@@ -418,6 +417,9 @@ fn overlays_tab() -> El {
         page(vec![
             vec![
                 card("Dialog", "Modal with backdrop blur & ambient glow", button("Open Dialog").on_press(move || dialog_open.set(true))),
+                // The TypeScript showcase's `<Show when={dialogOpen()}>` leaves an empty node here
+                // while the dialog is closed that takes one gap; kept so the two renders line up.
+                show(move || !dialog_open.get(), boxed),
                 card("Dropdown Menu", "Glassmorphic menu with item selection", menu),
                 card(
                     "Toasts",
@@ -686,14 +688,17 @@ fn overlay_shots(dir: &str, app: &mut App, tab: Signal<usize>, w: u32, h: u32) {
     };
     app.in_root(|| tab.set(4));
     app.frame().unwrap();
-    click(app, 98, 197);
+    click(app, 100, 197);
     shot(app, "overlays-dialog");
     app.feed(b"\x1b");
     app.frame().unwrap();
-    click(app, 99, 332);
+    click(app, 100, 348);
     shot(app, "overlays-dropdown");
+    if std::env::var_os("VEXART_DUMP_TREE").is_some() {
+        println!("{}", app.debug_dump_tree());
+    }
     app.feed(b"\x1b");
-    click(app, 85, 465);
+    click(app, 85, 481);
     shot(app, "overlays-toast");
 }
 

@@ -382,6 +382,12 @@ impl El {
         self
     }
 
+    /// Fill the parent across its main axis' perpendicular: in a column the box takes the whole
+    /// width, in a row the whole height (`align-self: stretch`).
+    pub fn stretch(self) -> Self {
+        self.align_self(Align::Stretch)
+    }
+
     /// Single-line text that does not fit ends in an ellipsis (implies `nowrap`).
     pub fn ellipsis(self, v: impl IntoReactive<bool>) -> Self {
         self.prop(v, |e, v| e.tstyle.ellipsis = v, Change::TextEllipsis)
@@ -662,6 +668,12 @@ impl El {
     }
 
     /// Horizontal alignment of items in their cells.
+    /// Alignment of the grid items inside their cells across the block axis (default: stretch).
+    pub fn grid_align_items(mut self, v: Align) -> Self {
+        self.grid_mut().align_items = Some(v);
+        self
+    }
+
     pub fn grid_justify_items(mut self, v: Align) -> Self {
         self.grid_mut().justify_items = Some(v);
         self

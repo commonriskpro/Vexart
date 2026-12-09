@@ -148,9 +148,9 @@ fn test_ctrl_c_requests_quit_unless_handled() {
 fn test_wheel_scrolls_the_container_under_the_pointer_and_bubbles_out() {
     let mut a = app(300, 300, || {
         boxed().column().width(px(300.0)).height(px(300.0)).scroll_y().children((
-            boxed().height(100.0).bg(rgba(0x222222ff)),
-            boxed().column().height(100.0).scroll_y().children((0..10).map(|_| boxed().height(30.0)).collect::<Vec<_>>()),
-            boxed().height(400.0).bg(rgba(0x333333ff)),
+            boxed().height(100.0).stretch().bg(rgba(0x222222ff)),
+            boxed().column().height(100.0).scroll_y().children((0..10).map(|_| boxed().height(30.0).stretch()).collect::<Vec<_>>()),
+            boxed().height(400.0).stretch().bg(rgba(0x333333ff)),
         ))
     });
     a.build_only();
@@ -201,8 +201,8 @@ fn test_wheel_handler_can_prevent_the_default_scroll() {
 fn test_arrow_and_page_keys_scroll_the_focused_lists_container() {
     let mut a = app(200, 100, || {
         boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((
-            boxed().height(30.0).focusable(),
-            boxed().height(500.0),
+            boxed().height(30.0).stretch().focusable(),
+            boxed().height(500.0).stretch(),
         ))
     });
     a.build_only();
@@ -221,7 +221,7 @@ fn test_arrow_and_page_keys_scroll_the_focused_lists_container() {
 #[test]
 fn test_focusing_an_offscreen_node_scrolls_it_into_view() {
     let mut a = app(200, 100, || {
-        boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..10).map(|_| boxed().height(40.0).focusable()).collect::<Vec<_>>())
+        boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..10).map(|_| boxed().height(40.0).stretch().focusable()).collect::<Vec<_>>())
     });
     a.build_only();
     let list = scene_root(&a);
@@ -412,7 +412,7 @@ fn test_wheel_tick_is_one_cell_and_the_per_frame_cap_limits_a_burst() {
     use vexart_rs::{App, AppConfig, Presentation};
     let mut a = App::new(
         AppConfig { width: 200, height: 100, gpu: Gpu::Lazy, transport: TransportMode::Direct, presentation: Presentation::Discard, scroll_speed: Some(2.0), ..AppConfig::default() },
-        || boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..20).map(|_| boxed().height(30.0).shrink(0.0)).collect::<Vec<_>>()),
+        || boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..20).map(|_| boxed().height(30.0).shrink(0.0).stretch()).collect::<Vec<_>>()),
     )
     .expect("lazy");
     a.update();

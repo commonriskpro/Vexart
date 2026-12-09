@@ -191,7 +191,7 @@ fn test_layout_produces_the_expected_commands() {
     let mut top = None;
     let root = create_root(|| {
         top = Some(tree.mount(boxed().column().width(px(200.0)).height(px(100.0)).bg(rgba(0x101010ff)).padding(10.0).gap(4.0).children((
-            boxed().height(40.0).bg(rgba(0xff0000ff)).radius(8.0),
+            boxed().height(40.0).stretch().bg(rgba(0xff0000ff)).radius(8.0),
             text("hello").size(14.0),
         ))));
     });
@@ -224,9 +224,9 @@ fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     let mut top = None;
     let root = create_root(|| {
         top = Some(tree.mount(boxed().column().width(px(100.0)).height(px(100.0)).children((
-            boxed().height(30.0).bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
-            boxed().height(30.0).gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
-            boxed().height(30.0).shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
+            boxed().height(30.0).stretch().bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
+            boxed().height(30.0).stretch().gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
+            boxed().height(30.0).stretch().shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
         ))));
     });
     tree.set_root(top.unwrap());

@@ -189,11 +189,11 @@ impl Avatar {
 // ---- separator, skeleton, progress ----
 
 pub fn separator() -> El {
-    boxed().height(px(1.0)).width(pct(100.0)).bg(tok(|t| t.border))
+    boxed().height(px(1.0)).width(grow()).bg(tok(|t| t.border))
 }
 
 pub fn separator_vertical() -> El {
-    boxed().width(px(1.0)).align_self(Align::Stretch).bg(tok(|t| t.border))
+    boxed().width(px(1.0)).height(grow()).bg(tok(|t| t.border))
 }
 
 pub struct Skeleton {
@@ -203,7 +203,7 @@ pub struct Skeleton {
 }
 
 pub fn skeleton() -> Skeleton {
-    Skeleton { width: pct(100.0), height: px(16.0), radius: radius::MD }
+    Skeleton { width: grow(), height: px(16.0), radius: radius::MD }
 }
 
 impl Skeleton {

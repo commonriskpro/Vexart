@@ -3,7 +3,7 @@
 #![cfg(feature = "gpu-tests")]
 
 use vexart_core::TransportMode;
-use vexart_rs::{boxed, px, rgba, text, App, AppConfig, Presentation, TextAlign};
+use vexart_rs::{boxed, grow, px, rgba, text, App, AppConfig, Presentation, TextAlign};
 
 fn pixel(buf: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
     let o = (y * w + x) * 4;
@@ -90,9 +90,9 @@ fn test_text_alignment_centres_and_right_aligns_lines() {
     let (w, h) = (300usize, 120usize);
     let mut app = app_gpu(w as u32, h as u32, || {
         boxed().column().width(px(300.0)).height(px(120.0)).children((
-            text("Mid").size(20.0).text_align(TextAlign::Center),
-            text("End").size(20.0).text_align(TextAlign::Right),
-            text("Beg").size(20.0),
+            text("Mid").size(20.0).width(grow()).text_align(TextAlign::Center),
+            text("End").size(20.0).width(grow()).text_align(TextAlign::Right),
+            text("Beg").size(20.0).width(grow()),
         ))
     });
     let px_ = app.render_rgba().expect("render");
@@ -119,7 +119,7 @@ fn test_scrolled_list_shows_the_scrolled_rows() {
     let (w, h) = (100usize, 100usize);
     let mut app = app_gpu(w as u32, h as u32, || {
         boxed().column().width(px(100.0)).height(px(100.0)).scroll_y().children(
-            (0..10u32).map(|i| boxed().height(20.0).bg(rgba((0x10 * (i + 1)) << 24 | 0xff))).collect::<Vec<_>>(),
+            (0..10u32).map(|i| boxed().height(20.0).stretch().bg(rgba((0x10 * (i + 1)) << 24 | 0xff))).collect::<Vec<_>>(),
         )
     });
     let before = app.render_rgba().expect("render");

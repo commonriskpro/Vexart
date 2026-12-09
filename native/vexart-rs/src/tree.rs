@@ -581,6 +581,7 @@ impl Tree {
         self.nodes[parent.idx as usize].children.insert(at, child.idx);
         let (pt, ct) = (self.nodes[parent.idx as usize].taffy, self.nodes[child.idx as usize].taffy);
         self.taffy.insert_child_at_index(pt, at, ct).expect("taffy insert");
+        self.resync_align(child.idx);
         let (hidden, abs, z) = {
             let cs = &self.nodes[child.idx as usize].style;
             (cs.hidden, cs.abs.is_some(), cs.z)
@@ -783,7 +784,8 @@ impl Tree {
             return false;
         }
         let affects_layout = change.affects_layout();
-        let is_box_change = matches!(change, Change::Hidden(_) | Change::Position(_));
+        let is_box_change = matches!(change, Change::Hidden(_) | Change::Position(_) | Change::Width(_) | Change::Height(_) | Change::AlignSelf(_));
+        let is_dir_change = matches!(change, Change::Direction(_));
         let idx = id.idx;
         let mut src_change: Option<(String, String)> = None;
         let node = &mut self.nodes[idx as usize];
@@ -938,10 +940,15 @@ impl Tree {
             let node = &self.nodes[idx as usize];
             let taffy = node.taffy;
             if node.kind != Kind::Text {
-                let style = to_taffy(&node.style, node.ext.as_deref());
+                let mut style = to_taffy(&node.style, node.ext.as_deref());
+                self.adapt_to_parent(idx, &mut style);
                 self.taffy.set_style(taffy, style).expect("taffy set_style");
+                if is_dir_change {
+                    self.resync_children_align(idx);
+                }
             } else if is_box_change {
-                let style = text_to_taffy(&node.style);
+                let mut style = text_to_taffy(&node.style);
+                self.adapt_to_parent(idx, &mut style);
                 self.taffy.set_style(taffy, style).expect("taffy set_style");
             } else {
                 // Text content/size changed: only the measure result is stale.
@@ -957,10 +964,59 @@ impl Tree {
     /// Re-derive the layout style of `id` after its extension data (grid) was set.
     pub(crate) fn refresh_layout_style(&mut self, id: NodeId) {
         let node = &self.nodes[id.idx as usize];
-        let style = to_taffy(&node.style, node.ext.as_deref());
+        let mut style = to_taffy(&node.style, node.ext.as_deref());
+        self.adapt_to_parent(id.idx, &mut style);
         let taffy = node.taffy;
         self.taffy.set_style(taffy, style).expect("taffy set_style");
         self.mark(id.idx, DIRTY_LAYOUT | DIRTY_PAINT);
+    }
+
+    /// Adjust the layout style of `idx` to the parent it sits in. The TypeScript engine lays a
+    /// column box with an automatic width out as a block: it fills a column parent whatever the
+    /// parent's alignment, while rows, text and images keep to their content; and `"grow"` means
+    /// flex-grow along the parent's main axis but stretch across it. An explicit `align_self`
+    /// always wins.
+    fn adapt_to_parent(&self, idx: u32, style: &mut taffy::Style) {
+        let node = &self.nodes[idx as usize];
+        if node.parent == NONE {
+            return;
+        }
+        let parent = self.nodes[node.parent as usize].style.dir;
+        let (w, h) = (node.style.width, node.style.height);
+        let boxed = node.kind == Kind::Box && node.style.abs.is_none();
+        // A box that spreads its children along its own main axis (end, centre, space-*) is laid
+        // out by the TypeScript engine as if it filled the parent's width: its children sit where
+        // that fill would put them. Filling is the faithful reading of that.
+        let spreads = node.style.justify != Justify::Start;
+        let (cross, main) = match parent {
+            Dir::Column => (w == Dim::Grow || (boxed && w == Dim::Auto && (node.style.dir == Dir::Column || spreads)), h == Dim::Grow),
+            Dir::Row => (h == Dim::Grow || (boxed && h == Dim::Auto && node.style.dir == Dir::Column && spreads), w == Dim::Grow),
+        };
+        if cross && style.align_self.is_none() {
+            style.align_self = Some(taffy::AlignSelf::STRETCH);
+        }
+        if main {
+            style.flex_grow = style.flex_grow.max(1.0);
+            style.flex_shrink = style.flex_shrink.max(1.0);
+        }
+    }
+
+    /// Re-derive the layout style of every child of `idx` (its direction changed).
+    fn resync_children_align(&mut self, idx: u32) {
+        for i in 0..self.nodes[idx as usize].children.len() {
+            self.resync_align(self.nodes[idx as usize].children[i]);
+        }
+    }
+
+    /// Re-derive the layout style of `idx` after it was attached to a parent.
+    fn resync_align(&mut self, idx: u32) {
+        let node = &self.nodes[idx as usize];
+        let taffy = node.taffy;
+        let mut want = if node.kind == Kind::Text { text_to_taffy(&node.style) } else { to_taffy(&node.style, node.ext.as_deref()) };
+        self.adapt_to_parent(idx, &mut want);
+        if self.taffy.style(taffy).expect("taffy style") != &want {
+            self.taffy.set_style(taffy, want).expect("taffy set_style");
+        }
     }
 
     pub fn needs_layout(&self) -> bool {
@@ -1618,6 +1674,7 @@ fn dim(d: Dim) -> taffy::Dimension {
         Dim::Auto => taffy::Dimension::auto(),
         Dim::Px(v) => taffy::Dimension::length(nz(v)),
         Dim::Pct(v) => taffy::Dimension::percent(v / 100.0),
+        Dim::Grow => taffy::Dimension::auto(),
     }
 }
 
@@ -1766,7 +1823,7 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         style.justify_items = items(g.justify_items.unwrap_or(Align::Stretch));
         style.justify_content = g.justify_content.map_or(taffy::AlignContent::NORMAL, content);
         style.align_content = g.align_content.map_or(taffy::AlignContent::NORMAL, content);
-        style.align_items = items(s.align);
+        style.align_items = items(g.align_items.unwrap_or(Align::Stretch));
     }
     let item = &s.grid_item;
     if !item.is_default() {

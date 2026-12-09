@@ -141,5 +141,7 @@ pub fn code(content: impl Fn() -> String + 'static, opts: CodeOpts) -> El {
         },
     )
     .column();
-    boxed().column().width(width).height(height).radius(theme.radius).padding(theme.padding).bg(wrap(&theme.bg)).child(lines)
+    // A line wider than the block scrolls sideways. (The TypeScript block squeezes the tokens of a
+    // long line into the box and wraps them in the middle of a word, which reads as garbage.)
+    boxed().column().width(width).height(height).radius(theme.radius).padding(theme.padding).bg(wrap(&theme.bg)).scroll_x().child(lines)
 }

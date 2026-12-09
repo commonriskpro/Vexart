@@ -478,7 +478,7 @@ pub struct Input {
 }
 
 pub fn input(value: impl Into<Model<String>>) -> Input {
-    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: Dim::Auto, on_submit: None }
+    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), on_submit: None }
 }
 
 impl Input {
@@ -565,7 +565,8 @@ impl Textarea {
 
     pub fn build(self) -> El {
         let Textarea { value, placeholder, disabled, width, height, on_submit } = self;
-        let mut o = EditorOpts::new(value, editor_theme(font::SM));
+        // The TypeScript textarea draws 14 px text on 17 px lines whatever the theme says.
+        let mut o = EditorOpts::new(value, editor_theme(14.0));
         o.placeholder = placeholder;
         o.disabled = disabled;
         o.multiline = true;
@@ -589,10 +590,10 @@ impl Textarea {
 
 // ---- select / combobox ----
 
-fn menu_panel(rows: El, width: f32) -> El {
+fn menu_panel(rows: El, width: Dim) -> El {
     boxed()
         .column()
-        .width(px(width))
+        .width(if width == Dim::Grow { Dim::Auto } else { width })
         .gradient(Some(theme::GRADIENT_GLASS))
         .bg(tok(|t| t.popover))
         .radius(radius::MD)
@@ -607,6 +608,7 @@ fn option_row(label: String, selected: Rc<dyn Fn() -> bool>, highlighted: Rc<dyn
     boxed()
         .row()
         .align(Align::Center)
+        .width(grow())
         .gap(space::S2)
         .padding_xy(space::S2, space::S1_5)
         .radius(radius::SM)
@@ -617,13 +619,13 @@ fn option_row(label: String, selected: Rc<dyn Fn() -> bool>, highlighted: Rc<dyn
         ))
 }
 
-fn field_box(width: f32, focus: crate::reactive::Signal<bool>, dis: Flag, open: Rc<dyn Fn() -> bool>, body: El) -> El {
+fn field_box(width: Dim, focus: crate::reactive::Signal<bool>, dis: Flag, open: Rc<dyn Fn() -> bool>, body: El) -> El {
     let ts = theme::theme();
     boxed()
         .row()
         .align(Align::Center)
         .height(px(36.0))
-        .width(px(width))
+        .width(width)
         .padding_xy(space::S3, 0.0)
         .gap(space::S2)
         .radius(radius::MD)
@@ -639,11 +641,11 @@ pub struct Select {
     options: Vec<SelectOption>,
     placeholder: String,
     disabled: Flag,
-    width: f32,
+    width: Dim,
 }
 
 pub fn select(value: impl Into<Model<String>>, options: Vec<SelectOption>) -> Select {
-    Select { model: value.into(), options, placeholder: "Select…".to_owned(), disabled: no(), width: 220.0 }
+    Select { model: value.into(), options, placeholder: "Select…".to_owned(), disabled: no(), width: Dim::Grow }
 }
 
 impl Select {
@@ -651,8 +653,9 @@ impl Select {
         self.placeholder = p.to_owned();
         self
     }
-    pub fn width(mut self, w: f32) -> Self {
-        self.width = w;
+    /// Width of the field and its menu: pixels (`180.0`), `pct(..)` or `grow()` (the default).
+    pub fn width(mut self, w: impl Into<Dim>) -> Self {
+        self.width = w.into();
         self
     }
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {
@@ -693,12 +696,12 @@ pub struct Combobox {
     options: Vec<ComboOption>,
     placeholder: String,
     disabled: Flag,
-    width: f32,
+    width: Dim,
     filter: fn(&ComboOption, &str) -> bool,
 }
 
 pub fn combobox(value: impl Into<Model<String>>, options: Vec<ComboOption>) -> Combobox {
-    Combobox { model: value.into(), options, placeholder: "Search…".to_owned(), disabled: no(), width: 220.0, filter: h::default_filter }
+    Combobox { model: value.into(), options, placeholder: "Search…".to_owned(), disabled: no(), width: Dim::Grow, filter: h::default_filter }
 }
 
 impl Combobox {
@@ -706,8 +709,9 @@ impl Combobox {
         self.placeholder = p.to_owned();
         self
     }
-    pub fn width(mut self, w: f32) -> Self {
-        self.width = w;
+    /// Width of the field and its menu: pixels (`180.0`), `pct(..)` or `grow()` (the default).
+    pub fn width(mut self, w: impl Into<Dim>) -> Self {
+        self.width = w.into();
         self
     }
     pub fn disabled(mut self, d: impl IntoFlag) -> Self {

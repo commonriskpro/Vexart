@@ -40,7 +40,7 @@ fn test_captured_pointer_gets_drag_events_outside_the_node_and_the_release() {
 #[test]
 fn test_scrollbar_thumb_drag_and_track_click_scroll_the_box() {
     let mut a = app(100, 100, || {
-        boxed().column().width(px(100.0)).height(px(100.0)).scroll_y().scrollbar(rgba(0xffffff80)).child(boxed().height(px(400.0)).shrink(0.0))
+        boxed().column().width(px(100.0)).height(px(100.0)).scroll_y().scrollbar(rgba(0xffffff80)).child(boxed().height(px(400.0)).shrink(0.0).stretch())
     });
     a.update();
     let sc = scene_root(&a);

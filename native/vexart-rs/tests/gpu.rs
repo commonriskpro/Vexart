@@ -16,7 +16,7 @@ fn test_small_scene_renders_boxes_radius_and_text() {
         AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
         || {
             boxed().column().width(px(200.0)).height(px(120.0)).bg(rgba(0x102030ff)).padding(10.0).gap(6.0).children((
-                boxed().height(40.0).bg(rgba(0xff0000ff)).radius(16.0),
+                boxed().height(40.0).stretch().bg(rgba(0xff0000ff)).radius(16.0),
                 text("Hello 123").size(18.0).color(rgba(0xffffffff)),
             ))
         },
@@ -104,7 +104,7 @@ fn test_backdrop_blur_mixes_what_is_behind_the_box() {
     let w = 120usize;
     let img = shot(w as u32, 60, || {
         boxed().width(px(120.0)).height(px(60.0)).child(
-            boxed().row().width(px(120.0)).height(px(60.0)).children((boxed().grow(1.0).bg(rgba(0xff0000ff)), boxed().grow(1.0).bg(rgba(0x0000ffff)))),
+            boxed().row().width(px(120.0)).height(px(60.0)).children((boxed().grow(1.0).stretch().bg(rgba(0xff0000ff)), boxed().grow(1.0).stretch().bg(rgba(0x0000ffff)))),
         ).child(boxed().absolute(30.0, 10.0).width(60.0).height(40.0).backdrop_blur(12.0))
     });
     let inside = pixel(&img, w, 56, 30);
