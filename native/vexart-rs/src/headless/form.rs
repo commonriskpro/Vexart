@@ -1,9 +1,12 @@
 //! Form state: named text fields with values, errors, touched/dirty flags, validators and submit.
-//! (The TypeScript version also has asynchronous validators; this synchronous frontend has no
-//! promise runtime, so validation here is synchronous and an application that needs a server
-//! check can `set_error` from its submit handler or a timer.)
+//!
+//! Asynchronous validators (the TypeScript `validateAsync`) return a [`Deferred`] that resolves
+//! later (a worker thread via `Deferred::spawn`, a timer, or by hand). Like the TypeScript
+//! version they run on submit, after every synchronous validator passed, all in parallel;
+//! `submitting` stays true until they and the (possibly asynchronous) submit handler finish.
 
 use crate::reactive::{batch, create_signal, Signal};
+use crate::tasks::Deferred;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -12,6 +15,9 @@ type Values = HashMap<String, String>;
 
 pub type Validator = Rc<dyn Fn(&str, &Values) -> Option<String>>;
 type FormValidator = Rc<dyn Fn(&Values) -> Values>;
+/// `(value, all values) -> eventual error`.
+pub type AsyncValidator = Rc<dyn Fn(&str, &Values) -> Deferred<Option<String>>>;
+type Submit = Rc<dyn Fn(HashMap<String, String>) -> Deferred<()>>;
 
 #[derive(Clone, Copy)]
 pub struct Field {
@@ -26,20 +32,23 @@ pub struct Form {
     fields: Rc<Vec<Field>>,
     initial: Rc<Vec<String>>,
     validators: Rc<Vec<Option<Validator>>>,
+    async_validators: Rc<Vec<Option<AsyncValidator>>>,
+    generation: Rc<std::cell::Cell<u64>>,
     form_validator: Option<FormValidator>,
-    on_submit: Rc<dyn Fn(HashMap<String, String>)>,
+    on_submit: Submit,
     validate_on_change: bool,
     pub submitting: Signal<bool>,
 }
 
 pub struct FormBuilder {
     fields: Vec<(String, String, Option<Validator>)>,
+    asyncs: Vec<(String, AsyncValidator)>,
     form_validator: Option<FormValidator>,
     validate_on_change: bool,
 }
 
 pub fn form() -> FormBuilder {
-    FormBuilder { fields: Vec::new(), form_validator: None, validate_on_change: false }
+    FormBuilder { fields: Vec::new(), asyncs: Vec::new(), form_validator: None, validate_on_change: false }
 }
 
 impl FormBuilder {
@@ -50,6 +59,13 @@ impl FormBuilder {
 
     pub fn validated(mut self, name: &str, initial: &str, v: impl Fn(&str, &HashMap<String, String>) -> Option<String> + 'static) -> Self {
         self.fields.push((name.to_owned(), initial.to_owned(), Some(Rc::new(v))));
+        self
+    }
+
+    /// An asynchronous validator for the field `name` (declared with `field` or `validated`),
+    /// run on submit after the synchronous ones pass.
+    pub fn validated_async(mut self, name: &str, v: impl Fn(&str, &HashMap<String, String>) -> Deferred<Option<String>> + 'static) -> Self {
+        self.asyncs.push((name.to_owned(), Rc::new(v)));
         self
     }
 
@@ -64,11 +80,24 @@ impl FormBuilder {
         self
     }
 
+    /// Build with a synchronous submit handler.
     pub fn build(self, on_submit: impl Fn(HashMap<String, String>) + 'static) -> Form {
+        self.build_async(move |values| {
+            on_submit(values);
+            Deferred::ready(())
+        })
+    }
+
+    /// Build with a submit handler that finishes later (`submitting` stays true until it does).
+    pub fn build_async(self, on_submit: impl Fn(HashMap<String, String>) -> Deferred<()> + 'static) -> Form {
         let fields: Vec<Field> =
             self.fields.iter().map(|(_, init, _)| Field { value: create_signal(init.clone()), error: create_signal(None), touched: create_signal(false) }).collect();
+        let names: Vec<String> = self.fields.iter().map(|f| f.0.clone()).collect();
+        let async_validators: Vec<Option<AsyncValidator>> = names.iter().map(|n| self.asyncs.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone())).collect();
         Form {
-            names: Rc::new(self.fields.iter().map(|f| f.0.clone()).collect()),
+            async_validators: Rc::new(async_validators),
+            generation: Rc::default(),
+            names: Rc::new(names),
             initial: Rc::new(self.fields.iter().map(|f| f.1.clone()).collect()),
             validators: Rc::new(self.fields.iter().map(|f| f.2.clone()).collect()),
             fields: Rc::new(fields),
@@ -150,7 +179,8 @@ impl Form {
         valid
     }
 
-    /// Touch every field, validate, and call the submit handler when everything is valid.
+    /// Touch every field, validate, and call the submit handler when everything is valid
+    /// (asynchronous validators run after the synchronous ones passed).
     pub fn submit(&self) {
         if self.submitting.get_untracked() {
             return;
@@ -160,11 +190,57 @@ impl Form {
             return;
         }
         self.submitting.set(true);
-        (self.on_submit)(self.values());
-        self.submitting.set(false);
+        let gen = self.generation.get();
+        let all = self.values();
+        let pending: Vec<(usize, Deferred<Option<String>>)> =
+            self.async_validators.iter().enumerate().filter_map(|(i, v)| v.as_ref().map(|v| (i, v(&self.fields[i].value.get_clone_untracked(), &all)))).collect();
+        let form = self.clone();
+        let remaining = Rc::new(std::cell::Cell::new(pending.len()));
+        let found = Rc::new(std::cell::RefCell::new(Vec::<(usize, String)>::new()));
+        let finish = {
+            let (form, found) = (form.clone(), found.clone());
+            move || {
+                if form.generation.get() != gen {
+                    return;
+                }
+                let errors = std::mem::take(&mut *found.borrow_mut());
+                if !errors.is_empty() {
+                    batch(|| errors.into_iter().for_each(|(i, e)| form.fields[i].error.set(Some(e))));
+                    form.submitting.set(false);
+                    return;
+                }
+                let done = (form.on_submit)(form.values());
+                let f2 = form.clone();
+                done.then(move |_| {
+                    if f2.generation.get() == gen {
+                        f2.submitting.set(false);
+                    }
+                });
+            }
+        };
+        if pending.is_empty() {
+            finish();
+            return;
+        }
+        let finish = Rc::new(finish);
+        for (i, d) in pending {
+            let (remaining, found, finish) = (remaining.clone(), found.clone(), finish.clone());
+            d.then(move |res| {
+                if let Some(e) = res {
+                    found.borrow_mut().push((i, e.clone()));
+                }
+                remaining.set(remaining.get() - 1);
+                if remaining.get() == 0 {
+                    finish();
+                }
+            });
+        }
     }
 
     pub fn reset(&self) {
+        // Results of validations and submits still in flight are dropped.
+        self.generation.set(self.generation.get() + 1);
+        self.submitting.set(false);
         batch(|| {
             for (i, f) in self.fields.iter().enumerate() {
                 f.value.set(self.initial[i].clone());

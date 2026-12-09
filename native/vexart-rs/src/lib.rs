@@ -29,6 +29,7 @@
 pub mod app;
 #[cfg(feature = "count-alloc")]
 pub mod alloc_count;
+pub mod data;
 pub mod dynamic;
 pub mod events;
 pub mod host;
@@ -42,6 +43,7 @@ pub mod portal;
 pub mod reactive;
 pub mod runtime;
 pub mod style;
+pub mod tasks;
 pub mod sys;
 pub mod term;
 pub mod timers;

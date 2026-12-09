@@ -90,3 +90,8 @@ required-features = ["styled", "framework"]
 name = "editor_mouse"
 path = "tests/editor_mouse.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "tasks_data"
+path = "tests/tasks_data.rs"
+required-features = ["headless"]

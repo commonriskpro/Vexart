@@ -48,9 +48,10 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: winch, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: app.media_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: crate::tasks::wake_fd(), events: libc::POLLIN, revents: 0 },
         ];
         // A negative fd is ignored by poll(2), so unused slots cost nothing.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) };
         if n < 0 {
             // EINTR (a signal): just loop.
             continue;
@@ -78,6 +79,10 @@ pub fn run(app: &mut App, opts: TermOptions) -> Result<()> {
                     break;
                 }
             }
+        }
+        if fds[3].revents & libc::POLLIN != 0 {
+            // Finished background tasks deliver their results inside the reactive root.
+            app.in_root(crate::tasks::run_ready);
         }
         if timers::next_deadline(Instant::now()).is_some_and(|d| d.is_zero()) {
             app.in_root(|| timers::run_due(Instant::now()));
