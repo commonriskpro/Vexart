@@ -53,8 +53,8 @@ fn test_portal_content_is_hit_above_the_scene_and_leaves_with_its_placeholder() 
     assert_eq!(pressed.get(), 1, "the overlay content is above the scene");
     let holder = a.tree().children(scene_root(&a)).last().unwrap();
     let overlay = a.tree().children(a.tree().root().unwrap()).last().unwrap();
-    assert_eq!(a.tree().children(overlay).count(), 2, "spacer and content");
+    assert_eq!(a.tree().children(overlay).count(), 1, "content");
     a.tree_mut().remove(holder);
     a.update();
-    assert_eq!(a.tree().children(overlay).count(), 1, "content removed with its placeholder");
+    assert_eq!(a.tree().children(overlay).count(), 0, "content removed with its placeholder");
 }

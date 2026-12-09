@@ -582,11 +582,6 @@ impl Tree {
                 ..Style::default()
             });
             self.overlay = id.idx;
-            // A permanent in-flow child: the layout engine lays out a childless box as a leaf and
-            // then keeps the list of absolute boxes it recorded earlier, which would go stale
-            // (dangling) when the last portal closes.
-            let spacer = self.create_box(Style { width: Dim::Px(0.0), height: Dim::Px(0.0), ..Style::default() });
-            self.append(id, spacer);
         }
         let id = self.id_of(self.overlay);
         if self.nodes[self.overlay as usize].parent == NONE && self.root != NONE {
@@ -645,6 +640,14 @@ impl Tree {
             self.nodes[pidx].children.retain(|&c| c != id.idx);
             let (pt, ct) = (self.nodes[pidx].taffy, self.nodes[id.idx as usize].taffy);
             let _ = self.taffy.remove_child(pt, ct);
+            // taffy keeps, per container, the list of its absolute children from the last layout and
+            // refreshes it only when the container runs the flex algorithm. A container that has just
+            // lost its last child, or that is hidden, never does, so the list would keep naming a
+            // removed node and the final rounding pass would read it. Start such a container's
+            // layout state afresh so no dangling entry can survive.
+            if self.taffy.hoisted_children(pt).is_ok_and(|h| h.contains(&ct)) {
+                self.renew_layout_node(parent);
+            }
             self.mark(parent, DIRTY_LAYOUT | DIRTY_PAINT);
         }
         let mut stack = std::mem::take(&mut self.stack);
@@ -682,6 +685,26 @@ impl Tree {
         for content in orphans {
             self.remove(content);
         }
+    }
+
+    /// Replace the taffy node of `idx` by an equivalent fresh one (same style, context, parent slot
+    /// and children), dropping everything taffy remembered about the old node.
+    fn renew_layout_node(&mut self, idx: u32) {
+        let old = self.nodes[idx as usize].taffy;
+        let style = self.taffy.style(old).expect("taffy style").clone();
+        let kids = self.taffy.children(old).expect("taffy children");
+        let new = self.taffy.new_leaf_with_context(style, idx).expect("taffy leaf");
+        let parent = self.nodes[idx as usize].parent;
+        if parent != NONE {
+            let pt = self.nodes[parent as usize].taffy;
+            let at = self.taffy.children(pt).expect("taffy children").iter().position(|c| *c == old);
+            if let Some(at) = at {
+                self.taffy.replace_child_at_index(pt, at, new).expect("taffy replace");
+            }
+        }
+        let _ = self.taffy.remove(old);
+        self.taffy.set_children(new, &kids).expect("taffy set_children");
+        self.nodes[idx as usize].taffy = new;
     }
 
     pub(crate) fn mark(&mut self, idx: u32, bits: u8) {

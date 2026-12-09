@@ -65,9 +65,9 @@ fn test_tooltip_appears_after_the_hover_delay_and_leaves_with_the_pointer() {
     std::thread::sleep(Duration::from_millis(450));
     a.in_root(|| timers::run_due(Instant::now()));
     a.update();
-    assert_eq!(count(&a), 2, "spacer + tooltip");
+    assert_eq!(count(&a), 1, "tooltip");
     a.feed(&common::sgr(35, 200, 80, true));
     a.update();
-    assert_eq!(count(&a), 1, "tooltip gone, overlay stays");
+    assert_eq!(count(&a), 0, "tooltip gone, overlay stays");
     assert_eq!(timers::timer_count(), 0);
 }
