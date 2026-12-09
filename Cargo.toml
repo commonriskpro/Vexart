@@ -2,11 +2,8 @@
 resolver = "2"
 members = [
   "native/vexart-core", # the engine (rlib)
-  "native/libvexart",   # the C ABI over it (cdylib -> libvexart.{dylib,so})
   "native/vexart-rs",   # pure-Rust frontend (retained tree, taffy, signals) over vexart-core
 ]
-# wgpu-canvas-bridge deleted in Phase 2b Slice 2 (bridge-deletion task 2.3).
-# All compositing now routes through libvexart vexart_composite_* FFI.
 
 [workspace.package]
 edition = "2021"
@@ -14,10 +11,10 @@ rust-version = "1.95.0"
 license-file = "LICENSE"                # dual-license: see LICENSE (DEC-003; the PRD was removed, `git show 7689ee5^:docs/PRD.md`)
 authors = ["Vexart Founder"]
 repository = "https://github.com/commonriskpro/Vexart"
-publish = false                          # native crates ship through npm platform packages
+publish = false                          # not published to crates.io (owner decision)
 
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "deny"          # forces explicit unsafe blocks in unsafe fns — FFI safety
+unsafe_op_in_unsafe_fn = "deny"          # forces explicit unsafe blocks in unsafe fns
 
 [profile.release]
 lto = "fat"         # single-binary; LTO is cheap on one crate and gives the most savings
