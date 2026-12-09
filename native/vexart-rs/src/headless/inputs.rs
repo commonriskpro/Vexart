@@ -362,6 +362,9 @@ impl View {
 
 const CARET_MARGIN: f32 = 12.0;
 
+/// Half period of the caret blink (the usual terminal / GUI default).
+pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
 /// The editor behind `input` and `textarea`: caret, selection (Shift+movement), word movement,
 /// kill-line, undo/redo, copy/cut (OSC 52) and paste. `render` receives the editor content
 /// (the line rows) and wraps it in the field's box; the returned element is the focus stop.
@@ -381,11 +384,36 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
             View::of(&doc)
         })
     };
+    // The caret blinks while the field has focus: a timer exists only then (an unfocused field
+    // costs nothing), and any key or click shows the caret and restarts the cycle.
+    let blink = create_signal(true);
+    let blink_timer: Rc<Cell<Option<crate::timers::TimerId>>> = Rc::new(Cell::new(None));
+    let restart_blink = {
+        let timer = blink_timer.clone();
+        move |on: bool| {
+            if let Some(t) = timer.take() {
+                crate::timers::clear_timer(t);
+            }
+            blink.set(true);
+            if on {
+                timer.set(Some(crate::timers::set_interval(CARET_BLINK, move || blink.set(!blink.get_untracked()))));
+            }
+        }
+    };
+    {
+        let timer = blink_timer.clone();
+        crate::reactive::on_cleanup(move || {
+            if let Some(t) = timer.take() {
+                crate::timers::clear_timer(t);
+            }
+        });
+    }
+    let rows_by_line: Rc<RefCell<Vec<Option<NodeId>>>> = Rc::default();
     let caret_a: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
     let caret_b: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
     let caret_h = (theme.size * 1.2).ceil().max(1.0);
     let line_row = {
-        let (theme, ca, cb) = (theme.clone(), caret_a.clone(), caret_b.clone());
+        let (theme, ca, cb, by_line) = (theme.clone(), caret_a.clone(), caret_b.clone(), rows_by_line.clone());
         move |i: usize| -> El {
             let caret = |cell: Rc<Cell<Option<NodeId>>>, show: fn(&View, usize) -> bool, theme: &EditorTheme| {
                 let c = theme.caret.clone();
@@ -394,11 +422,18 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
                     .width(move || px(if ix.focus.get() && view.with(|v| show(v, i)) { 1.5 } else { 0.0 }))
                     .height(px(caret_h))
                     .shrink(0.0)
-                    .bg(move || if ix.focus.get() && view.with(|v| show(v, i)) { c() } else { Color::TRANSPARENT })
+                    .bg(move || if ix.focus.get() && blink.get() && view.with(|v| show(v, i)) { c() } else { Color::TRANSPARENT })
                     .on_mount(move |id| cell.set(Some(id)))
             };
             let sel = theme.selection.clone();
-            boxed().row().align(Align::Center).shrink(0.0).children((
+            let by_line = by_line.clone();
+            boxed().row().align(Align::Center).shrink(0.0).on_mount(move |id| {
+                let mut rows = by_line.borrow_mut();
+                if rows.len() <= i {
+                    rows.resize(i + 1, None);
+                }
+                rows[i] = Some(id);
+            }).children((
                 text(move || view.with(|v| v.parts(i).0)).size(theme.size).color(wrap(&theme.text)).nowrap(true),
                 caret(ca.clone(), View::caret_before_sel, &theme),
                 boxed()
@@ -469,13 +504,56 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
     let (paste_dis, paste_apply, paste_snap, paste_push) = (disabled.clone(), apply.clone(), snapshot.clone(), push_history.clone());
     let (key_apply, key_snap, key_push) = (apply, snapshot, push_history);
     let (ra, rb) = (caret_a, caret_b);
+    let (key_blink, focus_blink, blur_blink) = (restart_blink.clone(), restart_blink.clone(), restart_blink.clone());
+    // Mouse: press places the caret (and anchors a selection), dragging extends it.
+    let at = {
+        let (rows, value) = (rows_by_line, value.clone());
+        move |e: &mut crate::events::Event, x: f32, y: f32| -> Option<usize> {
+            let ids: Vec<NodeId> = rows.borrow().iter().flatten().copied().collect();
+            let mut line = None;
+            for (n, id) in ids.iter().enumerate() {
+                let r = e.node_rect(*id)?;
+                line = Some(n);
+                if y < r[1] + r[3] {
+                    break;
+                }
+            }
+            let line = line?;
+            let col = e.char_index(ids[line], x)?;
+            Some(Doc::new(&value.get_untracked_text()).index_of(line, col))
+        }
+    };
+    let (down_at, drag_at, down_dis, down_blink) = (at.clone(), at, disabled.clone(), restart_blink);
     ix.attach(render(ctx, content))
         .focusable()
+        .on_focus(move |_| focus_blink(true))
+        .on_blur(move |_| blur_blink(false))
+        .on_mouse_down(move |e| {
+            let EventKind::MouseDown { x, y, button: Button::Left } = e.kind else { return };
+            if down_dis() {
+                return;
+            }
+            if let Some(i) = down_at(e, x, y) {
+                batch(|| {
+                    cursor.set(i);
+                    anchor.set(Some(i));
+                });
+                down_blink(ix.focus.get_untracked());
+                e.capture_pointer();
+            }
+        })
+        .on_drag(move |e| {
+            let EventKind::Drag { x, y } = e.kind else { return };
+            if let Some(i) = drag_at(e, x, y) {
+                cursor.set(i);
+            }
+        })
         .on_key(move |e| {
             let EventKind::Key(k) = e.kind else { return };
             if key_dis() {
                 return;
             }
+            key_blink(true);
             if let (Key::Enter, Some(f)) = (k.key, on_submit.as_ref()) {
                 if !multiline || k.mods.ctrl {
                     f(key_value.get_untracked_text());

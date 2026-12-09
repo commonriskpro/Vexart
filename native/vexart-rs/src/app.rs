@@ -773,6 +773,22 @@ pub fn measure_text(
     taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
 }
 
+/// The layout and text queries handlers get through `Event` (see `events::Probe`).
+pub(crate) struct TreeProbe<'t, 'c> {
+    pub(crate) tree: &'t Tree,
+    pub(crate) core: &'c mut Context,
+}
+
+impl crate::events::Probe for TreeProbe<'_, '_> {
+    fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        self.tree.abs_rect(node)
+    }
+    fn char_index(&mut self, row: NodeId, x: f32) -> Option<usize> {
+        let core = &mut *self.core;
+        self.tree.char_index_in(row, x, &mut |node, families, text, wrap| text_extent(core, node, families, text, wrap))
+    }
+}
+
 /// `(width, height)` of `text` in the node's font: on one line when `wrap` is `None`, else
 /// wrapped at `wrap` pixels.
 fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str, wrap: Option<f32>) -> (f32, f32) {

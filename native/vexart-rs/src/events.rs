@@ -108,6 +108,16 @@ pub enum EventKind<'a> {
     Blur,
 }
 
+/// Layout and text queries a handler may make while it runs (the tree is not otherwise
+/// reachable from handlers): the rectangle of a node and the character index under a pointer x.
+pub trait Probe {
+    /// The node's rectangle in frame pixels (`[x, y, w, h]`).
+    fn rect(&self, node: NodeId) -> Option<[f32; 4]>;
+    /// Character index (into the concatenated text of the node's text descendants) nearest to
+    /// the frame x position `x`: the caret index a click at `x` means for a row of text.
+    fn char_index(&mut self, row: NodeId, x: f32) -> Option<usize>;
+}
+
 /// What a handler receives. `target` is the node the event started at, `current` the node
 /// whose handler is running.
 pub struct Event<'a> {
@@ -120,17 +130,29 @@ pub struct Event<'a> {
     pub(crate) reveal: Option<(NodeId, f32)>,
     pub(crate) capture: Option<NodeId>,
     pub(crate) rect: [f32; 4],
+    pub(crate) probe: Option<&'a mut dyn Probe>,
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn new(kind: EventKind<'a>, target: NodeId) -> Self {
-        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None, rect: [0.0; 4] }
+        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None, rect: [0.0; 4], probe: None }
     }
 
     /// The current node's rectangle in frame pixels (`[x, y, w, h]`, scroll and transforms of
     /// its ancestors applied): what a slider needs to map a pointer position to a value.
     pub fn rect(&self) -> [f32; 4] {
         self.rect
+    }
+
+    /// The rectangle of any live node in frame pixels, as of the last layout.
+    pub fn node_rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        self.probe.as_deref().and_then(|p| p.rect(node))
+    }
+
+    /// The character index nearest to frame x `x` along the text descendants of `row` (see
+    /// [`Probe::char_index`]).
+    pub fn char_index(&mut self, row: NodeId, x: f32) -> Option<usize> {
+        self.probe.as_deref_mut().and_then(|p| p.char_index(row, x))
     }
 
     /// Do not run the handlers of the ancestors.

@@ -85,3 +85,8 @@ required-features = ["framework"]
 name = "example_app"
 path = "tests/example_app.rs"
 required-features = ["styled", "framework"]
+
+[[test]]
+name = "editor_mouse"
+path = "tests/editor_mouse.rs"
+required-features = ["styled"]

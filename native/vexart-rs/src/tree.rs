@@ -1198,6 +1198,58 @@ impl Tree {
         if r[0] > r[2] { [0.0; 4] } else { r }
     }
 
+    /// Character index along the single-line text descendants of `row` nearest to frame x `x`
+    /// (see `events::Probe::char_index`): finds the text node under `x`, then the prefix whose
+    /// measured width is closest.
+    pub fn char_index_in(&self, row: NodeId, x: f32, measure: &mut TextMeasure) -> Option<usize> {
+        let mut texts = Vec::new();
+        let mut stack = vec![row];
+        while let Some(id) = stack.pop() {
+            let n = self.node(id)?;
+            if !n.text.is_empty() && !n.style.hidden {
+                texts.push(id);
+            }
+            let kids: Vec<NodeId> = self.children(id).collect();
+            stack.extend(kids.into_iter().rev());
+        }
+        let mut offset = 0usize;
+        for (k, &id) in texts.iter().enumerate() {
+            let r = self.abs_rect(id)?;
+            let node = self.node(id)?;
+            let n = node.text.chars().count();
+            let last = k + 1 == texts.len();
+            if x > r[0] + r[2] && !last {
+                offset += n;
+                continue;
+            }
+            if x <= r[0] {
+                return Some(offset);
+            }
+            let dx = x - r[0];
+            // Smallest prefix whose width reaches dx, then the nearer of it and its predecessor.
+            let ends: Vec<usize> = node.text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(node.text.len())).collect();
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let w = measure(node, &self.families, &node.text[..ends[mid]], None).0;
+                if w >= dx {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            // `lo` is the 0-based char whose end reaches dx (n when none): the caret goes to its
+            // start or its end, whichever is nearer.
+            if lo >= n {
+                return Some(offset + n);
+            }
+            let end_w = measure(node, &self.families, &node.text[..ends[lo]], None).0;
+            let start_w = if lo == 0 { 0.0 } else { measure(node, &self.families, &node.text[..ends[lo - 1]], None).0 };
+            return Some(offset + if dx - start_w < end_w - dx { lo } else { lo + 1 });
+        }
+        Some(offset)
+    }
+
     /// Recompute the truncated text of every `ellipsis` / `max_lines` text node whose width
     /// changed (after a layout pass). `measure(node, families, text, wrap)` is the `(width,
     /// height)` of `text` in the node's font on one line (`wrap` `None`) or wrapped at `wrap`.

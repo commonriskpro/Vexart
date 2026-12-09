@@ -174,6 +174,8 @@ impl App {
     fn fire(&mut self, start: NodeId, class: Class, kind: EventKind<'_>, bubble: bool) -> Outcome {
         let mut ev = Event::new(kind, start);
         let tree = &self.tree;
+        let mut probe = crate::app::TreeProbe { tree, core: &mut self.core };
+        ev.probe = Some(&mut probe);
         let mut run = || {
             let mut cur = Some(start);
             while let Some(id) = cur {
