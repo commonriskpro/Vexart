@@ -17,9 +17,30 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// How a floating panel behaves while it is open (see [`menu_layer_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerOpts {
+    /// A press outside the panel closes it (default `true`).
+    pub close_on_outside: bool,
+    /// Escape closes it when it is the top overlay (default `true`; see [`crate::overlay`]).
+    pub close_on_escape: bool,
+    /// Keyboard focus is confined to the panel while it is open: Tab cycles inside, focus moves
+    /// to its first focusable node on open and returns to what had it on close (default `false`:
+    /// focus stays on the trigger, as a menu with a virtual highlight needs).
+    pub trap_focus: bool,
+}
+
+impl Default for LayerOpts {
+    fn default() -> Self {
+        LayerOpts { close_on_outside: true, close_on_escape: true, trap_focus: false }
+    }
+}
+
 /// A floating panel anchored to `anchor`, shown while `open()`: `content()` is built when it
 /// opens and positioned with `placement`/`align` (flipping near the frame edge). A transparent
-/// full-frame layer behind it calls `close` when clicked, so an outside click dismisses.
+/// full-frame layer behind it calls `close` when clicked, so an outside click dismisses; Escape
+/// closes it while it is the top overlay. Equivalent to [`menu_layer_with`] with the default
+/// [`LayerOpts`].
 pub fn menu_layer(
     anchor: Anchor,
     placement: Placement,
@@ -29,18 +50,52 @@ pub fn menu_layer(
     close: impl Fn() + 'static,
     content: impl Fn() -> El + 'static,
 ) -> El {
+    menu_layer_with(anchor, placement, align, gap, LayerOpts::default(), open, close, content)
+}
+
+/// [`menu_layer`] with explicit [`LayerOpts`]. The panel is on the overlay stack while open, and
+/// when it closes focus goes back to the anchor if the focused node was inside the panel.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_layer_with(
+    anchor: Anchor,
+    placement: Placement,
+    align: Alignment,
+    gap: f32,
+    opts: LayerOpts,
+    open: impl Fn() -> bool + 'static,
+    close: impl Fn() + 'static,
+    content: impl Fn() -> El + 'static,
+) -> El {
     let close = Rc::new(close);
+    let trigger = match &anchor {
+        Anchor::Ref(cell) => Some(cell.clone()),
+        _ => None,
+    };
     // Absolute: the region only holds two portal placeholders and must not take a flex gap (or
     // widen the trigger button it is a child of) while the menu is open.
     show(open, move || {
-        let close = close.clone();
+        let (close, close_bd) = (close.clone(), close.clone());
+        crate::overlay::register(opts.close_on_escape, move || close());
+        let panel: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+        let (pm, pf) = (panel.clone(), panel);
+        if opts.trap_focus {
+            push_focus(FocusOp::Scope(pf));
+            crate::reactive::on_cleanup(|| push_focus(FocusOp::Release));
+        }
+        if let Some(t) = trigger.clone() {
+            crate::reactive::on_cleanup(move || push_focus(FocusOp::RestoreIfLost(t)));
+        }
         boxed().children((
             boxed()
                 .width(pct(100.0))
                 .height(pct(100.0))
-                .on_press(move |_| close())
+                .on_press(move |_| {
+                    if opts.close_on_outside {
+                        close_bd()
+                    }
+                })
                 .portal(Anchor::Point(0.0, 0.0), Placement::Below, Alignment::Start, 0.0),
-            content().portal(anchor.clone(), placement, align, gap),
+            content().on_mount(move |id| pm.set(Some(id))).portal(anchor.clone(), placement, align, gap),
         ))
     })
     .absolute(0.0, 0.0)
@@ -84,6 +139,7 @@ pub fn dialog(open: impl Into<Model<bool>>, opts: DialogOpts, content: impl Fn()
     show(rd, move || {
         let (bd, content, cell, close_bd, close_esc) = (opts.backdrop.clone(), content.clone(), cell_for_build.clone(), close_bd.clone(), close_esc.clone());
         let (on_bd, on_esc, blur) = (opts.close_on_backdrop, opts.close_on_escape, opts.blur);
+        crate::overlay::register(on_esc, move || close_esc.set(false));
         let layer = boxed()
             .width(pct(100.0))
             .height(pct(100.0))
@@ -94,14 +150,6 @@ pub fn dialog(open: impl Into<Model<bool>>, opts: DialogOpts, content: impl Fn()
             .on_press(move |_| {
                 if on_bd {
                     close_bd.set(false);
-                }
-            })
-            .on_key(move |e| {
-                if let EventKind::Key(k) = e.kind {
-                    if k.key == Key::Escape && on_esc {
-                        close_esc.set(false);
-                        e.stop_propagation();
-                    }
                 }
             })
             .child(content().on_press(|e| e.stop_propagation()));
@@ -123,12 +171,29 @@ pub struct PopoverCtx {
 }
 
 /// A trigger with a floating panel: `render_trigger` draws the trigger (call `ctx.toggle` from its
-/// press), `content` the panel, placed against the trigger. Outside clicks and Escape close it.
+/// press), `content` the panel, placed against the trigger. A press outside and Escape (while it
+/// is the top overlay) close it; focus stays on the trigger. See [`popover_with`] for a focus
+/// trap and to turn the dismissals off.
 pub fn popover(
     open: impl Into<Model<bool>>,
     placement: Placement,
     align: Alignment,
     gap: f32,
+    render_trigger: impl FnOnce(PopoverCtx) -> El,
+    content: impl Fn() -> El + 'static,
+) -> El {
+    popover_with(open, placement, align, gap, LayerOpts::default(), render_trigger, content)
+}
+
+/// [`popover`] with explicit [`LayerOpts`]: `trap_focus` confines Tab to the panel (focus moves
+/// into it on open and returns to the trigger on close), `close_on_outside` and
+/// `close_on_escape` switch the dismissals off for a panel that must be closed explicitly.
+pub fn popover_with(
+    open: impl Into<Model<bool>>,
+    placement: Placement,
+    align: Alignment,
+    gap: f32,
+    opts: LayerOpts,
     render_trigger: impl FnOnce(PopoverCtx) -> El,
     content: impl Fn() -> El + 'static,
 ) -> El {
@@ -143,7 +208,7 @@ pub fn popover(
     let a = anchor.clone();
     let trigger = render_trigger(ctx).on_mount(move |id| a.set(Some(id)));
     let wrap = boxed().child(trigger);
-    wrap.child(menu_layer(Anchor::Ref(anchor), placement, align, gap, open.reader(), move || c2.set(false), content))
+    wrap.child(menu_layer_with(Anchor::Ref(anchor), placement, align, gap, opts, open.reader(), move || c2.set(false), content))
 }
 
 // ---- tooltip ----
@@ -177,7 +242,11 @@ pub fn tooltip(trigger: El, delay: Duration, placement: Placement, gap: f32, con
             visible.set(false);
         })
         .on_mount(move |id| mc.set(Some(id)))
-        .child(show(move || visible.get(), move || content().passthrough(true).portal(Anchor::Ref(tc.clone()), placement, Alignment::Center, gap)))
+        .child(show(move || visible.get(), move || {
+            // Escape dismisses a shown tooltip first, like any top overlay.
+            crate::overlay::register(true, move || visible.set(false));
+            content().passthrough(true).portal(Anchor::Ref(tc.clone()), placement, Alignment::Center, gap)
+        }))
 }
 
 // ---- dropdown menu ----
@@ -323,10 +392,6 @@ pub fn dropdown_menu(
             }
             let is_open = open.get_untracked();
             match k.key {
-                Key::Escape if is_open => {
-                    open.set(false);
-                    e.stop_propagation();
-                }
                 Key::Down if !is_open => {
                     batch(|| {
                         hi.set(fo2());

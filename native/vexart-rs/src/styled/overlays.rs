@@ -150,11 +150,12 @@ pub struct Popover {
     content: Rc<dyn Fn() -> El>,
     placement: Placement,
     width: Option<f32>,
+    opts: h::LayerOpts,
 }
 
 /// A trigger (pressing it toggles the popover) with a floating panel.
 pub fn popover(open: impl Into<Model<bool>>, trigger: impl Into<El>, content: impl Fn() -> El + 'static) -> Popover {
-    Popover { open: open.into(), trigger: trigger.into(), content: Rc::new(content), placement: Placement::Below, width: None }
+    Popover { open: open.into(), trigger: trigger.into(), content: Rc::new(content), placement: Placement::Below, width: None, opts: h::LayerOpts::default() }
 }
 
 impl Popover {
@@ -168,15 +169,32 @@ impl Popover {
         self.width = Some(w);
         self
     }
+    /// Confine keyboard focus to the panel while it is open (a form in a popover): focus moves
+    /// into it, Tab cycles inside it and focus returns to the trigger on close.
+    pub fn trap_focus(mut self) -> Self {
+        self.opts.trap_focus = true;
+        self
+    }
+    /// Whether a press outside the panel closes it (default `true`).
+    pub fn close_on_outside(mut self, on: bool) -> Self {
+        self.opts.close_on_outside = on;
+        self
+    }
+    /// Whether Escape closes the panel while it is the top overlay (default `true`).
+    pub fn close_on_escape(mut self, on: bool) -> Self {
+        self.opts.close_on_escape = on;
+        self
+    }
 
     /// Builds the element tree.
     pub fn build(self) -> El {
-        let Popover { open, trigger, content, placement, width } = self;
-        h::popover(
+        let Popover { open, trigger, content, placement, width, opts } = self;
+        h::popover_with(
             open,
             placement,
             Alignment::Start,
             4.0,
+            opts,
             move |ctx| {
                 let toggle = ctx.toggle.clone();
                 trigger.on_press(move |_| toggle())

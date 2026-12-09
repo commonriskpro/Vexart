@@ -35,6 +35,9 @@ pub enum FocusOp {
     Focus(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
     /// Focus the first focusable node inside the node (or clear focus when it has none).
     FirstIn(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Focus the node when focus is lost (nothing focused, or the focused node was removed with
+    /// an overlay): where a closed menu or popover hands focus back to its trigger.
+    RestoreIfLost(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
     /// Clear keyboard focus.
     Clear,
     /// Scroll the node to an absolute offset.

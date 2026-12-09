@@ -90,6 +90,7 @@ const SCROLLBAR_GRAB: f32 = SCROLLBAR_THICK + 2.0 * SCROLLBAR_INSET + 3.0;
 
 struct Outcome {
     prevented: bool,
+    stopped: bool,
     capture: Option<NodeId>,
     release: bool,
     focus: Option<NodeId>,
@@ -214,7 +215,7 @@ impl App {
             Some(root) => root.run_in(&mut run),
             None => run(),
         }
-        Outcome { prevented: ev.prevented, capture: ev.capture, release: ev.release, focus: ev.focus_request, reveal: ev.reveal }
+        Outcome { prevented: ev.prevented, stopped: ev.stopped, capture: ev.capture, release: ev.release, focus: ev.focus_request, reveal: ev.reveal }
     }
 
     fn apply_focus_request(&mut self, out: Outcome) {
@@ -283,6 +284,11 @@ impl App {
         }
     }
 
+    /// Nothing has keyboard focus, or the focused node was removed.
+    pub(crate) fn ix_focus_lost(&self) -> bool {
+        self.ix.focus.is_none_or(|f| self.tree.node(f).is_none())
+    }
+
     /// The root of the innermost focus scope.
     pub fn focus_scope(&self) -> Option<NodeId> {
         self.ix.scopes.last().map(|s| s.root).filter(|&r| self.tree.node(r).is_some())
@@ -314,13 +320,23 @@ impl App {
     fn key(&mut self, ke: KeyEvent) {
         let Some(target) = self.key_target() else { return };
         let out = self.fire(target, Class::Key, EventKind::Key(ke), true);
-        let prevented = out.prevented;
+        let (prevented, stopped) = (out.prevented, out.stopped);
         self.apply_focus_request(out);
-        let out = Outcome { prevented, capture: None, release: false, focus: None, reveal: None };
-        if out.prevented {
+        if prevented {
             return;
         }
         let plain = !ke.mods.ctrl && !ke.mods.alt && !ke.mods.meta;
+        // Escape belongs to the top overlay (see `overlay`); with none open it blurs.
+        if ke.key == Key::Escape && plain {
+            // A handler that stopped the key already acted on it (a menu closing itself).
+            if stopped {
+                return;
+            }
+            if let Some(close) = crate::overlay::escape() {
+                self.in_root(|| close());
+                return;
+            }
+        }
         match ke.key {
             Key::Tab if plain => self.move_focus(ke.mods.shift),
             Key::Enter | Key::Char(' ') if plain => {

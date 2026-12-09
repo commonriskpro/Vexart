@@ -358,6 +358,12 @@ impl App {
                             self.set_focus(Some(id));
                         }
                     }
+                    crate::reactive::FocusOp::RestoreIfLost(c) => {
+                        let lost = self.ix_focus_lost();
+                        if let Some(id) = c.get().filter(|&n| lost && self.tree.node(n).is_some()) {
+                            self.set_focus(Some(id));
+                        }
+                    }
                     crate::reactive::FocusOp::Clear => self.set_focus(None),
                     crate::reactive::FocusOp::ScrollTo(c, to) => {
                         if let Some(id) = c.get() {
