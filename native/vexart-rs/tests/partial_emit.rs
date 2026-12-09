@@ -477,3 +477,224 @@ fn test_partial_frames_send_patches_and_unchanged_frames_send_nothing() {
     assert!(!patch.windows(4).any(|w| w == b"a=T,"), "and not as a whole frame");
     assert!(patch.len() < whole.len() / 2, "the patch ({} bytes) is smaller than the whole frame ({} bytes)", patch.len(), whole.len());
 }
+
+// ---- the capability probe ------------------------------------------------------------------------
+
+/// Run two frames behind the probe (no `force`): the second after a change, with the terminal's
+/// `answer` fed in between (`None`: the terminal never answers). Returns what the first frame wrote,
+/// and what the second wrote.
+fn probe_flow(answer: Option<&'static str>) -> (Vec<u8>, Vec<u8>) {
+    use vexart_rs::{boxed, px, rgba, text};
+    fresh(move || {
+        let capture = Capture::default();
+        let signal = std::cell::RefCell::new(None);
+        let mut app = App::new(
+            AppConfig {
+                width: 320,
+                height: 240,
+                transport: TransportMode::Direct,
+                presentation: Presentation::Writer(Box::new(capture.clone())),
+                partial_emit: Some(PartialEmit::default()),
+                ..AppConfig::default()
+            },
+            || {
+                let n = create_signal(0u32);
+                *signal.borrow_mut() = Some(n);
+                boxed()
+                    .column()
+                    .width(px(320.0))
+                    .height(px(240.0))
+                    .bg(rgba(0x101820ff))
+                    .padding(8.0)
+                    .child(text(move || format!("count {}", n.get())).size(16.0).color(rgba(0xffffffff)))
+            },
+        )
+        .expect("adapter");
+        let n = signal.borrow().expect("signal");
+        let taken = |c: &Capture| std::mem::take(&mut *c.0.lock().unwrap());
+        app.frame().unwrap();
+        let first = taken(&capture);
+        if let Some(status) = answer {
+            // The terminal answers the probe image (the id the engine uses for it).
+            let id = 0x5000_0000u32 + (std::process::id() % 0x0fff_ffff);
+            app.feed(format!("\x1b_Gi={id}{status}\x1b\\").as_bytes());
+        }
+        taken(&capture);
+        app.in_root(|| n.set(1));
+        app.frame().unwrap();
+        (first, taken(&capture))
+    })
+}
+
+fn has(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn test_probe_unanswered_keeps_frames_whole() {
+    let (first, second) = probe_flow(None);
+    assert!(has(&first, b"a=f") && has(&first, b"r=1"), "the first emission carries the probe");
+    assert!(has(&second, b"a=T,"), "no answer: the change goes out as a whole frame");
+    assert!(!has(&second, b"a=f,"), "and not as a patch");
+}
+
+#[test]
+fn test_probe_ok_reply_arms_patches() {
+    let (_, second) = probe_flow(Some(";OK"));
+    assert!(has(&second, b"a=f,"), "the reply reached the engine through App::feed: the change is a patch");
+    assert!(!has(&second, b"a=T,"), "not a whole frame");
+}
+
+#[test]
+fn test_probe_error_reply_keeps_frames_whole() {
+    let (_, second) = probe_flow(Some(";EINVAL: no"));
+    assert!(has(&second, b"a=T,"), "the terminal refused: whole frames");
+    assert!(!has(&second, b"a=f,"));
+}
+
+// ---- scenarios the dashboard scenes do not reach --------------------------------------------------
+
+/// Run `script` on a full and on a partial app of the same scene and compare after every step.
+/// Returns the partial run for the caller's own assertions.
+fn differential(name: &str, (w, h): (u32, u32), scene: impl Fn() -> vexart_rs::El + Send + Clone + 'static, script: fn(&mut App, &mut Run)) -> Run {
+    let go = move |partial: bool| {
+        let scene = scene.clone();
+        fresh(move || {
+            let mut app = App::new(config(w, h, partial), scene).expect("adapter");
+            let mut run = Run::default();
+            run.step(&mut app);
+            script(&mut app, &mut run);
+            run
+        })
+    };
+    let full = go(false);
+    let part = go(true);
+    assert_same(name, w, &full, &part);
+    part
+}
+
+fn kinds(run: &Run, k: Recomposed) -> usize {
+    run.kinds.iter().filter(|&&x| x == Some(k)).count()
+}
+
+#[test]
+fn test_async_image_decode_completing_repaints_its_box() {
+    use vexart_rs::style::*;
+    use vexart_rs::{boxed, image, px, rgba};
+    // Left half red, right half blue.
+    let path = format!("{}/partial-image.png", env!("CARGO_TARGET_TMPDIR"));
+    let mut img = ::image::RgbaImage::new(48, 32);
+    for (x, _, p) in img.enumerate_pixels_mut() {
+        *p = if x < 24 { ::image::Rgba([255, 0, 0, 255]) } else { ::image::Rgba([0, 0, 255, 255]) };
+    }
+    img.save(&path).expect("write png");
+    let part = differential(
+        "async-image",
+        (200, 120),
+        move || {
+            let path = path.clone();
+            boxed().row().width(px(200.0)).height(px(120.0)).bg(rgba(0x101820ff)).padding(10.0).child(image(path).width(px(48.0)).height(px(32.0)).align_self(Align::Start))
+        },
+        |app, run| {
+            // The decode lands between two frames, and the image replaces nothing visible before
+            // it: only the footprint's handle changes.
+            assert!(app.wait_media(5000), "decode finished");
+            run.step(app);
+            run.step(app);
+        },
+    );
+    assert!(kinds(&part, Recomposed::Damaged) >= 1, "the arrival of the image recomposes only its box: {:?}", part.kinds);
+    let last = part.frames.last().unwrap();
+    let o = (20 * 200 + 20) * 4;
+    assert_eq!(&last[o..o + 4], &[255, 0, 0, 255], "the image is on screen");
+}
+
+#[test]
+fn test_text_input_caret_blink() {
+    use vexart_rs::style::*;
+    use vexart_rs::styled::input;
+    use vexart_rs::{boxed, px, rgba, timers};
+    let part = differential(
+        "caret-blink",
+        (240, 80),
+        || boxed().width(px(240.0)).height(px(80.0)).bg(rgba(0x0a0a0aff)).padding(10.0).child(input(create_signal("abc".to_owned())).width(px(160.0))),
+        |app, run| {
+            // Focus the field, type, then let the blink timer fire both ways a few times.
+            app.feed(&interactive::sgr(0, 30, 24, true));
+            app.feed(&interactive::sgr(0, 30, 24, false));
+            run.step(app);
+            app.feed(b"d");
+            run.step(app);
+            for k in 1..=6u32 {
+                app.in_root(|| timers::run_due(std::time::Instant::now() + std::time::Duration::from_millis(540) * k));
+                run.step(app);
+            }
+        },
+    );
+    assert!(kinds(&part, Recomposed::Damaged) >= 4, "a blink repaints only the caret: {:?}", part.kinds);
+    assert!(part.damaged.iter().all(|&px| px < 160 * 80 * 4), "never the whole field area as damage: {:?}", part.damaged);
+}
+
+// ---- a backdrop filter in a clipped box --------------------------------------------------------------
+
+/// A big glass panel inside a clipping scroll box that shows only its left 96 px, over a bar inside
+/// the clip and a bar just outside it (under the hidden part of the panel, which the blur reaches). Signals: the outside bar's
+/// colour, the inside bar's colour, the scroll offset. Returns the frames and the signals' effect:
+/// the run, and for each step the number of pixels of the clipped box that changed.
+fn glass_clip_run(partial: bool, blur: f32, bar_x: f32, clip_w: f32) -> (Run, Vec<usize>) {
+    use vexart_rs::style::*;
+    use vexart_rs::{boxed, px, rgba, El};
+    let (w, h) = (300u32, 100u32);
+    let cell = std::cell::RefCell::new(None::<Vec<Signal<u32>>>);
+    let mut app = App::new(config(w, h, partial), || {
+        let sigs: Vec<Signal<u32>> = (0..3).map(|_| create_signal(0u32)).collect();
+        let (out, inside, scroll) = (sigs[0], sigs[1], sigs[2]);
+        *cell.borrow_mut() = Some(sigs);
+        let bar_out = boxed().absolute(bar_x, 0.0).width(px(100.0)).height(px(100.0)).bg(move || rgba(if out.get() % 2 == 0 { 0xff0000ff } else { 0x0000ffff }));
+        let bar_in = boxed().absolute(0.0, 0.0).width(px(48.0)).height(px(100.0)).bg(move || rgba(if inside.get() % 2 == 0 { 0x00ff00ff } else { 0xffff00ff }));
+        let clipbox = boxed().absolute(0.0, 0.0).width(px(clip_w)).height(px(100.0)).clip().scroll_y().scroll_offset(move || [0.0, (scroll.get() as f32) * 12.0]).child(
+            boxed().column().width(px(300.0)).height(px(300.0)).child(boxed().width(px(300.0)).height(px(100.0)).bg(rgba(0xffffff10)).backdrop_blur(blur)),
+        );
+        boxed().width(px(300.0)).height(px(100.0)).bg(rgba(0x202020ff)).children((bar_out, bar_in, clipbox)) as El
+    })
+    .expect("adapter");
+    let sigs = cell.borrow().clone().unwrap();
+    let mut run = Run::default();
+    let mut changed = Vec::new();
+    run.step(&mut app);
+    // Outside bar, inside bar, both, scroll, outside bar again.
+    for k in 1..=5u32 {
+        match k {
+            1 => app.in_root(|| sigs[0].set(1)),
+            2 => app.in_root(|| sigs[1].set(1)),
+            3 => app.in_root(|| {
+                sigs[0].set(2);
+                sigs[1].set(2);
+            }),
+            4 => app.in_root(|| sigs[2].set(3)),
+            _ => app.in_root(|| sigs[0].set(3)),
+        }
+        run.step(&mut app);
+        let (a, b) = (&run.frames[run.frames.len() - 2], &run.frames[run.frames.len() - 1]);
+        changed.push((0..(w * h) as usize).filter(|&p| p as u32 % w < clip_w as u32 && a[p * 4..p * 4 + 4] != b[p * 4..p * 4 + 4]).count());
+    }
+    (run, changed)
+}
+
+#[test]
+fn test_backdrop_in_a_clipped_box_follows_changes_under_it_inside_and_outside_the_clip() {
+    // (blur, x of the outside bar, width of the clipping box). The filter copies and blurs its whole
+    // panel (300 px wide) and the clip shows only the left `clip` px, so a bar next to the clip that
+    // is itself in other tiles than the visible part still changes what the visible part shows.
+    let mut seen_outside = 0;
+    for (blur, bar_x, clip) in [(8.0f32, 96.0f32, 96.0f32), (60.0, 96.0, 96.0), (60.0, 130.0, 96.0), (60.0, 70.0, 40.0), (120.0, 70.0, 40.0)] {
+        let (full, changed) = fresh(move || glass_clip_run(false, blur, bar_x, clip));
+        let (part, _) = fresh(move || glass_clip_run(true, blur, bar_x, clip));
+        let name = format!("glass-in-clip blur {blur} bar {bar_x} clip {clip}");
+        assert_same(&name, 300, &full, &part);
+        // The bar inside the clip changes what the panel blurs: the box visibly changes.
+        assert!(changed[1] > 0 && changed[2] > 0, "{name}: a change under the visible part shows in the box: {changed:?}");
+        seen_outside += usize::from(changed[0] > 0 && changed[4] > 0);
+    }
+    assert!(seen_outside >= 3, "the scenes where the outside bar reaches the visible part were exercised: {seen_outside}");
+}

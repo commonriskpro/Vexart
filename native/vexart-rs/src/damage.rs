@@ -212,15 +212,17 @@ impl Footprints {
         }
     }
 
-    /// Record a draw whose output depends on the pixels already drawn under `bounds` (a
-    /// backdrop filter). Its hash includes a digest of those tiles as they are now, so a
-    /// change below the filter changes the filtered area too.
-    pub(crate) fn entry_reading_below(&mut self, bounds: [f32; 4], hash: u64) {
+    /// Record a draw whose output depends on the pixels already drawn under `read` (a backdrop
+    /// filter copies and filters that whole region). It lands on `bounds`, which may be less than
+    /// `read` (the scissor of a clipping box cuts what is drawn, not what is read). Its hash
+    /// includes a digest of the tiles of `read` as they are now, so a change anywhere in the
+    /// region it reads changes what it draws, and damages `bounds`.
+    pub(crate) fn entry_reading_below(&mut self, bounds: [f32; 4], read: [f32; 4], hash: u64) {
         if !self.groups.is_empty() {
             // Inside a surface the running group hash already covers everything drawn before.
             return self.entry(bounds, hash);
         }
-        let Some((c0, c1, r0, r1)) = self.span(bounds) else { return };
+        let Some((c0, c1, r0, r1)) = self.span(read) else { return };
         let mut digest = 0u64;
         for r in r0..=r1 {
             for c in c0..=c1 {
@@ -384,7 +386,7 @@ mod tests {
         let run = |f: &mut Footprints, below: u64| {
             f.begin(256, 128);
             f.entry([0.0, 0.0, 256.0, 128.0], below);
-            f.entry_reading_below([100.0, 40.0, 180.0, 100.0], 99);
+            f.entry_reading_below([100.0, 40.0, 180.0, 100.0], [100.0, 40.0, 180.0, 100.0], 99);
             f.finish()
         };
         run(&mut f, 1);
@@ -392,6 +394,25 @@ mod tests {
         // Only the background changed, but it is also behind the filter: the filter's area is
         // part of the damage (here everything, since the background covers the target).
         assert_eq!(run(&mut f, 2), Damage::Rects);
+    }
+
+    #[test]
+    fn test_backdrop_reads_beyond_the_part_it_draws() {
+        let mut f = Footprints::default();
+        let run = |f: &mut Footprints, beside: u64| {
+            f.begin(256, 128);
+            f.entry([0.0, 0.0, 256.0, 128.0], 1);
+            // A bar next to the visible part of the filter, under the part its clip hides.
+            f.entry([160.0, 0.0, 200.0, 128.0], beside);
+            // The filter reads x 20..200 and draws only x 20..60.
+            f.entry_reading_below([20.0, 40.0, 60.0, 100.0], [20.0, 40.0, 200.0, 100.0], 99);
+            f.finish()
+        };
+        run(&mut f, 5);
+        assert_eq!(run(&mut f, 5), Damage::Nothing);
+        assert_eq!(run(&mut f, 6), Damage::Rects);
+        let covers = |x: u32, y: u32| f.rects().iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
+        assert!(covers(30, 60), "the visible part of the filter is damaged by a change it reads");
     }
 
     #[test]

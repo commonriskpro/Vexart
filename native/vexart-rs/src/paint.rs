@@ -761,8 +761,10 @@ impl PaintScratch {
         if self.tracking {
             let mut hs = Fp::new(FP_BACKDROP);
             hs.fs(&[x0, y0, x1, y1]).fs(&radii).fs(&[filter.blur, filter.brightness, filter.contrast, filter.saturate, filter.grayscale, filter.invert, filter.sepia, filter.hue_rotate_deg]).scissor(sc);
-            let b = self.clip_to_scissor([x0 + s.org[0], y0 + s.org[1], x1 + s.org[0], y1 + s.org[1]], sc);
-            self.foot.entry_reading_below(b, hs.done());
+            // The draw copies and filters the whole box and only the part inside the scissor lands.
+            let read = [x0 + s.org[0], y0 + s.org[1], x1 + s.org[0], y1 + s.org[1]];
+            let b = self.clip_to_scissor(read, sc);
+            self.foot.entry_reading_below(b, read, hs.done());
         }
         self.push_op(Op::Backdrop { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32, radii, filter }, sc, sc);
     }
