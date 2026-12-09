@@ -1134,8 +1134,8 @@ mod tests {
         std::thread::spawn(|| {
             let cell = RefCell::new(None);
             let config = AppConfig {
-                width: 160,
-                height: 96,
+                width: 320,
+                height: 192,
                 transport: TransportMode::Direct,
                 presentation: Presentation::Discard,
                 partial_emit: Some(PartialEmit { probe: false, ..PartialEmit::default() }),
@@ -1144,20 +1144,24 @@ mod tests {
             let mut app = App::new(config, || {
                 let n = create_signal(0u32);
                 *cell.borrow_mut() = Some(n);
-                boxed().width(px(160.0)).height(px(96.0)).bg(rgba(0x101820ff)).child(
-                    boxed().width(px(64.0)).height(px(64.0)).bg(move || if n.get() == 0 { rgba(0xff0000ff) } else { rgba(0x0000ffff) }),
+                boxed().width(px(320.0)).height(px(192.0)).bg(rgba(0x101820ff)).child(
+                    boxed().width(px(40.0)).height(px(40.0)).bg(move || match n.get() { 0 => rgba(0xff0000ff), 1 => rgba(0x0000ffff), _ => rgba(0x00ff00ff) }),
                 )
             })
             .expect("adapter");
             let n = cell.borrow().expect("signal");
-            app.frame().expect("first frame");
+            assert_eq!(app.frame().expect("first frame").expect("painted").recomposed, Some(Recomposed::Full));
+            assert!(app.scene.is_none(), "a whole frame is painted on the presented target: no scene target yet");
+            // A patched frame is the first to need the scene target.
+            app.in_root(|| n.set(1));
+            assert_eq!(app.frame().expect("patched frame").expect("painted").recomposed, Some(Recomposed::Damaged));
             let before = app.presented_rgba().expect("pixels");
 
             // The scene target vanishes under the app: the frame fails inside `draw`.
             let scene = app.scene.take().expect("scene target");
             app.core.destroy_target(scene).expect("destroy");
             app.scene = Some(scene);
-            app.in_root(|| n.set(1));
+            app.in_root(|| n.set(2));
             assert!(app.frame().is_err(), "the injected failure surfaces");
             assert_eq!(app.presented_rgba().expect("pixels"), before, "nothing was presented");
 
@@ -1169,8 +1173,8 @@ mod tests {
             assert_eq!(times.recomposed, Some(Recomposed::Full), "damage is unknown after a failure");
             let after = app.presented_rgba().expect("pixels");
             assert_ne!(after, before, "the changed tile is repainted");
-            let o = (20 * 160 + 20) * 4;
-            assert_eq!(&after[o..o + 4], &[0, 0, 0xff, 0xff]);
+            let o = (20 * 320 + 20) * 4;
+            assert_eq!(&after[o..o + 4], &[0, 0xff, 0, 0xff]);
         })
         .join()
         .expect("scenario thread");
