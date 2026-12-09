@@ -61,6 +61,38 @@ pub(crate) struct FontSystem {
     /// rest of the font state. Must be cleared together with `fallback_cache`
     /// if the face set ever changes. See `font::text_run_cache`.
     pub(crate) text_runs: crate::font::text_run_cache::TextRunCache,
+    /// Memo of `query_face`: hash of the request -> the entries with that hash (collisions are
+    /// resolved by comparing the families). Same invalidation rule as `fallback_cache`.
+    query_cache: HashMap<u64, Vec<QueryEntry>>,
+    /// Line records of `layout_measure`, kept between calls so a measure allocates nothing
+    /// once it has grown to the longest paragraph seen.
+    pub(crate) line_scratch: Vec<crate::font::layout::LineRecord>,
+}
+
+struct QueryEntry {
+    /// The families joined by NUL.
+    families: String,
+    weight: u16,
+    italic: bool,
+    face: Option<FaceId>,
+}
+
+impl QueryEntry {
+    fn matches(&self, families: &[&str], weight: u16, italic: bool) -> bool {
+        self.weight == weight
+            && self.italic == italic
+            && self.families.split('\0').eq(families.iter().copied())
+    }
+}
+
+fn query_hash(families: &[&str], weight: u16, italic: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in families {
+        f.hash(&mut h);
+    }
+    (weight, italic).hash(&mut h);
+    h.finish()
 }
 
 impl FontSystem {
@@ -75,6 +107,8 @@ impl FontSystem {
             face_cache: HashMap::new(),
             fallback_cache: HashMap::new(),
             text_runs: crate::font::text_run_cache::TextRunCache::new(),
+            query_cache: HashMap::new(),
+            line_scratch: Vec::new(),
         }
     }
 
@@ -95,6 +129,27 @@ impl FontSystem {
         weight: u16,
         italic: bool,
     ) -> Option<ResolvedFace> {
+        // The face set is fixed after `new()`, so a (families, weight, italic) request always
+        // resolves to the same face: remember the outcome (including "none"). The lookup
+        // allocates nothing; fontdb's own query allocates candidate lists on every call.
+        let hash = query_hash(families, weight, italic);
+        if let Some(bucket) = self.query_cache.get(&hash) {
+            if let Some(hit) = bucket.iter().find(|e| e.matches(families, weight, italic)) {
+                let outcome = hit.face;
+                return outcome.and_then(|id| self.load_face(id));
+            }
+        }
+        let face_id = self.query_uncached(families, weight, italic);
+        self.query_cache.entry(hash).or_default().push(QueryEntry {
+            families: families.join("\0"),
+            weight,
+            italic,
+            face: face_id,
+        });
+        face_id.and_then(|id| self.load_face(id))
+    }
+
+    fn query_uncached(&self, families: &[&str], weight: u16, italic: bool) -> Option<FaceId> {
         let fontdb_families: Vec<Family<'_>> = families
             .iter()
             .map(|f| match f.to_lowercase().as_str() {
@@ -113,9 +168,7 @@ impl FontSystem {
             stretch: fontdb::Stretch::Normal,
             style: if italic { Style::Italic } else { Style::Normal },
         };
-
-        let face_id = self.db.query(&query)?;
-        self.load_face(face_id)
+        self.db.query(&query)
     }
 
     /// Find a font on the system that contains the given codepoint.

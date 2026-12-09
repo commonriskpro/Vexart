@@ -518,8 +518,8 @@ impl Context {
         // Entries built against a replaced atlas hold stale slots: drop them.
         fonts.text_runs.bind_atlas(atlas.id());
 
-        struct CachedFace {
-            family: String,
+        struct CachedFace<'r> {
+            family: &'r str,
             weight: u16,
             italic: bool,
             data: Arc<Vec<u8>>,
@@ -528,7 +528,7 @@ impl Context {
             ascender: f32,
         }
 
-        let mut cached_face: Option<CachedFace> = None;
+        let mut cached_face: Option<CachedFace<'_>> = None;
 
         for run in runs {
             let TextRun { x, y, font_size, line_height, max_width, weight, italic, text, .. } = *run;
@@ -544,11 +544,18 @@ impl Context {
             };
 
             if !is_match {
-                let families: Vec<&str> = family_norm.split('\0').collect();
-                cached_face = fonts.query_face(&families, weight, italic).and_then(|rf| {
+                // Up to eight families on the stack; a longer list is truncated like the
+                // measure path in the frontends.
+                let mut names = [""; 8];
+                let mut count = 0;
+                for f in family_norm.split('\0').take(8) {
+                    names[count] = f;
+                    count += 1;
+                }
+                cached_face = fonts.query_face(&names[..count], weight, italic).and_then(|rf| {
                     let parsed = rf.parse()?;
                     Some(CachedFace {
-                        family: family_norm.to_string(),
+                        family: family_norm,
                         weight,
                         italic,
                         data: rf.data.clone(),
