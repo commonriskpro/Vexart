@@ -24,8 +24,8 @@ use crate::damage::{Damage, Fp, Footprints};
 use crate::style::*;
 use crate::tree::{Kind, Node, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
 use vexart_core::{
-    BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LayoutOptions, LineRecord, Radii, Rect, Shadow,
-    ShapeRect, Size, TextRun, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LineRecord, Radii, Rect, Shadow,
+    ShapeRect, Size, TextRun,
 };
 
 /// A text node to draw in a segment.
@@ -480,9 +480,12 @@ impl PaintScratch {
                     let s = self.surface();
                     let (lx, ly) = (x - s.org[0], y - s.org[1]);
                     let alpha = self.alpha;
-                    if let Some((n, x0, x1)) = tree.sel_hl.filter(|h| h.0 == idx) {
-                        let _ = n;
-                        self.shape(x + x0, y, (x1 - x0).max(0.0), h, 0.0, scale_alpha(Color { r: 99, g: 102, b: 241, a: 110 }, alpha));
+                    if !tree.sel_hl.is_empty() {
+                        if let Some(rects) = tree.sel_hl.get(&idx) {
+                            for r in rects {
+                                self.shape(x + r[0], y + r[1], r[2], r[3], 0.0, scale_alpha(Color { r: 99, g: 102, b: 241, a: 110 }, alpha));
+                            }
+                        }
                     }
                     self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
                     self.occ.mark([lx, ly, lx + w, ly + h]);
@@ -506,7 +509,7 @@ impl PaintScratch {
         let [x, y, w, h] = rect;
         let mut hash = Fp::new(FP_TEXT);
         hash.fs(&[x, y, w, h, alpha, ts.size, ts.line_px()]).color(node.eff_text_color());
-        hash.u(u64::from(ts.weight)).u(u64::from(ts.italic)).u(ts.align as u64).u(u64::from(ts.no_wrap()));
+        hash.u(u64::from(ts.weight)).u(u64::from(ts.italic)).u(ts.align as u64).u(u64::from(ts.no_wrap())).u(ts.white_space as u64).u(ts.word_break as u64);
         std::hash::Hasher::write(&mut hash, tree.families[ts.family as usize].as_bytes());
         std::hash::Hasher::write(&mut hash, content.as_bytes());
         let sc = self.cur().scissor;
@@ -1008,7 +1011,11 @@ impl PaintScratch {
                 families,
                 text: content,
             };
-            if ts.align == TextAlign::Left || content.is_empty() {
+            // The engine's run draws with its default breaking; a style that breaks lines some other
+            // way (pre-wrap, break-all, keep-all) is drawn line by line from the same layout that
+            // measured it, as aligned text is.
+            let plain = ts.white_space != WhiteSpace::PreWrap && ts.word_break == WordBreak::Normal;
+            if (ts.align == TextAlign::Left && plain) || content.is_empty() {
                 runs.push(base);
                 continue;
             }
@@ -1023,17 +1030,17 @@ impl PaintScratch {
                 names[fam] = f;
                 fam += 1;
             }
-            let options = LayoutOptions {
-                italic: ts.italic,
-                white_space: if ts.no_wrap() { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
-                word_break: WordBreakMode::Normal,
-            };
+            let options = ts.layout_options(true);
             let limit = if ts.no_wrap() { 1.0e6 } else { t.w };
             let Ok(m) = core.layout_measure(content, &names[..fam], ts.size, lh, limit, ts.weight, options, Some(&mut lines[..count])) else {
                 runs.push(base);
                 continue;
             };
-            let factor = if ts.align == TextAlign::Center { 0.5 } else { 1.0 };
+            let factor = match ts.align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => 0.5,
+                TextAlign::Right => 1.0,
+            };
             for (i, rec) in lines.iter().take((m.line_count as usize).min(count)).enumerate() {
                 let (a, b) = (rec.start_byte as usize, rec.end_byte as usize);
                 let Some(slice) = content.get(a..b).map(|s| s.trim_end_matches(['\n', '\r'])) else { continue };

@@ -167,3 +167,12 @@ required-features = ["styled"]
 [[test]]
 name = "mouse_motion"
 path = "tests/mouse_motion.rs"
+
+[[test]]
+name = "text_wrap"
+path = "tests/text_wrap.rs"
+
+[[test]]
+name = "selection"
+path = "tests/selection.rs"
+required-features = ["headless"]

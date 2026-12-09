@@ -38,8 +38,8 @@ pub struct State {
     /// A scrollbar thumb being dragged.
     thumb: Option<ThumbDrag>,
     mouse: (f32, f32),
-    /// A text selection being dragged: node and the anchor character.
-    sel_drag: Option<(NodeId, usize)>,
+    /// A text selection being dragged: the selectable root it started in and its anchor point.
+    sel_drag: Option<(NodeId, crate::hooks::TextPoint)>,
     order: Vec<NodeId>,
     quit: bool,
     pub(crate) resize: bool,
@@ -417,9 +417,9 @@ impl App {
         self.ix.mouse = (m.x, m.y);
         match m.kind {
             MouseKind::Move => {
-                if let Some((node, anchor)) = self.ix.sel_drag {
-                    if let Some(at) = self.text_index(node, m.x) {
-                        self.in_root(|| crate::hooks::set_selection(node, anchor, at));
+                if let Some((root, anchor)) = self.ix.sel_drag {
+                    if let Some(at) = self.selection_point(root, m.x, m.y) {
+                        self.in_root(|| crate::hooks::set_selection_range(anchor, at));
                     }
                     return;
                 }
@@ -449,10 +449,11 @@ impl App {
                     self.set_focus(None);
                     return;
                 };
-                if button == Button::Left && self.tree.node(target).is_some_and(|n| n.ext().is_some_and(|e| e.selectable)) {
-                    if let Some(at) = self.text_index(target, m.x) {
-                        self.ix.sel_drag = Some((target, at));
-                        self.in_root(|| crate::hooks::set_selection(target, at, at));
+                let root = self.selectable_root(target);
+                if let (Button::Left, Some(root)) = (button, root) {
+                    if let Some(at) = self.selection_point(root, m.x, m.y) {
+                        self.ix.sel_drag = Some((root, at));
+                        self.in_root(|| crate::hooks::set_selection_range(at, at));
                     }
                 } else if button == Button::Left {
                     self.in_root(crate::hooks::clear_selection);
@@ -575,6 +576,18 @@ impl App {
         } else {
             self.tree.scroll_by(t.node, d, 0.0);
         }
+    }
+
+    /// The nearest ancestor-or-self of `node` marked `selectable`: the region a drag from `node` selects in.
+    fn selectable_root(&self, node: NodeId) -> Option<NodeId> {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if self.tree.node(id).is_some_and(|n| n.ext().is_some_and(|e| e.selectable)) {
+                return Some(id);
+            }
+            cur = self.tree.parent(id);
+        }
+        None
     }
 
     fn hover_leaf(&self) -> Option<NodeId> {

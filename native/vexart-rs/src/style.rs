@@ -358,6 +358,39 @@ impl Style {
     }
 }
 
+/// How a text node treats whitespace and the width of its box (CSS `white-space`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhiteSpace {
+    /// Wrap at spaces when a line is full (default).
+    #[default]
+    Normal,
+    /// Never wrap at the box width; spaces are kept and explicit newlines still break the line.
+    /// This is CSS `white-space: pre` ([`WhiteSpace::PRE`]): the engine always keeps the spaces,
+    /// so there is no separate collapsing no-wrap mode.
+    NoWrap,
+    /// Wrap at the box width but keep runs of spaces (CSS `white-space: pre-wrap`).
+    PreWrap,
+}
+
+impl WhiteSpace {
+    /// CSS `white-space: pre`: no wrapping, whitespace and newlines kept. Same as `NoWrap`.
+    pub const PRE: WhiteSpace = WhiteSpace::NoWrap;
+}
+
+/// Where wrapping text may break inside a word (CSS `word-break` and `overflow-wrap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordBreak {
+    /// Break at spaces; a word too long for a whole line is broken between characters
+    /// (CSS `overflow-wrap: break-word`, the default).
+    #[default]
+    Normal,
+    /// Never break inside a word: a too-long word overflows the box (CSS `overflow-wrap: normal`).
+    KeepAll,
+    /// Break between any two characters once the line is full, even when the word would fit on
+    /// the next line (CSS `word-break: break-all`). Spaces count at their real width.
+    BreakAll,
+}
+
 /// Style and content of a text node.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
@@ -373,8 +406,10 @@ pub struct TextStyle {
     pub family: u16,
     /// Horizontal alignment within the box.
     pub align: TextAlign,
-    /// Never wrap at the box width (explicit newlines still break).
-    pub nowrap: bool,
+    /// How whitespace and the box width shape the lines (see [`WhiteSpace`]).
+    pub white_space: WhiteSpace,
+    /// Where a line may break inside text that wraps (see [`WordBreak`]).
+    pub word_break: WordBreak,
     /// Line height in pixels; 0 is `1.2 * size` rounded up.
     pub line_height: f32,
     /// Single-line text wider than its box ends in an ellipsis instead of overflowing.
@@ -393,7 +428,8 @@ impl Default for TextStyle {
             italic: false,
             family: 0,
             align: TextAlign::Left,
-            nowrap: false,
+            white_space: WhiteSpace::Normal,
+            word_break: WordBreak::Normal,
             line_height: 0.0,
             ellipsis: false,
             max_lines: 0,
@@ -409,7 +445,24 @@ impl TextStyle {
 
     /// Whether the text never wraps at the box width (`nowrap` or `ellipsis`).
     pub fn no_wrap(&self) -> bool {
-        self.nowrap || self.ellipsis
+        self.white_space == WhiteSpace::NoWrap || self.ellipsis
+    }
+
+    /// The engine's layout options for this style: `wrap` is whether the text is being laid out
+    /// at a box width (`false`: on one line, whatever the style says).
+    pub fn layout_options(&self, wrap: bool) -> vexart_core::LayoutOptions {
+        use vexart_core::{WhiteSpaceMode, WordBreakMode};
+        let white_space = match (wrap && !self.no_wrap(), self.white_space) {
+            (false, _) => WhiteSpaceMode::NoWrap,
+            (true, WhiteSpace::PreWrap) => WhiteSpaceMode::PreWrap,
+            (true, _) => WhiteSpaceMode::Normal,
+        };
+        let word_break = match self.word_break {
+            WordBreak::Normal => WordBreakMode::Normal,
+            WordBreak::KeepAll => WordBreakMode::KeepAll,
+            WordBreak::BreakAll => WordBreakMode::BreakAll,
+        };
+        vexart_core::LayoutOptions { italic: self.italic, white_space, word_break }
     }
 }
 
