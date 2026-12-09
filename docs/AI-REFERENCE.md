@@ -1237,3 +1237,13 @@ The following matrix documents the most frequent critical hallucinations made by
 | **12**| Destructively mutating themes: `themeColors.background = "#fff"` | Assuming state is directly mutable. | Throws in strict mode or causes silent failure (read-only getter). | Use `setTheme(createTheme({ colors: { background: "#fff" } }))`. |
 | **13**| Passing cell coordinates to DevTools MCP mouse tools | Assuming terminal coordinates use legacy cell columns/rows. | Clicks land near the top-left corner instead of the target element. | With SGR-Pixel (mode 1016), DevTools `vexart_click` takes **pixel coordinates** (`x`, `y`) matching screenshot dimensions directly. |
 | **14**| Omitting `onCleanup` for intervals/subscriptions | Relying on garbage collection or component re-renders. | Severe memory leaks and background zombie CPU utilization. | Always register disposal via `onCleanup(() => unsub())`. |
+
+
+## Experimental: partial (dirty-region) emission
+
+`VEXART_PARTIAL_EMIT=1` (or `force` to skip the terminal probe) enables sending only damaged rectangles as Kitty
+`a=f,r=1` edits. Off by default; UNVALIDATED on real terminals. Engine: `packages/engine/src/ffi/partial-emit.ts`
+(damage computation, `setPartialEmit`), composition in `gpu-layer-compositor.ts` via `vexart_composite_recompose`.
+Rust: `Context::recompose`, `Context::set_partial_emit`, `Context::observe_terminal_input`. Design, fallbacks and
+validation commands: `docs/packages/native-wgpu-boundary.md` section 6.5. Equivalence harness:
+`scripts/partial-equivalence.tsx`.
