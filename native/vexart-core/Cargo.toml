@@ -15,7 +15,7 @@ keywords = ["tui", "terminal", "gpu", "wgpu", "kitty"]
 categories = ["command-line-interface", "graphics", "rendering"]
 
 [lib]
-name = "vexart_core"            # rlib: the engine behind the `libvexart` C ABI
+name = "vexart_core"            # rlib
 
 [dependencies]
 wgpu   = "29.0.1"   # GPU rendering — upgrade from bridge's pinned 26
@@ -43,7 +43,6 @@ required-features = ["bench-internals"]
 
 [features]
 gpu-tests = [] # gated tests requiring a real WGPU adapter (run with --features gpu-tests)
-test-support = [] # exposes hidden probes the `libvexart` FFI tests need to observe engine caches; never enabled in release builds
 bench-internals = [] # exposes `bench_support` so benches can reach encoder internals; never enabled in release builds
 
 [dev-dependencies]

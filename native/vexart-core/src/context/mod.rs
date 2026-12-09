@@ -4,8 +4,7 @@
 // A `Context` owns every piece of native engine state: the GPU (`PaintContext`:
 // device, pipelines, targets, images, texture pool, atlases), the font system and
 // MSDF atlas, and the Kitty transport (output sink, frame caches, SHM segments, zlib
-// workers). The C ABI (the `libvexart` crate) is a thin layer that locks one global `Context`
-// and calls these methods; a Rust frontend can instead create and own its own.
+// workers). A frontend creates and owns its own.
 //
 // ── Ownership of former globals ───────────────────────────────────────────────
 // Moved in (fields of `Context` or of what it owns): the paint context, font system,
@@ -14,9 +13,6 @@
 // SHM handle table and ring, zlib worker pool and band cache, and the output sink.
 //
 // Deliberately still process-wide, each because the thing it names is process-wide:
-// * the last-error slot, `CONTEXT_REF_COUNT` and the global `Context` itself live in
-//   `libvexart`, not here: they are the C ABI's handle semantics (one shared
-//   instance, reference counted), not engine state.
 // * SHM name counters (`shm_posix::NEXT_KITTY_SHM_NAME`, `shm_ring::NEXT_RING_GEN`):
 //   segment names live in the kernel's process-wide namespace.
 // * `font::msdf_atlas::NEXT_ATLAS_ID`: an identity token that must differ between any
@@ -40,8 +36,7 @@
 //
 // ── Lock order ────────────────────────────────────────────────────────────────────
 // `Context` methods take `&mut self`: there is no interior locking, so no method can
-// re-enter another. Across the C ABI exactly one lock guards the instance
-// (`libvexart`'s global context); the only other lock that can be taken beneath it is a SHM state
+// re-enter another. The only lock that can be taken beneath a `Context` is a SHM state
 // mutex (`kitty::shm::SharedShm`), never the reverse. The pipeline warm-up thread
 // takes neither (only per-pipeline `OnceLock`s). Nothing holds the context lock while
 // waiting for another thread, and the lock is held across a GPU readback exactly as
@@ -131,7 +126,7 @@ pub struct ResourceStats {
 }
 
 impl ResourceStats {
-    /// The JSON document the C ABI reports (`vexart_resource_get_stats`).
+    /// The resource statistics as a JSON document.
     pub fn to_json(&self) -> String {
         let mut kinds = Vec::new();
         if self.image_count > 0 {
@@ -210,9 +205,8 @@ impl Default for ContextConfig {
 impl ContextConfig {
     /// The default configuration plus what the environment says about partial emission:
     /// ON (behind the capability probe) unless `VEXART_PARTIAL_EMIT=0|false|off`, `force`
-    /// without the probe (see `PartialEmit::from_env`). What the C ABI shim builds its
-    /// contexts from; a Rust embedder that presents to a real terminal calls it explicitly,
-    /// or sets the fields itself.
+    /// without the probe (see `PartialEmit::from_env`). A frontend that presents to a real
+    /// terminal calls it explicitly, or sets the fields itself.
     pub fn from_env() -> Self {
         Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
     }
@@ -235,7 +229,7 @@ pub struct Context {
 
 impl Context {
     /// Build a context from `config`. Fonts, the transport and SHM work without a GPU;
-    /// with `Gpu::Lazy` the device is created by the first GPU method (the C ABI does this).
+    /// with `Gpu::Lazy` the device is created by the first GPU method.
     pub fn new(config: ContextConfig) -> Result<Self> {
         let budget_bytes = config.budget_bytes.max(MIN_BUDGET_BYTES);
         let mut transport = match config.output {

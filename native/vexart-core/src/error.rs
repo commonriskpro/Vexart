@@ -1,6 +1,5 @@
 // native/vexart-core/src/error.rs
-// Typed error for the safe `Context` API. The C ABI (`libvexart`) is the only place
-// that maps an `Error` to a numeric status code plus a message.
+// Typed error for the safe `Context` API.
 
 use std::fmt;
 

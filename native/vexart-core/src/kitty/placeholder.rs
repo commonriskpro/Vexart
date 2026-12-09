@@ -46,9 +46,6 @@ struct ShmEmitOutcome {
 }
 
 /// Validated parameters of one tmux placeholder SHM upload.
-///
-/// On the C ABI they arrive as five native-endian `u32`: image ID, virtual-placement
-/// token, cell columns, cell rows and a boolean grid-emission flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaceholderParams {
     pub(crate) image_id: u32,

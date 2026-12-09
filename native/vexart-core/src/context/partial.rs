@@ -3,8 +3,7 @@
 // recomposition that feeds it damage, and the terminal-input hook that completes its
 // capability probe and detects rejection. On by default for a context built from
 // `ContextConfig::from_env` (behind the probe); see `kitty::partial`
-// for the protocol design and `docs/packages/native-wgpu-boundary.md` for how a frontend
-// uses it.
+// for the protocol design and `docs/NATIVE-ENGINE.md` for how a frontend uses it.
 
 use super::{Context, TargetId};
 use crate::composite::damage::{plan_damage, DamagePlan, PixelRect};

@@ -1,8 +1,8 @@
 //! The wire format's checked-in descriptions. `wire/wire-layout.json` and
 //! `wire/golden-vectors.json` are regenerated here and compared byte for byte with the
-//! files on disk; the TypeScript tests (`packages/engine/src/ffi/wire-layout.test.ts`)
-//! read the same files, so the Rust table, the typed encoder and the TypeScript packer
-//! cannot drift apart unnoticed. After an intentional format change run
+//! files on disk, so the Rust table and the typed encoder cannot drift from the checked-in
+//! description unnoticed. (The TypeScript tests that read the same files were removed with
+//! the TypeScript frontend, DEC-017; the files stay as the format's reference.) After an intentional format change run
 //! `VEXART_UPDATE_WIRE=1 cargo test -p vexart-core wire::layout_tests` and review the diff.
 
 use super::*;
@@ -60,7 +60,7 @@ fn test_kind_table_is_consistent() {
 #[test]
 fn test_instance_field_offsets_match_the_typescript_packer() {
     use crate::paint::instances::*;
-    // gpu-pack.ts writes these offsets by hand; they are the contract.
+    // These offsets are the contract of the wire format.
     assert_eq!(offset_of!(BridgeShapeRectInstance, fill_r), 16);
     assert_eq!(offset_of!(BridgeShapeRectInstance, stroke_r), 32);
     assert_eq!(offset_of!(BridgeShapeRectInstance, radius), 48);

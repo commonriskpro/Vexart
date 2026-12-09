@@ -192,7 +192,7 @@ impl FontSystem {
     /// for exactly this (codepoint, weight, italic), or `None` if that request
     /// was never made. Lets tests observe which style a caller asked for
     /// without depending on the installed fonts.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn fallback_entry(
         &self,
         codepoint: char,

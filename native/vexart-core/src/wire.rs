@@ -1,5 +1,5 @@
 // native/vexart-core/src/wire.rs
-// The packed-buffer wire format the TypeScript encoder (vexart-buffer.ts) emits:
+// The packed-buffer wire format of the paint graph (originally emitted by the TypeScript encoder):
 // the paint-graph header decoder and the kind table. The `#[repr(C)]` instance records are
 // crate-private (`paint::instances`); callers build graphs with the typed `CommandBuffer`
 // pushes. See design §8 and REQ-NB-003.

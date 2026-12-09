@@ -1,12 +1,12 @@
 // native/vexart-core/src/lib.rs
-// vexart-core: the engine behind libvexart. A safe, owned `Context` over the GPU paint,
-// composite, font and Kitty-transport pipeline. The C ABI (`libvexart`) is a thin shim
-// over this crate's public surface; everything else here is `pub(crate)` or private.
+// vexart-core: the Vexart engine. A safe, owned `Context` over the GPU paint, composite,
+// font and Kitty-transport pipeline. The frontend (`vexart-rs`) uses this crate's public
+// surface; everything else here is `pub(crate)` or private.
 //
 // Public surface:
 // * `Context` and its handle/option/stat types (`context`)
 // * `Error` / `Result` and the numeric `status` codes
-// * `wire`: the packed paint-graph format the TypeScript encoder emits
+// * `wire`: the packed paint-graph format (header decoder and kind table)
 // * `FrameStats` / `NativePresentationStats`: the `#[repr(C)]` stat records callers read
 // * `Dispatch`, `Sink`, `LayoutMetrics`, `LineRecord`: types that appear in `Context` signatures
 

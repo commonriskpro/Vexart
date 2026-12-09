@@ -275,7 +275,7 @@ pub(crate) fn encode_animation_frame_direct(
     out
 }
 
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(test)]
 /// Append the animation-frame escapes for `payload` (plus the trailing display
 /// command) to `out`.
 pub(crate) fn append_animation_frame_direct(
