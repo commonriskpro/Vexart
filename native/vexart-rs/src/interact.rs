@@ -100,6 +100,7 @@ struct Outcome {
 impl App {
     /// Parse terminal input bytes and dispatch the events they contain.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let _entered = self.enter();
         // The terminal's answers to the engine's own queries (partial-emission probe and error
         // replies) arrive on the same stream; the engine only observes them.
         self.core.observe_terminal_input(bytes);
@@ -113,6 +114,7 @@ impl App {
 
     /// Route one input event: subscribers first, then focus, hover, press and scroll handling.
     pub fn dispatch_input(&mut self, input: Input) {
+        let _entered = self.enter();
         // Subscribers (`hooks::on_input`) see every input first and may consume it.
         if self.in_root(|| crate::hooks::dispatch(&input)) {
             return;
@@ -146,7 +148,7 @@ impl App {
 
     /// A quit was requested (unhandled Ctrl+C, or `request_quit`).
     pub fn quit_requested(&self) -> bool {
-        self.ix.quit
+        self.ix.quit || self.in_root(crate::host::quit_requested)
     }
 
     /// Ask the run loop to exit.
@@ -264,6 +266,7 @@ impl App {
     /// Move keyboard focus (`None` clears it). Fires `Blur` then `Focus`, sets the focus
     /// paint state and scrolls the node into view.
     pub fn set_focus(&mut self, node: Option<NodeId>) {
+        let _entered = self.enter();
         let node = node.filter(|&n| self.tree.node(n).is_some());
         let old = self.ix.focus;
         self.in_root(|| crate::hooks::set_focused(node));
@@ -289,6 +292,7 @@ impl App {
     /// no focused node go to it. Focus moves to the first focusable node inside; the previous
     /// focus is remembered and restored on pop. Scopes nest (the innermost rules).
     pub fn push_focus_scope(&mut self, root: NodeId) {
+        let _entered = self.enter();
         let prev = self.ix.focus;
         self.ix.scopes.push(Scope { root, prev });
         let mut order = std::mem::take(&mut self.ix.order);
@@ -301,6 +305,7 @@ impl App {
     /// Leave the innermost focus scope and give focus back to what had it (or, if that is gone
     /// or outside the now-innermost scope, the first focusable node of that scope).
     pub fn pop_focus_scope(&mut self) {
+        let _entered = self.enter();
         let Some(scope) = self.ix.scopes.pop() else { return };
         let inside = |tree: &crate::tree::Tree, n: NodeId, scopes: &[Scope]| scopes.last().is_none_or(|s| tree.is_within(n, s.root));
         match scope.prev.filter(|&p| self.tree.node(p).is_some() && inside(&self.tree, p, &self.ix.scopes)) {

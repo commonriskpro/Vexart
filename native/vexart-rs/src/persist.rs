@@ -73,15 +73,13 @@ impl<T: Persist> Persist for Option<T> {
 type Reader = Box<dyn Fn() -> String>;
 
 #[derive(Default)]
-struct Store {
+pub(crate) struct Store {
     /// What the previous run saved, read at the first [`persist`] call.
     loaded: Option<HashMap<String, String>>,
     readers: Vec<(String, Reader)>,
 }
 
-thread_local! {
-    static STORE: RefCell<Store> = RefCell::new(Store::default());
-}
+static STORE: crate::ctx::Field<RefCell<Store>> = crate::ctx::Field(|c| &c.persist);
 
 fn path() -> Option<PathBuf> {
     std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -93,7 +91,7 @@ fn path() -> Option<PathBuf> {
 /// was called in is disposed.
 ///
 /// ```
-/// # vexart_rs::reactive::create_root(|| {
+/// # vexart_rs::reactive::Scope::new(|| {
 /// let count = vexart_rs::reactive::create_signal(0u32);
 /// vexart_rs::persist::persist("count", count);
 /// # });
@@ -197,7 +195,8 @@ pub fn activate() -> i32 {
     WAKE_R.load(Ordering::Relaxed)
 }
 
-/// Answer a save request: drain the pipe, write the state.
+/// Answer a save request: drain the pipe, write the state. Call it inside `App::in_root` (the state
+/// belongs to the app).
 pub fn service() {
     let fd = WAKE_R.load(Ordering::Relaxed);
     let mut sink = [0u8; 16];

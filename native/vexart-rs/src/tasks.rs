@@ -19,20 +19,42 @@ type Boxed = Box<dyn Any + Send>;
 /// could not start).
 type Outcome = Result<Boxed, String>;
 
+/// The wake pipe of one app. Workers hold a reference while they run, so the descriptors are
+/// closed when the app is gone and its last worker has reported, never earlier (a worker writing to a
+/// closed descriptor could write to an unrelated file that reused the number).
+struct Wake {
+    r: i32,
+    w: i32,
+}
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        // SAFETY: the descriptors were created by `nonblocking_pipe` and are closed only here.
+        unsafe {
+            libc::close(self.r);
+            libc::close(self.w);
+        }
+    }
+}
+
 struct Local {
     rx: Receiver<(u64, Outcome)>,
     tx: Sender<(u64, Outcome)>,
-    wake_r: i32,
-    wake_w: i32,
+    wake: std::sync::Arc<Wake>,
     next: u64,
     pending: HashMap<u64, Box<dyn FnOnce(Outcome)>>,
 }
 
-// One queue per app thread (tests run several apps on several threads).
-thread_local! {
-    static LOCAL: RefCell<Option<Local>> = const { RefCell::new(None) };
-    static ACTIVE: Cell<usize> = const { Cell::new(0) };
+/// The background tasks of one app: its result queue (created with the first task) and the count of
+/// tasks not yet delivered.
+#[derive(Default)]
+pub(crate) struct Tasks {
+    local: RefCell<Option<Local>>,
+    active: Cell<usize>,
 }
+
+static LOCAL: crate::ctx::Field<RefCell<Option<Local>>> = crate::ctx::Field(|c| &c.tasks.local);
+static ACTIVE: crate::ctx::Field<Cell<usize>> = crate::ctx::Field(|c| &c.tasks.active);
 
 fn nonblocking_pipe() -> [i32; 2] {
     let mut fds = [-1i32; 2];
@@ -50,7 +72,7 @@ fn nonblocking_pipe() -> [i32; 2] {
 
 /// The descriptor the run loop polls: readable when a task finished. `-1` before any task.
 pub fn wake_fd() -> i32 {
-    LOCAL.with(|l| l.borrow().as_ref().map_or(-1, |l| l.wake_r))
+    LOCAL.with(|l| l.borrow().as_ref().map_or(-1, |l| l.wake.r))
 }
 
 /// Number of tasks started and not yet delivered.
@@ -87,7 +109,7 @@ pub fn spawn_result<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
         let l = l.get_or_insert_with(|| {
             let (tx, rx) = channel();
             let fds = nonblocking_pipe();
-            Local { rx, tx, wake_r: fds[0], wake_w: fds[1], next: 1, pending: HashMap::new() }
+            Local { rx, tx, wake: std::sync::Arc::new(Wake { r: fds[0], w: fds[1] }), next: 1, pending: HashMap::new() }
         });
         let id = l.next;
         l.next += 1;
@@ -97,13 +119,13 @@ pub fn spawn_result<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
                 done(outcome.and_then(|b| b.downcast::<T>().map(|v| *v).map_err(|_| "task result of an unexpected type".to_owned())));
             }),
         );
-        (id, l.tx.clone(), l.wake_w)
+        (id, l.tx.clone(), l.wake.clone())
     });
     ACTIVE.with(|a| a.set(a.get() + 1));
     let report = move |outcome: Outcome| {
         let _ = tx.send((id, outcome));
         let b = 1u8;
-        unsafe { libc::write(wake, &b as *const u8 as *const _, 1) };
+        unsafe { libc::write(wake.w, &b as *const u8 as *const _, 1) };
     };
     let reply = report.clone();
     let started = std::thread::Builder::new().name("vexart-task".into()).stack_size(512 * 1024).spawn(move || {
@@ -125,7 +147,7 @@ pub fn run_ready() -> usize {
             let mut l = l.borrow_mut();
             let l = l.as_mut()?;
             let mut sink = [0u8; 64];
-            while unsafe { libc::read(l.wake_r, sink.as_mut_ptr() as *mut _, sink.len()) } > 0 {}
+            while unsafe { libc::read(l.wake.r, sink.as_mut_ptr() as *mut _, sink.len()) } > 0 {}
             let (id, b) = l.rx.try_recv().ok()?;
             l.pending.remove(&id).map(|f| (f, b))
         });

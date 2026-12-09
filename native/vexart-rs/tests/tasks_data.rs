@@ -25,7 +25,7 @@ fn test_spawn_delivers_on_the_app_thread() {
     });
     wait(&a);
     assert_eq!(got.get(), 42);
-    assert_eq!(tasks::active(), 0);
+    assert_eq!(a.in_root(tasks::active), 0);
 }
 
 #[test]
@@ -184,11 +184,11 @@ fn test_a_panicking_task_reports_an_error_and_releases_its_count() {
     wait(&a);
     let r = got.borrow_mut().take().expect("done ran");
     assert!(r.as_ref().is_err_and(|e| e.contains("task blew up")), "{r:?}");
-    assert_eq!(tasks::active(), 0, "the count is released");
+    assert_eq!(a.in_root(tasks::active), 0, "the count is released");
     // The plain `spawn` stays quiet but is counted as finished too.
     a.in_root(|| tasks::spawn(|| -> u32 { panic!("quiet") }, |_| unreachable!()));
     wait(&a);
-    assert_eq!(tasks::active(), 0);
+    assert_eq!(a.in_root(tasks::active), 0);
     // And the next task still runs.
     let ok = Rc::new(Cell::new(0));
     let o = ok.clone();

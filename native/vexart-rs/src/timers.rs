@@ -17,7 +17,7 @@ struct Timer {
 }
 
 #[derive(Default)]
-struct Timers {
+pub(crate) struct Timers {
     list: Vec<Timer>,
     next: u64,
     /// Timers whose callback is running right now (they are out of `list` meanwhile) and the
@@ -26,9 +26,7 @@ struct Timers {
     cleared: Vec<u64>,
 }
 
-thread_local! {
-    static TIMERS: RefCell<Timers> = RefCell::new(Timers::default());
-}
+static TIMERS: crate::ctx::Field<RefCell<Timers>> = crate::ctx::Field(|c| &c.timers);
 
 fn add(after: Duration, every: Option<Duration>, mut callback: Box<dyn FnMut()>) -> TimerId {
     // A timer made inside an error boundary reports its panics there (see `error`).

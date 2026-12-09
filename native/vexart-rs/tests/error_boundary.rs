@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{app, click_text, find_text};
+use common::{click_text, find_text};
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::rc::Rc;
@@ -13,11 +13,26 @@ use vexart_rs::error::{error_boundary, error_handle, set_reporter, ErrorInfo, Re
 use vexart_rs::reactive::{batch, create_effect, create_signal};
 use vexart_rs::{boxed, button, each, text};
 
+thread_local! {
+    static LOG: RefCell<Option<Rc<RefCell<Vec<ErrorInfo>>>>> = const { RefCell::new(None) };
+}
+
+/// A log of what the next `app` reports: the reporter belongs to the app, so `app` installs it first
+/// thing inside the app's root (errors at build time must reach it too).
 fn reports() -> Rc<RefCell<Vec<ErrorInfo>>> {
     let log: Rc<RefCell<Vec<ErrorInfo>>> = Rc::default();
-    let l = log.clone();
-    set_reporter(move |i| l.borrow_mut().push(i.clone()));
+    LOG.with(|l| *l.borrow_mut() = Some(log.clone()));
     log
+}
+
+fn app(w: u32, h: u32, build: impl FnOnce() -> vexart_rs::El) -> vexart_rs::App {
+    let log = LOG.with(|l| l.borrow_mut().take());
+    common::app(w, h, move || {
+        if let Some(log) = log {
+            set_reporter(move |i| log.borrow_mut().push(i.clone()));
+        }
+        build()
+    })
 }
 
 fn fallback(info: &ErrorInfo, retry: Retry) -> vexart_rs::El {

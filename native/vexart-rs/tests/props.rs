@@ -251,13 +251,13 @@ fn test_max_lines_clamps_the_height_and_ends_the_last_line_in_an_ellipsis() {
 fn test_dragging_across_selectable_text_selects_and_copies_via_osc52() {
     let mut app = app(240, 60, || text("hello selectable world").selectable());
     app.frame().expect("frame");
-    vexart_rs::host::take();
+    app.in_root(vexart_rs::host::take);
     app.feed(&common::sgr(0, 2, 8, true));
     app.feed(&common::sgr(32, 60, 8, true));
     app.feed(&common::sgr(0, 60, 8, false));
     let picked = app.selected_text();
     assert!(!picked.is_empty() && "hello selectable world".starts_with(&picked) && picked.len() < 22, "selected {picked:?}");
-    let sent = String::from_utf8(vexart_rs::host::take()).expect("ascii");
+    let sent = String::from_utf8(app.in_root(vexart_rs::host::take)).expect("ascii");
     assert!(sent.starts_with("\x1b]52;c;"), "copied through OSC 52: {sent:?}");
     app.frame().expect("frame");
 }
@@ -275,10 +275,10 @@ fn test_scroll_handle_moves_a_container_and_publishes_its_position() {
     app.frame().expect("frame");
     let handle = slot.borrow().clone().expect("built");
     assert_eq!(handle.max_y().get_clone_untracked(), 400.0);
-    handle.scroll_to(0.0, 120.0);
+    app.in_root(|| handle.scroll_to(0.0, 120.0));
     app.frame().expect("frame");
     assert_eq!(handle.y().get_clone_untracked(), 120.0);
-    handle.scroll_by(0.0, 1000.0);
+    app.in_root(|| handle.scroll_by(0.0, 1000.0));
     app.frame().expect("frame");
     assert_eq!(handle.y().get_clone_untracked(), 400.0, "clamped to the content");
 }

@@ -31,15 +31,15 @@ fn test_transition_moves_a_bound_property_then_leaves_no_timer() {
     });
     let anim = s.borrow().clone().unwrap();
     a.update();
-    assert_eq!(timers::timer_count(), 0, "idle before the first target");
+    assert_eq!(a.in_root(timers::timer_count), 0, "idle before the first target");
     a.in_root(|| anim.set(1.0));
-    assert_eq!(timers::timer_count(), 1);
+    assert_eq!(a.in_root(timers::timer_count), 1);
     pump(&mut a, 20);
     let mid = anim.get_untracked();
     assert!(mid > 0.0 && mid < 1.0, "in flight: {mid}");
     pump(&mut a, 80);
     assert_eq!(anim.get_untracked(), 1.0);
-    assert_eq!(timers::timer_count(), 0, "settled: the tick timer is gone");
+    assert_eq!(a.in_root(timers::timer_count), 0, "settled: the tick timer is gone");
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn test_spring_settles_on_its_target() {
         pump(&mut a, 16);
     }
     assert_eq!(anim.get_untracked(), 10.0);
-    assert_eq!(timers::timer_count(), 0);
+    assert_eq!(a.in_root(timers::timer_count), 0);
 }
 
 #[test]

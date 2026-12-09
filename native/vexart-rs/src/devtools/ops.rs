@@ -15,6 +15,8 @@ pub(super) enum Outcome {
 }
 
 pub(super) fn run(server: &mut Devtools, app: &mut App, req: &Value) -> Result<Outcome, String> {
+    // The operations read the app's context (opted-in state) and drive its entry points.
+    let _guard = app.enter();
     let op = req.get("op").and_then(Value::as_str).ok_or("missing `op`")?;
     let now = |v: Value| Ok(Outcome::Now(v));
     match op {

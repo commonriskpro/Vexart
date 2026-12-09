@@ -82,10 +82,15 @@ pub type Retry = Rc<dyn Fn()>;
 
 type Reporter = Rc<dyn Fn(&ErrorInfo)>;
 
-thread_local! {
-    static LIVE: Cell<usize> = const { Cell::new(0) };
-    static REPORTER: RefCell<Option<Reporter>> = const { RefCell::new(None) };
+/// The boundary bookkeeping of one app.
+#[derive(Default)]
+pub(crate) struct State {
+    live: Cell<usize>,
+    reporter: RefCell<Option<Reporter>>,
 }
+
+static LIVE: crate::ctx::Field<Cell<usize>> = crate::ctx::Field(|c| &c.errors.live);
+static REPORTER: crate::ctx::Field<RefCell<Option<Reporter>>> = crate::ctx::Field(|c| &c.errors.reporter);
 
 /// Install the function called with every failure a boundary contains (logging, telemetry, a
 /// toast). It runs inside the reactive root, on the app thread. Replaces the previous reporter.

@@ -287,7 +287,7 @@ pub fn mount(options: AppOptions, root: impl FnOnce(&AppContext) -> El) -> Resul
     }
     let size = runtime::term_pixels().map(|(w, h, _, _)| (w, h)).unwrap_or(options.fallback_size);
     let mut app = build_app(&options, caps.clone(), size, Presentation::Stdout, Gpu::Eager, root)?;
-    crate::host::set_title(&options.name);
+    app.in_root(|| crate::host::set_title(&options.name));
     runtime::run(&mut app, term_options(&caps))?;
     Ok(())
 }

@@ -113,23 +113,23 @@ fn test_multiline_click_picks_the_line_by_y() {
 #[test]
 fn test_caret_blinks_only_while_focused() {
     let (mut a, _v) = field("abc");
-    let before = timers::timer_count();
+    let before = a.in_root(timers::timer_count);
     let r = text_rect(&a, "abc");
     click(&mut a, r[0] as u32 + 2, (r[1] + r[3] / 2.0) as u32);
     a.update();
-    assert_eq!(timers::timer_count(), before + 1, "focus starts the blink timer");
+    assert_eq!(a.in_root(timers::timer_count), before + 1, "focus starts the blink timer");
     let seen: Vec<_> = (0..2)
         .map(|k| {
             a.in_root(|| timers::run_due(Instant::now() + CARET_BLINK_X * (k + 1)));
             a.update();
             a.frame().unwrap();
-            timers::timer_count()
+            a.in_root(timers::timer_count)
         })
         .collect();
     assert!(seen.iter().all(|&n| n == before + 1), "the interval keeps running");
     a.feed(b"\x1b"); // Escape clears focus
     a.update();
-    assert_eq!(timers::timer_count(), before, "blur stops the timer");
+    assert_eq!(a.in_root(timers::timer_count), before, "blur stops the timer");
 }
 
 const CARET_BLINK_X: Duration = Duration::from_millis(540);

@@ -64,16 +64,16 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
         #[cfg(not(feature = "devtools"))]
         app.frame()?;
         if terminal.is_some() {
-            crate::host::flush();
+            app.flush_host();
         } else {
-            crate::host::take();
+            app.discard_host();
         }
-        if app.quit_requested() || crate::host::quit_requested() {
+        if app.quit_requested() {
             return Ok(());
         }
         let now = Instant::now();
         // The nearer of the next timer and the next animation frame (and the devtools waits).
-        let due = [timers::next_deadline(now), app.next_animation_in(now)].into_iter().flatten().min();
+        let due = [app.next_timer_in(now), app.next_animation_in(now)].into_iter().flatten().min();
         #[cfg(feature = "devtools")]
         let due = [due, dev.as_ref().and_then(|d| d.timeout_hint(now))].into_iter().flatten().min();
         let timeout = match due {
@@ -87,7 +87,7 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             libc::pollfd { fd: stdin, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: winch, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: app.media_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: crate::tasks::wake_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: app.tasks_wake_fd(), events: libc::POLLIN, revents: 0 },
         ]);
         #[cfg(feature = "hot-restart")]
         fds.push(libc::pollfd { fd: state_fd, events: libc::POLLIN, revents: 0 });
@@ -130,9 +130,9 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
         }
         #[cfg(feature = "hot-restart")]
         if fds[4].revents & libc::POLLIN != 0 {
-            crate::persist::service();
+            app.in_root(crate::persist::service);
         }
-        if timers::next_deadline(Instant::now()).is_some_and(|d| d.is_zero()) {
+        if app.next_timer_in(Instant::now()).is_some_and(|d| d.is_zero()) {
             app.in_root(|| timers::run_due(Instant::now()));
         }
         #[cfg(feature = "devtools")]

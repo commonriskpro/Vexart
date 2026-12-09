@@ -54,11 +54,15 @@ pub fn untrack<T>(f: impl FnOnce() -> T) -> T {
 /// A reactive effect: runs `f` now and again whenever a signal it read changes. Inside an
 /// [`error_boundary`](crate::error::error_boundary) a panic in `f` is contained there (the
 /// unwind stops inside the effect, never crossing the runtime's own frames).
+///
+/// The effect belongs to the app it was created in: whatever writes the signal, `f` runs with that
+/// app's context current (see `ctx` (the per-app context)).
 pub fn create_effect(mut f: impl FnMut() + 'static) {
+    let owner = crate::ctx::current_weak();
     match crate::error::guard_for_new_closure() {
-        None => sycamore_reactive::create_effect(f),
+        None => sycamore_reactive::create_effect(move || crate::ctx::run_as(&owner, &mut f)),
         Some(b) => sycamore_reactive::create_effect(move || {
-            crate::error::guarded(&b, crate::error::Source::Update, &mut f);
+            crate::ctx::run_as(&owner, || crate::error::guarded(&b, crate::error::Source::Update, &mut f));
         }),
     }
 }
@@ -102,9 +106,8 @@ pub fn push_focus(op: FocusOp) {
     QUEUE.with(|q| q.borrow_mut().push(Pending::Focus(op)));
 }
 
-thread_local! {
-    static QUEUE: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
-}
+/// The change queue of the current app (see `ctx` (the per-app context)).
+static QUEUE: crate::ctx::Field<RefCell<Vec<Pending>>> = crate::ctx::Field(|c| &c.queue);
 
 /// Bind `node`'s property to `f`: runs now (queueing the initial value) and again whenever a
 /// signal it read changes.
@@ -222,3 +225,5 @@ impl<T> IntoReactive<T> for Reactive<T> {
         self
     }
 }
+
+pub use crate::ctx::{Scope, ScopeGuard};

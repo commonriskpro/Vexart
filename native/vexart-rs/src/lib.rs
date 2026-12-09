@@ -69,6 +69,7 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub(crate) mod ctx;
 #[cfg(feature = "count-alloc")]
 pub mod alloc_count;
 pub(crate) mod damage;
