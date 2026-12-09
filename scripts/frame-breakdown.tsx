@@ -1141,6 +1141,10 @@ async function printMemory(name: string) {
   const after = process.memoryUsage()
   const { heapStats } = await import("bun:jsc")
   const stats = heapStats()
+  if (process.env.FB_MEM === "types") {
+    const top = Object.entries(stats.objectTypeCounts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([type, count]) => `${type}=${count}`).join(" ")
+    console.log(`   jstypes ${name}: ${top}`)
+  }
   const { getNativeResourceStats } = await import("../packages/engine/src/loop/resource-stats")
   const kinds = getNativeResourceStats()?.resourcesByKind ?? {}
   const native = Object.entries(kinds).map(([kind, v]) => `${kind}=${v.count}/${mb(v.bytes)}MB`).join(" ")
