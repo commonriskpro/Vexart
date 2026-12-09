@@ -45,6 +45,20 @@ pub fn canvas(w: u32, h: u32, draw: impl Fn(&mut Pixmap) + 'static) -> El {
     el
 }
 
+/// Like [`canvas`], drawn through the command API of [`CanvasContext`](crate::canvas::CanvasContext)
+/// (rectangles, bezier curves, polygons, gradients, glows, nebulae, ...): `draw` records the
+/// commands, which are rasterized at `w` x `h` and uploaded as one texture. A canvas larger than
+/// the rasterizer limit stays empty.
+pub fn canvas_ctx(w: u32, h: u32, draw: impl Fn(&mut crate::canvas::CanvasContext) + 'static) -> El {
+    canvas(w, h, move |pm| {
+        let mut ctx = crate::canvas::CanvasContext::new();
+        draw(&mut ctx);
+        if let Some(done) = ctx.rasterize(w, h) {
+            *pm = done;
+        }
+    })
+}
+
 pub struct El {
     pub(crate) text: Option<String>,
     pub(crate) style: Style,
