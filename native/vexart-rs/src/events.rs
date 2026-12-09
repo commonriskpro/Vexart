@@ -168,6 +168,20 @@ pub enum EventKind<'a> {
     Enter,
     /// The pointer left the node and all its descendants (does not bubble).
     Leave,
+    /// The pointer moved over the node or one of its descendants (bubbles). Not sent while a
+    /// node holds the pointer capture (that node gets `Drag` instead).
+    Move {
+        /// Pointer x, in frame pixels.
+        x: f32,
+        /// Pointer y, in frame pixels.
+        y: f32,
+    },
+    /// The pointer arrived on this node (the deepest one under it) from another node or from
+    /// outside the frame (bubbles, like the DOM's `mouseover`; `Enter` does not).
+    Over,
+    /// The pointer left this node (the deepest one under it) for another node (bubbles, like
+    /// the DOM's `mouseout`; `Leave` does not).
+    Out,
     /// A key press on the focused node.
     Key(KeyEvent),
     /// Pasted text delivered to the focused node.
@@ -329,5 +343,43 @@ impl Handlers {
     /// Whether no handler is registered.
     pub fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
+    }
+}
+
+/// Pointer-motion event classes (`on_mouse_move`, `on_mouse_over`, `on_mouse_out`). Kept apart
+/// from [`Class`] so a node that uses none of them pays nothing: the handlers live in a table of
+/// the tree that stays empty until an element registers one (see `Tree::motion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    /// The pointer moved.
+    Move,
+    /// The pointer arrived on the deepest node under it.
+    Over,
+    /// The pointer left the deepest node it was on.
+    Out,
+}
+
+/// The motion handlers of one node, at most one per [`Motion`] class.
+#[derive(Default, Clone)]
+pub struct MotionHandlers {
+    slots: [Option<Handler>; 3],
+}
+
+impl MotionHandlers {
+    /// The handler registered for `class`, if any.
+    pub fn get(&self, class: Motion) -> Option<&Handler> {
+        self.slots[class as usize].as_ref()
+    }
+
+    /// Registers `handler` for `class`, chained after a previous one.
+    pub fn add(&mut self, class: Motion, handler: Handler) {
+        let slot = &mut self.slots[class as usize];
+        *slot = Some(match slot.take() {
+            Some(prev) => Rc::new(move |e: &mut Event<'_>| {
+                prev(e);
+                handler(e);
+            }),
+            None => handler,
+        });
     }
 }

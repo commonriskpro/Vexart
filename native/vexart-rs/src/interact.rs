@@ -218,6 +218,38 @@ impl App {
         Outcome { prevented: ev.prevented, stopped: ev.stopped, capture: ev.capture, release: ev.release, focus: ev.focus_request, reveal: ev.reveal }
     }
 
+    /// Like `fire` for the motion classes (`on_mouse_move`, `on_mouse_over`, `on_mouse_out`),
+    /// which bubble from `start`. Nothing runs when no element registered one.
+    fn fire_motion(&mut self, start: NodeId, class: Motion, kind: EventKind<'_>) {
+        if self.tree.motion.is_empty() || self.tree.node(start).is_none() {
+            return;
+        }
+        let mut ev = Event::new(kind, start);
+        let tree = &self.tree;
+        let mut probe = crate::app::TreeProbe { tree, core: &mut self.core };
+        ev.probe = Some(&mut probe);
+        let mut run = || {
+            let mut cur = Some(start);
+            while let Some(id) = cur {
+                if let Some(h) = tree.motion.get(&id).and_then(|m| m.get(class)).cloned() {
+                    ev.current = id;
+                    ev.rect = tree.abs_rect(id).unwrap_or([0.0; 4]);
+                    h(&mut ev);
+                    if ev.stopped {
+                        break;
+                    }
+                }
+                cur = tree.parent(id);
+            }
+        };
+        match &self.root {
+            Some(root) => root.run_in(&mut run),
+            None => run(),
+        }
+        let out = Outcome { prevented: ev.prevented, stopped: ev.stopped, capture: ev.capture, release: ev.release, focus: ev.focus_request, reveal: ev.reveal };
+        self.apply_focus_request(out);
+    }
+
     fn apply_focus_request(&mut self, out: Outcome) {
         if let Some(f) = out.focus {
             self.set_focus(Some(f));
@@ -403,7 +435,10 @@ impl App {
                     self.apply_focus_request(o);
                     return;
                 }
-                self.update_hover(m.x, m.y)
+                self.update_hover(m.x, m.y);
+                if let Some(leaf) = self.hover_leaf() {
+                    self.fire_motion(leaf, Motion::Move, EventKind::Move { x: m.x, y: m.y });
+                }
             }
             MouseKind::Down(button) => {
                 self.update_hover(m.x, m.y);
@@ -593,9 +628,18 @@ impl App {
         while common < old.len() && common < next.len() && old[old.len() - 1 - common] == next[next.len() - 1 - common] {
             common += 1;
         }
+        // The DOM's order: out, leave (inner first), over, enter (outer first).
+        let (old_leaf, new_leaf) = (old.first().copied(), next.first().copied());
+        let moved = old_leaf != new_leaf;
+        if let (true, Some(leaf)) = (moved, old_leaf) {
+            self.fire_motion(leaf, Motion::Out, EventKind::Out);
+        }
         for &id in &old[..old.len() - common] {
             self.tree.set_flag(id, FLAG_HOVER, false);
             self.fire(id, Class::Leave, EventKind::Leave, false);
+        }
+        if let (true, Some(leaf)) = (moved, new_leaf) {
+            self.fire_motion(leaf, Motion::Over, EventKind::Over);
         }
         for &id in next[..next.len() - common].iter().rev() {
             self.tree.set_flag(id, FLAG_HOVER, true);
