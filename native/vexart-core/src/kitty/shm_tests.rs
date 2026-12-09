@@ -140,7 +140,10 @@ fn test_emergency_cleanup_unlinks_all_handles() {
     let _lock = TEST_MUTEX.lock().unwrap();
     let name_str = unique_shm_name();
     let data = vec![0x5au8; 64];
-    let shared = new_shared();
+    // A registry of its own: the process-wide one holds every context alive in this test
+    // binary, and unlinking their segments from here would break whichever tests run beside.
+    let registry = EmergencyRegistry::new();
+    let shared = registry.new_shared();
     let handle = lock_shm(&shared).prepare(name_str.as_bytes(), &data, 0o600).unwrap();
     assert_ne!(handle, 0);
 
@@ -149,7 +152,7 @@ fn test_emergency_cleanup_unlinks_all_handles() {
     assert!(probe.is_ok());
     drop(probe);
 
-    cleanup_all_shm_handles(true);
+    registry.cleanup_all(true);
 
     let probe_after = shm_open(c_name.as_c_str(), OFlag::O_RDONLY, Mode::empty());
     assert!(matches!(probe_after, Err(nix::errno::Errno::ENOENT)));
@@ -222,7 +225,7 @@ fn test_ring_buffer_advances_and_recycles_slots() {
     let (s3, name3) = acquire(&mut ring, &payload_d).expect("acquire slot 0 gen 2");
     assert_eq!(s3, 0);
     let g3 = ring.slots()[0].generation;
-    assert_eq!(g3, g0 + 1);
+    assert!(g3 > g2, "a new segment takes a name no earlier segment of the process had");
     assert!(name3.to_str().unwrap().contains(&format!("-s0-g{g3:x}")));
     assert_ne!(name0, name3);
 
@@ -505,4 +508,27 @@ fn test_reap_orphaned_shm_preserves_live_external_pid() {
     assert!(non_vx_file.exists(), "Unrelated file must NOT be reaped");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// The names two rings of one process create never meet, however far either runs: a ring that
+/// outran a fixed per-ring stride of generations used to reach the names of a ring created
+/// later and unlink its in-flight segment before creating its own.
+#[test]
+fn test_rings_of_one_process_never_share_a_segment_name() {
+    let mut first = ShmRingBuffer::new();
+    let mut second = ShmRingBuffer::new();
+    let (_, held) = acquire(&mut second, &[2u8; 16]).expect("the second ring's frame");
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(held.clone());
+    for round in 0..4000 {
+        let (_, name) = acquire(&mut first, &[1u8; 16]).expect("the first ring's frame");
+        assert!(seen.insert(name.clone()), "round {round}: {name:?} was already a segment name of this process");
+        assert!(
+            shm_open(held.as_c_str(), OFlag::O_RDONLY, Mode::empty()).is_ok(),
+            "round {round}: the second ring's segment vanished while the first ring ran"
+        );
+        // The terminal consumes the frame at once.
+        shm_unlink(name.as_c_str()).unwrap();
+    }
+    second.cleanup_all();
 }

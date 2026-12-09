@@ -282,29 +282,69 @@ pub(crate) fn lock_shm(shm: &SharedShm) -> MutexGuard<'_, ShmState> {
     shm.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-// Every live `SharedShm`, weakly. This is the only process-wide piece of SHM state and it
-// is process-wide by nature: `atexit` and the panic hook have no context to reach. It owns
-// nothing; a context that drops removes itself by dropping its `Arc`.
-static EMERGENCY: Mutex<Vec<Weak<Mutex<ShmState>>>> = Mutex::new(Vec::new());
+/// Every live `SharedShm` of one process, weakly: what `atexit` and the abort-path panic hook
+/// reach, since they have no context in hand. It owns nothing; a context that drops removes
+/// itself by dropping its `Arc`. The process has exactly one (`EMERGENCY`); the type exists so a
+/// test can exercise the same code over a registry of its own, without reaching the segments of
+/// every other context alive in the test binary.
+pub(crate) struct EmergencyRegistry {
+    live: Mutex<Vec<Weak<Mutex<ShmState>>>>,
+}
+
+impl EmergencyRegistry {
+    pub(crate) const fn new() -> Self {
+        Self { live: Mutex::new(Vec::new()) }
+    }
+
+    /// Create a SHM state and make it reachable through this registry.
+    pub(crate) fn new_shared(&self) -> SharedShm {
+        let shared: SharedShm = Arc::new(Mutex::new(ShmState::new()));
+        let mut live = self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.retain(|weak| weak.strong_count() > 0);
+        live.push(Arc::downgrade(&shared));
+        shared
+    }
+
+    /// Unlink and release everything every state of this registry still owns.
+    ///
+    /// `blocking` is true at process exit (no panicking thread can hold a lock) and false
+    /// from the panic hook, which must not wait on a lock its own thread may hold.
+    pub(crate) fn cleanup_all(&self, blocking: bool) {
+        let live: Vec<SharedShm> = {
+            let live = self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.iter().filter_map(Weak::upgrade).collect()
+        };
+        for shm in live {
+            if blocking {
+                lock_shm(&shm).cleanup_all();
+                continue;
+            }
+            match shm.try_lock() {
+                Ok(mut state) => state.cleanup_all(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().cleanup_all(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+}
+
+// The process-wide registry: process-wide by nature, `atexit` and the panic hook have no context.
+static EMERGENCY: EmergencyRegistry = EmergencyRegistry::new();
 
 /// Create a context's SHM state and make it reachable to emergency cleanup.
 pub(crate) fn new_shared() -> SharedShm {
     ensure_emergency_cleanup_registered();
-    let shared: SharedShm = Arc::new(Mutex::new(ShmState::new()));
-    let mut live = EMERGENCY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    live.retain(|weak| weak.strong_count() > 0);
-    live.push(Arc::downgrade(&shared));
-    shared
+    EMERGENCY.new_shared()
 }
 
 static EMERGENCY_CLEANUP_INIT: std::sync::Once = std::sync::Once::new();
 
 extern "C" fn atexit_shm_cleanup() {
-    cleanup_all_shm_handles(true);
+    EMERGENCY.cleanup_all(true);
 }
 
-/// Ensures the emergency C atexit handler and Rust panic hook are registered.
-/// Thread-safe and executes exactly once per process.
+/// Ensures the emergency C atexit handler and, where a panic ends the process, the panic hook
+/// are registered. Thread-safe and executes exactly once per process.
 pub(crate) fn ensure_emergency_cleanup_registered() {
     shm_posix::ensure_orphaned_shm_reaped();
     EMERGENCY_CLEANUP_INIT.call_once(|| {
@@ -312,35 +352,21 @@ pub(crate) fn ensure_emergency_cleanup_registered() {
             nix::libc::atexit(atexit_shm_cleanup);
         }
 
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            // The panicking thread may itself hold a SHM lock: never block on it.
-            cleanup_all_shm_handles(false);
-            prev_hook(info);
-        }));
+        // `panic = "abort"` ends the process without unwinding and without running `atexit`,
+        // so the hook is the last chance to unlink what the process owns. Where panics unwind
+        // (tests, and any embedder that opts out of abort) a panic is not the end: contexts
+        // drop their segments as the stack unwinds, a caught panic must not unlink segments
+        // that other contexts still have in flight, and `atexit` covers the actual exit.
+        #[cfg(panic = "abort")]
+        {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                // The panicking thread may itself hold a SHM lock: never block on it.
+                EMERGENCY.cleanup_all(false);
+                prev_hook(info);
+            }));
+        }
     });
-}
-
-/// Unlink and release everything every live context's SHM state still owns.
-///
-/// `blocking` is true at process exit (no panicking thread can hold a lock) and false
-/// from the panic hook, which must not wait on a lock its own thread may hold.
-pub(crate) fn cleanup_all_shm_handles(blocking: bool) {
-    let live: Vec<SharedShm> = {
-        let live = EMERGENCY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        live.iter().filter_map(Weak::upgrade).collect()
-    };
-    for shm in live {
-        if blocking {
-            lock_shm(&shm).cleanup_all();
-            continue;
-        }
-        match shm.try_lock() {
-            Ok(mut state) => state.cleanup_all(),
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().cleanup_all(),
-            Err(TryLockError::WouldBlock) => {}
-        }
-    }
 }
 
 #[cfg(test)]
