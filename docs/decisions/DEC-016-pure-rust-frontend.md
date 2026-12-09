@@ -33,14 +33,14 @@ End to end behind the stand-in consumer, `dashboard` scene animated at 1920x1080
 | Steady RSS, direct | 192 MB | 37 MB |
 | Startup (1 frame, producer only) | ~187 ms | ~94 ms |
 
-Partial emission (opt-in, `VEXART_PARTIAL_EMIT`; Rust frontend integrated 2026-12-09, same conditions, e2e p50 ms, whole -> partial; details in `native/vexart-rs/README.md`):
+Partial emission as it was measured while it was still opt-in (`VEXART_PARTIAL_EMIT`; Rust frontend integrated 2026-12-09, same conditions, e2e p50 ms, whole -> partial; details in `native/vexart-rs/README.md`). These rows are the "before" of the default-on work recorded under "Owner decisions of 2026-12-09" below, which also has the refreshed numbers:
 
 | Scene | TypeScript shm | Rust shm | TypeScript direct | Rust direct |
 |---|---|---|---|---|
 | dashboard (about 45 % of pixels change) | 4.10 -> 4.21 | 2.70 -> 3.07 | 8.54 -> 8.69 | 7.24 -> 7.59 |
 | text-heavy (one line of 40 changes) | 3.53 -> 1.56 | 2.47 -> 1.00 | 8.30 -> 1.85 | 7.25 -> 1.53 |
 
-Partial emission helps when little changes and costs 0.1 to 0.4 ms (and 11 to 22 MB of footprint, 1 to 6 MB of RSS, on the Rust side) when most of the frame changes. It is not validated on a real terminal.
+Partial emission helps when little changes and cost 0.1 to 0.4 ms (and 11 to 22 MB of footprint, 1 to 6 MB of RSS, on the Rust side) when most of the frame changed; the Rust cost is removed by the 2026-12-09 work below.
 
 Later findings (2026-12-09): the TypeScript peak RSS includes a 45 to 50 MB transient from JavaScriptCore's DFG compiling Flexily's `layoutNode`, which the Rust frontend does not have (Rust peak RSS 44 to 46 MB). The Rust frontend idles at 30 to 32 MB and 0% CPU. Of a 1.65 ms producer frame, about 0.12 ms is frontend work and about 1.53 ms is readback plus Kitty encoding, shared by both frontends.
 
@@ -74,7 +74,7 @@ Limits of this evidence:
 
 ## Status and exit criteria
 
-The Rust frontend is EXPERIMENTAL. Its API is not stable, it is not published, and `vexart-rs` has `publish = false`. Validation so far: its test suite and the benchmarks above; the owner manually validated the interactive example in Ghostty. Nothing else has been validated on a real terminal. The opt-in partial-emission mode (`VEXART_PARTIAL_EMIT=1`, Kitty `a=f` patches) works in both frontends (the Rust one tracks damage itself and is checked byte for byte against a full repaint by `native/vexart-rs/tests/partial_emit.rs`) and is NOT validated on a real terminal.
+The Rust frontend is EXPERIMENTAL. Its API is not stable, it is not published, and `vexart-rs` has `publish = false`. Validation so far: its test suite and the benchmarks above; the owner manually validated the interactive example in Ghostty, and on 2026-12-09 validated partial emission (probe, visual check, the Rust showcase) on Ghostty 1.4.0. Nothing else has been validated on a real terminal. The partial-emission mode (Kitty `a=f` patches, default on since 2026-12-09 behind a runtime probe, `VEXART_PARTIAL_EMIT=0` opts out) works in both frontends (the Rust one tracks damage itself and is checked byte for byte against a full repaint by `native/vexart-rs/tests/partial_emit.rs`); it has not been tested on Kitty or WezTerm.
 
 It leaves EXPERIMENTAL only when all of these hold (proposed). Current state of each, as of the integration of `feat/rs-parity` (2026-12-09):
 
@@ -89,4 +89,27 @@ It leaves EXPERIMENTAL only when all of these hold (proposed). Current state of 
 - Whether to accept this decision as written, including the status name and the five exit criteria.
 - The number (DEC-016) and the location (`docs/decisions/`) now that `docs/PRD.md` no longer exists.
 - Whether the two-runtime-artifacts rule is read as stated under Invariants.
-- Whether partial emission belongs in the exit criteria or stays a separate opt-in track.
+- Whether partial emission belongs in the exit criteria or stays a separate track (it is now on by default in both frontends, see below; its real-terminal matrix is part of exit criterion 1).
+
+## Owner decisions of 2026-12-09
+
+Recorded as the owner stated them on 2026-12-09; they are decisions, not proposals, and they do not change the status of the rest of this document (still "PROPOSED" for the points above that the owner has not confirmed, still EXPERIMENTAL, and none of the exit criteria is marked done by them).
+
+1. **Rust-first direction.** The Rust frontend (`native/vexart-rs`) is the one going forward. The TypeScript frontend is expected to be dropped later if the Rust frontend keeps winning (performance, memory, parity). Nothing is removed or degraded now: the TypeScript path stays supported, its output stays byte-identical by default, and DEC-014 stands.
+2. **Partial (dirty-region) emission is the default in both frontends**, used while the damaged area is at most 50 % of the screen and whole frames above that. It is armed only after the terminal answers the runtime capability probe (never `force` by default), never inside tmux, and `VEXART_PARTIAL_EMIT=0|false|off` opts out (`force` skips the probe). Validated by the owner on Ghostty 1.4.0 (probe `a=f SUPPORTED`, visual check, the Rust showcase); NOT tested on Kitty or WezTerm, whose protection is the probe plus the rejection fallback. Pure configurations (`ContextConfig::default()`, `AppConfig::default()`) stay off so headless tests and `Writer`/`Discard` embedders get no probe bytes; `from_env()` turns the mode on. Design: `docs/packages/native-wgpu-boundary.md` section 6.5.
+3. **Idle memory trim stays default on.**
+4. **No cell-coordinate mouse fallback.** Mouse input is SGR-Pixel only; there is no fallback to cell coordinates for terminals without it.
+
+Consequences recorded with the implementation:
+
+- Making partial emission the default would have cost the Rust frontend a separate scene target and a recomposition on frames that end up whole. Fixed at the root: the frontend asks the engine (`Context::plan_recompose`, the same 50 % rule the emitter applies) before drawing, paints a frame that cannot be a patch straight onto the presented target as with the mode off, and declares it with `Context::mark_composed`. A scene that never produces a patchable frame never allocates the second target. The TypeScript compositor has no scene target and recomposes by damage only once the mode is armed.
+- Measurements, default mode against `VEXART_PARTIAL_EMIT=0`, end to end behind the stand-in consumer, 5 interleaved runs, 2026-12-09, shared machine (details and conditions in `native/vexart-rs/README.md`, "Partial emission (default on)"). e2e p50 ms, opted out -> default:
+
+  | Scene | Rust shm | Rust direct | TypeScript shm | TypeScript direct |
+  |---|---|---|---|---|
+  | dashboard (about 45 % of pixels change) | 2.85 -> 2.88 | 7.60 -> 7.77 | 4.28 -> 4.29 | 8.64 -> 8.88 |
+  | text-heavy (one line of 40) | 2.61 -> 1.01 | 7.56 -> 1.61 | 3.58 -> 1.55 | 8.40 -> 1.61 |
+  | heavy-bg (a few cells) | 3.54 -> 1.89 | 10.02 -> 2.15 | n/a | n/a |
+
+  The Rust dashboard was 3.23 (shm) and 7.71 (direct) with the previous partial mode, which painted every frame on a scene target: the cost on high-damage frames is gone, and so is its 11 MB of footprint on that scene. The low-damage scenes keep their win and cost 16 to 23 MB more footprint (2 to 6 MB RSS). The one slower row is the TypeScript dashboard on direct, +0.2 ms (about 3 %). The stand-in is not a terminal; the first RSS and startup rows above are from 2026-12-08 and were not re-measured.
+- Still open and unchanged: every exit criterion above (real-terminal matrix for Kitty, WezTerm and tmux, CI running the Rust tests, API stability review, owner review of the user documentation).
