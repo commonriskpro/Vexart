@@ -22,7 +22,7 @@ pub mod error;
 pub mod wire;
 
 pub use context::{
-    decode_text_batch, Context, ContextConfig, FontHandle, Gpu, ImageId, LayoutOptions, Output,
+    decode_text_batch, Context, ContextConfig, FontHandle, Gpu, GpuInfo, ImageId, LayoutOptions, Output,
     PlaceholderParams, Recomposed, ResourceStats, ShmHandle, TargetId, TextRun, TextStyle, DEFAULT_BUDGET_BYTES,
     MIN_BUDGET_BYTES,
 };

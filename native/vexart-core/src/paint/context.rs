@@ -28,6 +28,8 @@ pub(crate) struct WgpuContext {
     /// How full-target readback reaches the CPU. Decided once at device creation
     /// from the adapter's features (see `ReadbackPath`); never changes afterwards.
     pub(crate) readback_path: crate::composite::readback::ReadbackPath,
+    /// What the adapter reports about itself (`Context::gpu_info`).
+    pub(crate) adapter_info: wgpu::AdapterInfo,
     pub(crate) queue: wgpu::Queue,
     pub(crate) device: wgpu::Device,
 }
@@ -75,6 +77,7 @@ impl WgpuContext {
         })
         .map_err(|e| Error::GpuInit(format!("no suitable WGPU adapter found: {e:?}")))?;
 
+        let adapter_info = adapter.get_info();
         let pipeline_cache_supported = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let mut required_features = if pipeline_cache_supported {
             wgpu::Features::PIPELINE_CACHE
@@ -180,6 +183,7 @@ impl WgpuContext {
             _pipeline_cache: wgpu_pipeline_cache,
             _pipeline_cache_mgr: pipeline_cache_mgr,
             readback_path,
+            adapter_info,
         })
     }
 
