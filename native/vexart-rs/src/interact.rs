@@ -56,6 +56,7 @@ impl Default for State {
 struct Outcome {
     prevented: bool,
     focus: Option<NodeId>,
+    reveal: Option<(NodeId, f32)>,
 }
 
 impl App {
@@ -151,12 +152,17 @@ impl App {
             Some(root) => root.run_in(&mut run),
             None => run(),
         }
-        Outcome { prevented: ev.prevented, focus: ev.focus_request }
+        Outcome { prevented: ev.prevented, focus: ev.focus_request, reveal: ev.reveal }
     }
 
     fn apply_focus_request(&mut self, out: Outcome) {
         if let Some(f) = out.focus {
             self.set_focus(Some(f));
+        }
+        if let Some((node, pad)) = out.reveal {
+            // The handler's signal writes are applied first, so the layout it reveals is current.
+            self.update();
+            self.tree.scroll_into_view_padded(node, pad);
         }
     }
 
@@ -208,7 +214,9 @@ impl App {
     fn key(&mut self, ke: KeyEvent) {
         let Some(target) = self.key_target() else { return };
         let out = self.fire(target, Class::Key, EventKind::Key(ke), true);
-        self.apply_focus_request(Outcome { prevented: out.prevented, focus: out.focus });
+        let prevented = out.prevented;
+        self.apply_focus_request(out);
+        let out = Outcome { prevented, focus: None, reveal: None };
         if out.prevented {
             return;
         }

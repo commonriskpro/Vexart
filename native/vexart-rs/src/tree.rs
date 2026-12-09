@@ -822,10 +822,19 @@ impl Tree {
 
     /// Scroll the ancestors of `id` so that the node is inside their viewports.
     pub fn scroll_into_view(&mut self, id: NodeId) {
+        self.scroll_into_view_padded(id, 0.0);
+    }
+
+    /// Like `scroll_into_view`, keeping `pad` pixels between the node and the viewport edge.
+    pub fn scroll_into_view_padded(&mut self, id: NodeId, pad: f32) {
         if !self.live(id) {
             return;
         }
-        let size = self.lay(id.idx);
+        let mut size = self.lay(id.idx);
+        size[0] -= pad;
+        size[1] -= pad;
+        size[2] += 2.0 * pad;
+        size[3] += 2.0 * pad;
         // Position of the node in the content coordinates of the ancestor being looked at.
         let (mut x, mut y) = (size[0], size[1]);
         let mut cur = self.nodes[id.idx as usize].parent;

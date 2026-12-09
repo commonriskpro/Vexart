@@ -88,8 +88,8 @@ fn test_z_orders_paint_and_hit() {
     });
     a.build_only();
     // The higher z paints last although it comes first in tree order.
-    let cmds: Vec<u8> = a.paint().segments().iter().flat_map(|s| s.commands.commands().map(|c| c.instances[16 + 0])).collect();
-    assert_eq!(cmds.len(), 1, "one coalesced batch of two shapes");
+    let cmds: Vec<u32> = a.paint().segments().iter().flat_map(|s| s.commands.commands().map(|c| c.count)).collect();
+    assert_eq!(cmds, [2], "one coalesced batch of two shapes");
     let hit = a.tree().hit_test(75.0, 75.0).unwrap();
     assert_eq!(a.tree().rect(hit).unwrap()[..2], [0.0, 0.0], "the red box (z 5) is on top where they overlap");
     let hit2 = a.tree().hit_test(140.0, 140.0).unwrap();

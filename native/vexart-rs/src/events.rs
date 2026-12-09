@@ -115,11 +115,12 @@ pub struct Event<'a> {
     pub(crate) stopped: bool,
     pub(crate) prevented: bool,
     pub(crate) focus_request: Option<NodeId>,
+    pub(crate) reveal: Option<(NodeId, f32)>,
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn new(kind: EventKind<'a>, target: NodeId) -> Self {
-        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None }
+        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None }
     }
 
     /// Do not run the handlers of the ancestors.
@@ -130,6 +131,12 @@ impl<'a> Event<'a> {
     /// Suppress the default action (Tab focus movement, wheel scrolling, Enter/Space press).
     pub fn prevent_default(&mut self) {
         self.prevented = true;
+    }
+
+    /// Once the handler returns and the tree is up to date, scroll the ancestors of `node` so that
+    /// it is inside their viewports with `pad` pixels to spare (a caret that follows typing).
+    pub fn reveal(&mut self, node: NodeId, pad: f32) {
+        self.reveal = Some((node, pad));
     }
 
     /// Move keyboard focus to the node whose handler is running (once the handler returns).

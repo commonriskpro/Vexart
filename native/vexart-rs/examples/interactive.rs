@@ -69,15 +69,7 @@ fn view(m: &Model) -> El {
                 .child(button("reset", move || count.set(0))),
         )
         .child(text("name").size(12.0).color(rgba(0x737373ff)))
-        .child(
-            boxed()
-                .width(px(280.0))
-                .padding_xy(10.0, 7.0)
-                .radius(6.0)
-                .bg(rgba(PANEL))
-                .border(Border { width: 1.0, color: rgba(0x404040ff) })
-                .child(text_input(input, "type here")),
-        )
+        .child(text_input(input, "type here").width(px(280.0)))
         .child(text(move || format!("hello, {}", input.get_clone())).color(rgba(0xa3a3a3ff)))
         .child(text(move || format!("selected: item {:03}", selected.get())).color(rgba(0xa3a3a3ff)))
         .child(text(move || format!("clock: {} s", clock.get())).color(rgba(0x737373ff)));

@@ -508,6 +508,12 @@ impl El {
         self.on(Class::Blur, f)
     }
 
+    /// Run `f` with the node's id when it is created (a ref: keep the id to reveal or measure it).
+    pub fn on_mount(mut self, f: impl FnOnce(NodeId) + 'static) -> Self {
+        self.binds.push(Box::new(f));
+        self
+    }
+
     pub fn child(mut self, c: El) -> Self {
         self.children.push(c);
         self
