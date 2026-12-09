@@ -493,7 +493,8 @@ pub const fn rgba(word: u32) -> Color {
 ///
 /// ```
 /// use vexart_rs::style::{hex, rgba};
-/// assert_eq!(hex("#1e1e2e"), Some(rgba(0x1e1e2eff)));
+/// let ink: Option<vexart_rs::Color> = hex("#1e1e2e"); // `Color` is re-exported at the crate root
+/// assert_eq!(ink, Some(rgba(0x1e1e2eff)));
 /// assert_eq!(hex("fff"), Some(rgba(0xffffffff)));
 /// assert_eq!(hex("#00000080"), Some(rgba(0x00000080)));
 /// assert_eq!(hex("#12345"), None);
