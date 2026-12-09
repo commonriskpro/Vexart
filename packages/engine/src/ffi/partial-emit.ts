@@ -7,6 +7,11 @@
  * skips the terminal capability probe) or by `setPartialEmit`. See
  * docs/packages/native-wgpu-boundary.md.
  *
+ * LIMITATION: the capability probe is NOT an end-to-end check. It edits a scratch image that
+ * is never displayed, so a terminal may answer OK and still not repaint a displayed image
+ * after an in-place edit, leaving a frozen or stale screen with the mode "armed". Only a
+ * person looking at the screen can tell: run scripts/partial-visual-check.tsx in the terminal.
+ *
  * This module holds the TypeScript half: the pure damage computation (what part of the final
  * frame changed between two compositions) and thin wrappers over the native entry points.
  * The native half owns the retained final target, the scissored recomposition, the regional

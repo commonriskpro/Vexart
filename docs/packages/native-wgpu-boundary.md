@@ -298,6 +298,13 @@ Enables full-resolution graphics inside tmux 3.4+:
 It has been validated against a protocol stand-in (`scripts/terminal-standin.ts`), not against Kitty or
 Ghostty. Do not enable it by default until the validation commands at the end of this section have been run on a real terminal.
 
+> **WARNING: the capability probe is NOT an end-to-end check.** The probe edits a scratch image that is
+> never displayed. A terminal can answer `OK` and still fail to repaint a *displayed* image after an
+> in-place edit, and the mode would then be armed with a frozen or stale screen. No program can see what
+> the terminal draws; only a person can. Before relying on the mode in any terminal, run
+> `bun --conditions=browser scripts/partial-visual-check.tsx` there and compare it with `--mode=full`.
+> The mode stays strictly opt-in.
+
 **What it does.** Instead of reading back and transmitting the whole final frame, the engine keeps the final
 target between frames, recomposes only the damaged rectangles (scissored, after resetting them to transparent),
 reads back only that region and sends it as Kitty animation-frame edits (`a=f,r=1,x,y,s,v,X=1,q=1`) of the
@@ -338,8 +345,11 @@ are not lost.
 VEXART_PARTIAL_EMIT=1 bun --conditions=browser scripts/kitty-animation-probe.ts   # protocol probe
 VEXART_PARTIAL_EMIT=1 bun --conditions=browser run scripts/frame-breakdown.tsx --consumer=auto --transport=shm --scenarios=dirty-region,text-heavy,dashboard-animated   # auto = the real terminal you run it in
 bun --conditions=browser scripts/partial-equivalence.tsx --transport=shm   # stand-in equivalence (no terminal needed)
+bun --conditions=browser scripts/partial-visual-check.tsx --mode=partial   # LOOK at it: moving box, counter, hover; legend says what correct/frozen/stale look like
+bun --conditions=browser scripts/partial-visual-check.tsx --mode=full      # the reference
 ```
-Look for tearing or stale rectangles while a window animates, and compare against `VEXART_PARTIAL_EMIT` unset.
+Look for tearing, frozen output or stale rectangles while the scene animates, and compare against the mode off.
+The script prints the mode's status on exit. Run it directly in the terminal (not through tmux, which is never patched).
 
 ---
 

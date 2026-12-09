@@ -1242,7 +1242,7 @@ The following matrix documents the most frequent critical hallucinations made by
 ## Experimental: partial (dirty-region) emission
 
 `VEXART_PARTIAL_EMIT=1` (or `force` to skip the terminal probe) enables sending only damaged rectangles as Kitty
-`a=f,r=1` edits. Off by default; UNVALIDATED on real terminals. Engine: `packages/engine/src/ffi/partial-emit.ts`
+`a=f,r=1` edits. Off by default; UNVALIDATED on real terminals. The capability probe edits an undisplayed image, so it is NOT an end-to-end check: a terminal may accept edits and still not repaint a displayed image; verify by eye with `scripts/partial-visual-check.tsx`. Engine: `packages/engine/src/ffi/partial-emit.ts`
 (damage computation, `setPartialEmit`), composition in `gpu-layer-compositor.ts` via `vexart_composite_recompose`.
 Rust: `Context::recompose`, `Context::set_partial_emit`, `Context::observe_terminal_input`. Design, fallbacks and
 validation commands: `docs/packages/native-wgpu-boundary.md` section 6.5. Equivalence harness:
