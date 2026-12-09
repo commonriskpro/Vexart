@@ -6,6 +6,7 @@
 
 use crate::events::Handlers;
 use crate::media::{Fit, ImageData, PixelBuf, Release, Source, State};
+use crate::portal::{self, Anchor, PortalSpec};
 use crate::style::*;
 use std::ops::Range;
 use sycamore_reactive::NodeHandle;
@@ -168,6 +169,8 @@ pub struct Ext {
     pub ellipsized: Option<String>,
     /// Image / canvas data of an image node.
     pub image: Option<ImageData>,
+    /// On a portal's placeholder: the content mounted in the overlay.
+    pub portal: Option<NodeId>,
 }
 
 pub struct Node {
@@ -308,6 +311,9 @@ pub struct Tree {
     pub(crate) image_releases: Vec<Release>,
     /// Nodes using each image file.
     image_users: std::collections::HashMap<String, u32>,
+    /// The overlay layer (full-frame, hit-transparent, last child of the root) once a portal needs it.
+    overlay: u32,
+    pub(crate) portals: Vec<(NodeId, PortalSpec)>,
 }
 
 impl Default for Tree {
@@ -334,6 +340,8 @@ impl Tree {
             canvas_dirty: Vec::new(),
             image_releases: Vec::new(),
             image_users: std::collections::HashMap::new(),
+            overlay: NONE,
+            portals: Vec::new(),
         }
     }
 
@@ -563,6 +571,69 @@ impl Tree {
         self.mark(parent.idx, DIRTY_LAYOUT | DIRTY_PAINT);
     }
 
+    /// The overlay layer, created and attached to the root on first use.
+    pub fn ensure_overlay(&mut self) -> NodeId {
+        if self.overlay == NONE {
+            let id = self.create_box(Style {
+                abs: Some([0.0, 0.0]),
+                passthrough: true,
+                width: Dim::Px(0.0),
+                height: Dim::Px(0.0),
+                ..Style::default()
+            });
+            self.overlay = id.idx;
+            // A permanent in-flow child: the layout engine lays out a childless box as a leaf and
+            // then keeps the list of absolute boxes it recorded earlier, which would go stale
+            // (dangling) when the last portal closes.
+            let spacer = self.create_box(Style { width: Dim::Px(0.0), height: Dim::Px(0.0), ..Style::default() });
+            self.append(id, spacer);
+        }
+        let id = self.id_of(self.overlay);
+        if self.nodes[self.overlay as usize].parent == NONE && self.root != NONE {
+            let root = self.id_of(self.root);
+            let (w, h) = (self.nodes[self.root as usize].style.width, self.nodes[self.root as usize].style.height);
+            self.apply(id, Change::Width(w));
+            self.apply(id, Change::Height(h));
+            self.append(root, id);
+        }
+        id
+    }
+
+    /// Keep an existing overlay attached to the root and as large as it (call once the root exists).
+    pub fn sync_overlay(&mut self) {
+        if self.overlay != NONE {
+            self.ensure_overlay();
+            let id = self.id_of(self.overlay);
+            let (w, h) = (self.nodes[self.root as usize].style.width, self.nodes[self.root as usize].style.height);
+            self.apply(id, Change::Width(w));
+            self.apply(id, Change::Height(h));
+        }
+    }
+
+    /// Resolve the position of every portal against its anchor; returns whether one moved (the
+    /// caller lays out again).
+    pub fn place_portals(&mut self, frame: [f32; 2]) -> bool {
+        let mut portals = std::mem::take(&mut self.portals);
+        portals.retain(|(c, _)| self.live(*c));
+        let mut moved = false;
+        for (content, spec) in &portals {
+            let anchor = match &spec.anchor {
+                Anchor::Node(n) => self.abs_rect(*n),
+                Anchor::Ref(c) => c.get().and_then(|n| self.abs_rect(n)),
+                Anchor::Point(x, y) => Some([*x, *y, 0.0, 0.0]),
+            };
+            let Some(a) = anchor else { continue };
+            let l = self.lay(content.idx);
+            let pos = portal::place(spec, a, [l[2], l[3]], frame);
+            let cur = self.nodes[content.idx as usize].style.abs;
+            if cur != Some(pos) {
+                moved |= self.apply(*content, Change::Position(Some(pos)));
+            }
+        }
+        self.portals = portals;
+        moved
+    }
+
     /// Remove `id` and its whole subtree, returning the slots to the free list.
     pub fn remove(&mut self, id: NodeId) {
         if !self.live(id) {
@@ -577,6 +648,7 @@ impl Tree {
             self.mark(parent, DIRTY_LAYOUT | DIRTY_PAINT);
         }
         let mut stack = std::mem::take(&mut self.stack);
+        let mut orphans: Vec<NodeId> = Vec::new();
         stack.push(id.idx);
         while let Some(idx) = stack.pop() {
             let node = &mut self.nodes[idx as usize];
@@ -586,6 +658,9 @@ impl Tree {
             node.dirty = 0;
             node.flags = 0;
             let image = node.ext.as_mut().and_then(|e| e.image.take());
+            if let Some(content) = node.ext.as_ref().and_then(|e| e.portal) {
+                orphans.push(content);
+            }
             node.ext = None;
             node.text = String::new();
             let taffy = node.taffy;
@@ -602,6 +677,10 @@ impl Tree {
         self.stack = stack;
         if self.root == id.idx {
             self.root = NONE;
+        }
+        // A portal's content lives elsewhere (in the overlay) and goes with its placeholder.
+        for content in orphans {
+            self.remove(content);
         }
     }
 

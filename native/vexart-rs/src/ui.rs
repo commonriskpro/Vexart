@@ -4,6 +4,7 @@
 
 use crate::events::{Class, Event, Handlers};
 use crate::media::{Fit, ImageData, PixelBuf, Pixmap};
+use crate::portal::{Alignment, Anchor, Placement, PortalSpec};
 use crate::reactive::{bind, create_effect, push_change, IntoReactive, Reactive};
 use crate::style::*;
 use crate::tree::{Change, Ext, NodeId, Tree};
@@ -52,6 +53,7 @@ pub struct El {
     pub(crate) binds: Vec<Binder>,
     pub(crate) children: Vec<El>,
     pub(crate) image: Option<ImageData>,
+    pub(crate) portal: Option<PortalSpec>,
 }
 
 pub fn boxed() -> El {
@@ -64,6 +66,7 @@ pub fn boxed() -> El {
         binds: Vec::new(),
         children: Vec::new(),
         image: None,
+        portal: None,
     }
 }
 
@@ -547,6 +550,15 @@ impl El {
         self.on(Class::Blur, f)
     }
 
+    /// Mount this element in the overlay layer (above the whole scene) next to `anchor` instead
+    /// of where it appears in the tree; `gap` pixels from the anchor, flipping to the other side
+    /// when it would leave the frame. The element's own position in the tree stays an empty
+    /// placeholder that owns it: when the placeholder goes away, so does the element.
+    pub fn portal(mut self, anchor: Anchor, placement: Placement, align: Alignment, gap: f32) -> Self {
+        self.portal = Some(PortalSpec { anchor, placement, align, gap });
+        self
+    }
+
     /// How an image or canvas sits in its box.
     pub fn fit(self, v: impl IntoReactive<Fit>) -> Self {
         self.prop(
@@ -586,7 +598,21 @@ impl From<f32> for Dim {
 impl Tree {
     /// Instantiate `el` (and its subtree) as nodes, create the effects of its reactive props
     /// and return its id. Must run inside the reactive root (`App::new` does).
-    pub fn mount(&mut self, el: El) -> NodeId {
+    pub fn mount(&mut self, mut el: El) -> NodeId {
+        let Some(spec) = el.portal.take() else { return self.mount_plain(el) };
+        el.style.abs = Some([0.0, 0.0]);
+        let content = self.mount_plain(el);
+        let overlay = self.ensure_overlay();
+        self.append(overlay, content);
+        self.portals.push((content, spec));
+        let holder = self.create_box(Style { abs: Some([0.0, 0.0]), width: Dim::Px(0.0), height: Dim::Px(0.0), ..Style::default() });
+        if let Some(node) = self.node_mut(holder) {
+            node.ext_mut().portal = Some(content);
+        }
+        holder
+    }
+
+    fn mount_plain(&mut self, el: El) -> NodeId {
         let mut tstyle = el.tstyle;
         if let Some(f) = &el.family {
             tstyle.family = self.family_id(f);

@@ -162,6 +162,7 @@ impl App {
             tree.append(frame_root, id);
         }
         tree.set_root(frame_root);
+        tree.sync_overlay();
         Ok(App {
             core,
             tree,
@@ -246,6 +247,16 @@ impl App {
         let ran = self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
             measure_text(core, node, families, known, avail)
         });
+        let mut ran = ran;
+        // Portals: place against anchors; a move needs one more layout (twice at most).
+        for _ in 0..2 {
+            if !self.tree.place_portals([self.width as f32, self.height as f32]) {
+                break;
+            }
+            ran |= self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
+                measure_text(core, node, families, known, avail)
+            });
+        }
         if ran {
             self.tree.update_reach();
             self.tree.resolve_ellipsis(&mut |node, families, text| text_width(core, node, families, text));
@@ -594,6 +605,7 @@ impl App {
         self.height = height;
         self.tree.apply(self.frame_root, Change::Width(Dim::Px(width as f32)));
         self.tree.apply(self.frame_root, Change::Height(Dim::Px(height as f32)));
+        self.tree.sync_overlay();
         // Repaint even if the scene's own layout does not depend on the size.
         self.tree.mark_all_paint();
         Ok(())
