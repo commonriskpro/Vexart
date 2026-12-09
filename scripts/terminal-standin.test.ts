@@ -198,3 +198,46 @@ describe.skipIf(!supported)("a frame captured from the real engine (direct trans
     expect(summary.failures.length).toBeGreaterThan(0)
   })
 })
+
+describe("image model (a=f,r=1 edits)", () => {
+  const image = (id: number, width: number, height: number, raw: Uint8Array) =>
+    apc(`a=T,f=32,s=${width},v=${height},i=${id},m=0`, b64(raw))
+  const edit = (id: number, x: number, y: number, width: number, height: number, raw: Uint8Array, extra = "X=1,q=1") =>
+    apc(`a=f,f=32,s=${width},v=${height},i=${id},r=1,x=${x},y=${y},${extra},m=0`, b64(raw))
+
+  test("an edit replaces exactly its rectangle of the root frame", () => {
+    const base = pixels(8, 6)
+    const patch = new Uint8Array(3 * 2 * 4).fill(0xee)
+    const standin = createTerminalStandIn({ trackImages: true })
+    standin.feed(Buffer.from(image(5, 8, 6, base) + edit(5, 2, 3, 3, 2, patch)))
+    const summary = standin.finish()
+    expect(summary.failures).toEqual([])
+    expect(summary.patches).toBe(1)
+    expect(summary.patchPixels).toBe(6)
+    const expected = Uint8Array.from(base)
+    for (let row = 0; row < 2; row++) expected.set(patch.subarray(row * 12, row * 12 + 12), ((3 + row) * 8 + 2) * 4)
+    expect(Buffer.from(standin.images.get(5)!.pixels).equals(Buffer.from(expected))).toBe(true)
+    expect(standin.lastImageId()).toBe(5)
+  })
+
+  test("a rectangle outside the image, an edit without X=1 and an unknown image are reported", () => {
+    const standin = createTerminalStandIn({ trackImages: true })
+    standin.feed(Buffer.from(image(5, 4, 4, pixels(4, 4)) + edit(5, 3, 3, 2, 2, new Uint8Array(16)) + edit(5, 0, 0, 1, 1, new Uint8Array(4), "q=1") + edit(9, 0, 0, 1, 1, new Uint8Array(4))))
+    const summary = standin.finish()
+    expect(summary.failures).toHaveLength(3)
+    expect(summary.patches).toBe(0)
+  })
+
+  test("replies per q, and refuses edits when told to", () => {
+    const replies: string[] = []
+    const standin = createTerminalStandIn({ trackImages: true, answerProbes: true, reply: (text) => replies.push(text), rejectPatches: true })
+    standin.feed(Buffer.from(image(5, 4, 4, pixels(4, 4)) + edit(5, 0, 0, 2, 2, new Uint8Array(16)) + apc("a=t,f=32,s=1,v=1,i=8,q=0,m=0", b64(new Uint8Array(4)))))
+    const summary = standin.finish()
+    expect(summary.patchesRefused).toBe(1)
+    expect(replies).toHaveLength(3)
+    expect(replies[0]).toBe("\x1b_Gi=5;OK\x1b\\") // q defaults to 0: the upload is acknowledged
+    expect(replies[1]).toContain("i=5")
+    expect(replies[1]).toContain("EINVAL")
+    expect(replies[2]).toBe("\x1b_Gi=8;OK\x1b\\")
+  })
+})

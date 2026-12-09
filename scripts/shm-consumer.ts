@@ -136,14 +136,19 @@ export function createApcScanner(options: ApcScannerOptions): ApcScanner {
  * Handler for `t=s` commands: opens, maps, reads and unlinks the announced
  * segment, like a terminal does. Returns false for any other command.
  */
-export function createShmHandler(summary: ShmConsumerSummary) {
+export interface ShmHandlerHooks {
+  /** The segment's bytes (valid only during the call) with the command's control keys, before it is unlinked. */
+  onSegment?: (control: string, bytes: Uint8Array) => void
+}
+
+export function createShmHandler(summary: ShmConsumerSummary, hooks: ShmHandlerHooks = {}) {
   const libc = openLibc()
   // Reused sink for segment contents: a terminal reads every byte (it uploads
   // them to the GPU); doing the same keeps memory traffic realistic without
   // allocating 8 MB per frame in the consumer.
   let scratch = new Uint8Array(0)
 
-  const consume = (name: string, size: number) => {
+  const consume = (name: string, size: number, control: string) => {
     const fd = libc.shm_open(ptr(cstr(name)), O_RDONLY, 0)
     if (fd < 0) {
       summary.failures.push(`shm_open failed for ${name}`)
@@ -154,6 +159,7 @@ export function createShmHandler(summary: ShmConsumerSummary) {
       if (scratch.byteLength < size) scratch = new Uint8Array(size)
       scratch.set(new Uint8Array(toArrayBuffer(map, 0, size)))
       libc.munmap(map, size)
+      hooks.onSegment?.(control, scratch.subarray(0, size))
     } else {
       summary.failures.push(`mmap failed for ${name} (${size} bytes)`)
     }
@@ -172,7 +178,7 @@ export function createShmHandler(summary: ShmConsumerSummary) {
       summary.failures.push(`malformed t=s command: ${control}`)
       return true
     }
-    consume(name, size)
+    consume(name, size, control)
     return true
   }
 }

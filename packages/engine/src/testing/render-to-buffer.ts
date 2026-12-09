@@ -50,7 +50,7 @@ export type RenderToBufferResult = {
 }
 
 /** Test-only choice of where the native presentation bytes are sent. */
-export type RenderToBufferPresentation = "offscreen" | "direct" | "tmux-shm"
+export type RenderToBufferPresentation = "offscreen" | "direct" | "shm" | "tmux-shm"
 
 export interface RenderToBufferOptions {
   /**
@@ -60,6 +60,10 @@ export interface RenderToBufferOptions {
   presentation?: RenderToBufferPresentation
   /** Override layer repainting for retained-layer regression tests. */
   forceLayerRepaint?: boolean
+  /** Terminal input for the synthetic terminal (a real terminal's replies to the frames sent). */
+  onData?: Terminal["onData"]
+  /** Keep the engine's own layer strategy instead of forcing the final frame (presenting harnesses). */
+  keepLayerStrategy?: boolean
 }
 
 type LoopInstance = ReturnType<typeof createRenderLoop>
@@ -75,7 +79,7 @@ export type RenderLoopInteractionHelpers = {
 
 // ── Mock terminal ────────────────────────────────────────────────────────────
 
-function createMockTerminal(width: number, height: number, presentation: RenderToBufferPresentation): Terminal {
+function createMockTerminal(width: number, height: number, presentation: RenderToBufferPresentation, onData?: Terminal["onData"]): Terminal {
   const noop = () => {}
   const cellWidth = 8
   const cellHeight = 16
@@ -89,6 +93,7 @@ function createMockTerminal(width: number, height: number, presentation: RenderT
   }
 
   const tmux = presentation === "tmux-shm"
+  const shm = tmux || presentation === "shm"
   return {
     kind: "kitty" as const,
     caps: {
@@ -109,7 +114,7 @@ function createMockTerminal(width: number, height: number, presentation: RenderT
       // The tmux route is deliberately SHM-only.  Keeping the synthetic
       // terminal's transport explicit prevents a test from accidentally
       // validating a direct Kitty fallback while it is named tmux.
-      transmissionMode: tmux ? "shm" as const : "direct" as const,
+      transmissionMode: shm ? "shm" as const : "direct" as const,
     },
     size,
     write: noop,
@@ -118,7 +123,7 @@ function createMockTerminal(width: number, height: number, presentation: RenderT
     beginSync: noop,
     endSync: noop,
     onResize: () => noop,
-    onData: () => noop,
+    onData: onData ?? (() => noop),
     bgColor: null,
     fgColor: null,
     isDark: true,
@@ -327,10 +332,10 @@ async function captureToBuffer(
   // Force final-frame strategy so the GPU backend composites all layers
   // into a single target that readbackForTest() can capture.
   const prevStrategy = process.env["VEXART_GPU_FORCE_LAYER_STRATEGY"]
-  process.env["VEXART_GPU_FORCE_LAYER_STRATEGY"] = "final-frame"
+  if (!options.keepLayerStrategy) process.env["VEXART_GPU_FORCE_LAYER_STRATEGY"] = "final-frame"
 
   const presentation = options.presentation ?? "offscreen"
-  const term = createMockTerminal(width, height, presentation)
+  const term = createMockTerminal(width, height, presentation, options.onData)
 
   const gpuBackend = presentation === "offscreen"
     ? createGpuRendererBackendForTesting()
@@ -417,7 +422,7 @@ async function captureToBuffer(
       // The native tmux presenter owns a POSIX SHM segment until the streamed
       // parity receiver consumes and unlinks it.  Do not read the sidecar or
       // destroy the backend before that final upload has been observed.
-      if (presentation === "tmux-shm") await waitForTmuxPresentationForTest(gpuBackend)
+      if (presentation === "tmux-shm" || presentation === "shm") await waitForTmuxPresentationForTest(gpuBackend)
 
       // Capture before destroy: destroying the backend releases the target.
       pixels = readbackPixels(width, height)
