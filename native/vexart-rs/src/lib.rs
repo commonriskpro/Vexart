@@ -30,6 +30,13 @@ pub mod tree;
 pub mod ui;
 pub mod widgets;
 
+#[cfg(feature = "headless")]
+pub mod headless;
+#[cfg(feature = "styled")]
+pub mod styled;
+#[cfg(feature = "styled")]
+pub mod theme;
+
 pub use app::{App, AppConfig, FrameTimes, Presentation};
 pub use dynamic::{each, show};
 pub use events::{Event, EventKind, Input, Key, KeyEvent, Mods, MouseEvent, MouseKind};

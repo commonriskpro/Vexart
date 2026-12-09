@@ -19,6 +19,23 @@ pub enum Pending {
     Change(NodeId, Change),
     /// Structural change of a dynamic region (see `dynamic`).
     Op(Op),
+    /// A keyboard-focus request (see `FocusOp`), applied after the frame's changes.
+    Focus(FocusOp),
+}
+
+/// A focus request from component code, which has no `App`. The node is given by a cell filled
+/// from `El::on_mount`, so the request can be queued before the node exists.
+pub enum FocusOp {
+    /// Confine focus to the subtree of the node (a dialog, a menu).
+    Scope(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Leave the innermost focus scope, restoring the previous focus.
+    Release,
+    Focus(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+}
+
+/// Queue a focus request.
+pub fn push_focus(op: FocusOp) {
+    QUEUE.with(|q| q.borrow_mut().push(Pending::Focus(op)));
 }
 
 thread_local! {
@@ -126,5 +143,11 @@ impl IntoReactive<crate::style::Dim> for f32 {
 impl<T: Copy + 'static> IntoReactive<T> for Signal<T> {
     fn into_reactive(self) -> Reactive<T> {
         Reactive::Dyn(Box::new(move || self.get()))
+    }
+}
+
+impl<T> IntoReactive<T> for Reactive<T> {
+    fn into_reactive(self) -> Reactive<T> {
+        self
     }
 }

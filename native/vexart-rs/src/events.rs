@@ -119,11 +119,18 @@ pub struct Event<'a> {
     pub(crate) focus_request: Option<NodeId>,
     pub(crate) reveal: Option<(NodeId, f32)>,
     pub(crate) capture: Option<NodeId>,
+    pub(crate) rect: [f32; 4],
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn new(kind: EventKind<'a>, target: NodeId) -> Self {
-        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None }
+        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None, rect: [0.0; 4] }
+    }
+
+    /// The current node's rectangle in frame pixels (`[x, y, w, h]`, scroll and transforms of
+    /// its ancestors applied): what a slider needs to map a pointer position to a value.
+    pub fn rect(&self) -> [f32; 4] {
+        self.rect
     }
 
     /// Do not run the handlers of the ancestors.

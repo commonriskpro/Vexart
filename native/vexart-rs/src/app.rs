@@ -237,6 +237,7 @@ impl App {
     pub fn update(&mut self) -> (u32, bool) {
         self.ix.wheel_acc = [0.0; 2];
         let mut applied = 0;
+        let mut focus_ops: Vec<crate::reactive::FocusOp> = Vec::new();
         loop {
             reactive::take_pending(&mut self.pending);
             if self.pending.is_empty() {
@@ -249,8 +250,30 @@ impl App {
                         self.tree.apply(id, change);
                     }
                     Pending::Op(op) => self.tree.apply_op(op),
+                    Pending::Focus(op) => focus_ops.push(op),
                 }
             }
+        }
+        if !focus_ops.is_empty() {
+            // Focus moves run layout (scroll into view) and fire handlers, so they wait until the
+            // queue is drained; handlers may queue more changes, which the next update applies.
+            for op in focus_ops {
+                match op {
+                    crate::reactive::FocusOp::Scope(c) => {
+                        if let Some(id) = c.get() {
+                            self.push_focus_scope(id);
+                        }
+                    }
+                    crate::reactive::FocusOp::Release => self.pop_focus_scope(),
+                    crate::reactive::FocusOp::Focus(c) => {
+                        if let Some(id) = c.get() {
+                            self.set_focus(Some(id));
+                        }
+                    }
+                }
+            }
+            let (n, ran) = self.update();
+            return (applied + n, ran);
         }
         self.fix_stale_interaction();
         self.pump_media();

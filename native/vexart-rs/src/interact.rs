@@ -180,6 +180,7 @@ impl App {
                 let handler = tree.node(id).and_then(|n| n.ext()).and_then(|e| e.handlers.get(class)).cloned();
                 if let Some(h) = handler {
                     ev.current = id;
+                    ev.rect = tree.abs_rect(id).unwrap_or([0.0; 4]);
                     h(&mut ev);
                     if ev.stopped {
                         break;

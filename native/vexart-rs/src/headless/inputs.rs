@@ -1,0 +1,909 @@
+//! Input components: button, checkbox/switch (`toggle`), radio group, slider, input and
+//! textarea (one editor), select and combobox.
+
+use super::editor::Doc;
+use super::nav::Nav;
+use super::overlays::menu_layer;
+use super::{is_activate, no, Flag, IntoFlag, Ix, Model};
+use crate::dynamic::each;
+use crate::events::{Button, EventKind, Key};
+use crate::portal::{Alignment, Anchor, Placement};
+use crate::reactive::{batch, create_memo, create_signal, untrack, ReadSignal, Signal};
+use crate::style::*;
+use crate::tree::NodeId;
+use crate::ui::{boxed, text, El};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use vexart_core::Color;
+
+/// A colour that may change (theme tokens): the headless layer never picks colours itself.
+pub type Paint = Rc<dyn Fn() -> Color>;
+
+/// A reactive prop closure over a shared paint.
+pub fn wrap(p: &Paint) -> impl Fn() -> Color + 'static {
+    let p = p.clone();
+    move || p()
+}
+
+pub fn paint(c: Color) -> Paint {
+    Rc::new(move || c)
+}
+
+// ---- button ----
+
+pub struct ButtonCtx {
+    pub ix: Ix,
+    pub disabled: Flag,
+}
+
+/// A focusable, hoverable, pressable element: a click, Enter or Space calls `on_press` unless
+/// `disabled`. `render` supplies the visuals from the pointer/focus signals.
+pub fn button(disabled: impl IntoFlag, on_press: impl Fn() + 'static, render: impl FnOnce(ButtonCtx) -> El) -> El {
+    let ix = Ix::new();
+    let disabled = disabled.into_flag();
+    let dis = disabled.clone();
+    ix.attach(render(ButtonCtx { ix, disabled })).focusable().on_press(move |_| {
+        if !dis() {
+            on_press();
+        }
+    })
+}
+
+// ---- toggle (checkbox, switch) ----
+
+pub struct ToggleCtx {
+    pub checked: Rc<dyn Fn() -> bool>,
+    pub ix: Ix,
+    pub disabled: Flag,
+}
+
+/// A two-state control: a click, Enter or Space flips `model`.
+pub fn toggle(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: impl FnOnce(ToggleCtx) -> El) -> El {
+    let model: Model<bool> = model.into();
+    let ix = Ix::new();
+    let disabled = disabled.into_flag();
+    let (dis, m) = (disabled.clone(), model.clone());
+    let ctx = ToggleCtx { checked: Rc::new(model.reader()), ix, disabled };
+    ix.attach(render(ctx)).focusable().on_press(move |_| {
+        if !dis() {
+            m.set(!m.get());
+        }
+    })
+}
+
+pub fn checkbox(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: impl FnOnce(ToggleCtx) -> El) -> El {
+    toggle(model, disabled, render)
+}
+
+pub fn switch(model: impl Into<Model<bool>>, disabled: impl IntoFlag, render: impl FnOnce(ToggleCtx) -> El) -> El {
+    toggle(model, disabled, render)
+}
+
+// ---- radio group ----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioOption {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+}
+
+impl RadioOption {
+    pub fn new(value: &str, label: &str) -> RadioOption {
+        RadioOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
+    }
+}
+
+pub struct RadioCtx {
+    pub selected: Rc<dyn Fn() -> bool>,
+    /// The group has focus and this is the selected option (the keyboard "current").
+    pub focused: Rc<dyn Fn() -> bool>,
+    pub hover: Signal<bool>,
+    pub disabled: bool,
+}
+
+/// One value out of several. The group is the focus stop: arrows (and `hjkl`) move the selection
+/// to the next enabled option; clicking an option selects it. `render_option` draws one option,
+/// `render_group` lays the options out.
+pub fn radio_group(
+    model: impl Into<Model<String>>,
+    options: Vec<RadioOption>,
+    disabled: impl IntoFlag,
+    render_option: impl Fn(&RadioOption, RadioCtx) -> El,
+    render_group: impl FnOnce(Vec<El>) -> El,
+) -> El {
+    let model: Model<String> = model.into();
+    let disabled = disabled.into_flag();
+    let focused = create_signal(false);
+    let vals: Rc<Vec<(String, bool)>> = Rc::new(options.iter().map(|o| (o.value.clone(), o.disabled)).collect());
+    let els: Vec<El> = options
+        .iter()
+        .map(|o| {
+            let (v, m, dis) = (o.value.clone(), model.clone(), disabled.clone());
+            let (sv, sm, fv, fm) = (v.clone(), model.clone(), v.clone(), model.clone());
+            let hover = create_signal(false);
+            let ctx = RadioCtx {
+                selected: Rc::new(move || sm.get() == sv),
+                focused: Rc::new(move || focused.get() && fm.get() == fv),
+                hover,
+                disabled: o.disabled,
+            };
+            let odis = o.disabled;
+            render_option(o, ctx).on_enter(move |_| hover.set(true)).on_leave(move |_| hover.set(false)).on_press(move |e| {
+                if !odis && !dis() {
+                    m.set(v.clone());
+                    e.focus_current();
+                }
+            })
+        })
+        .collect();
+    let (m, dis) = (model, disabled);
+    let nav = Nav { orientation: super::nav::Orientation::Both, looping: true, ..Nav::default() };
+    render_group(els)
+        .focusable()
+        .on_focus(move |_| focused.set(true))
+        .on_blur(move |_| focused.set(false))
+        .on_key(move |e| {
+            let EventKind::Key(k) = e.kind else { return };
+            if dis() {
+                return;
+            }
+            let cur = untrack(|| m.get());
+            let at = vals.iter().position(|(v, _)| *v == cur);
+            if let Key::Char(' ') | Key::Enter = k.key {
+                if at.is_none() {
+                    if let Some(i) = Nav::first(vals.len(), &|i| vals[i].1) {
+                        m.set(vals[i].0.clone());
+                    }
+                }
+                e.stop_propagation();
+                return;
+            }
+            if !nav.handles(k) {
+                return;
+            }
+            if let Some(i) = nav.key(k, vals.len(), at, &|i| vals[i].1) {
+                m.set(vals[i].0.clone());
+            }
+            e.prevent_default();
+            e.stop_propagation();
+        })
+}
+
+// ---- slider ----
+
+pub struct SliderCtx {
+    pub value: Rc<dyn Fn() -> f32>,
+    /// 0..=100.
+    pub percent: Rc<dyn Fn() -> f32>,
+    pub ix: Ix,
+    pub disabled: Flag,
+}
+
+pub struct SliderOpts {
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub large_step: Option<f32>,
+}
+
+impl Default for SliderOpts {
+    fn default() -> Self {
+        SliderOpts { min: 0.0, max: 100.0, step: 1.0, large_step: None }
+    }
+}
+
+/// A numeric value in `min..=max`. Arrows (and `hjkl`) move by `step`, PageUp/PageDown by
+/// `large_step` (default ten steps), Home/End jump to the ends; the element returned by `render`
+/// is the focus stop and the track: pressing and dragging on it sets the value from the pointer.
+pub fn slider(model: impl Into<Model<f32>>, opts: SliderOpts, disabled: impl IntoFlag, render: impl FnOnce(SliderCtx) -> El) -> El {
+    let model: Model<f32> = model.into();
+    let disabled = disabled.into_flag();
+    let ix = Ix::new();
+    let SliderOpts { min, max, step, large_step } = opts;
+    let large = large_step.unwrap_or(step * 10.0);
+    let snap = move |v: f32| -> f32 {
+        let v = v.clamp(min, max);
+        if step <= 0.0 {
+            return v;
+        }
+        let snapped = min + ((v - min) / step).round() * step;
+        snapped.clamp(min, max)
+    };
+    let reader = model.reader();
+    let percent = {
+        let r = model.reader();
+        move || if max > min { (r() - min) / (max - min) * 100.0 } else { 0.0 }
+    };
+    let ctx = SliderCtx { value: Rc::new(reader), percent: Rc::new(percent), ix, disabled: disabled.clone() };
+    let (km, kd) = (model.clone(), disabled.clone());
+    let (dm, dd) = (model.clone(), disabled.clone());
+    let (mm, md) = (model, disabled);
+    let from_pointer = move |m: &Model<f32>, x: f32, rect: [f32; 4]| {
+        if rect[2] <= 0.0 {
+            return;
+        }
+        let t = ((x - rect[0]) / rect[2]).clamp(0.0, 1.0);
+        m.set(snap(min + t * (max - min)));
+    };
+    ix.attach(render(ctx))
+        .focusable()
+        .on_mouse_down(move |e| {
+            ix.press.set(true);
+            if md() {
+                return;
+            }
+            if let EventKind::MouseDown { x, button: Button::Left, .. } = e.kind {
+                from_pointer(&mm, x, e.rect());
+                e.capture_pointer();
+            }
+        })
+        .on_drag(move |e| {
+            if dd() {
+                return;
+            }
+            if let EventKind::Drag { x, .. } = e.kind {
+                from_pointer(&dm, x, e.rect());
+            }
+        })
+        .on_key(move |e| {
+            let EventKind::Key(k) = e.kind else { return };
+            if kd() || k.mods.ctrl || k.mods.alt || k.mods.meta {
+                return;
+            }
+            let cur = untrack(|| km.get());
+            let to = match k.key {
+                Key::Right | Key::Up => cur + step,
+                Key::Left | Key::Down => cur - step,
+                Key::Char(c) if matches!(c.to_ascii_lowercase(), 'l' | 'k') => cur + step,
+                Key::Char(c) if matches!(c.to_ascii_lowercase(), 'h' | 'j') => cur - step,
+                Key::PageUp => cur + large,
+                Key::PageDown => cur - large,
+                Key::Home => min,
+                Key::End => max,
+                _ => return,
+            };
+            km.set(to.clamp(min, max));
+            e.prevent_default();
+            e.stop_propagation();
+        })
+}
+
+// ---- editor: input and textarea ----
+
+/// Colours and size of the text inside an editor.
+#[derive(Clone)]
+pub struct EditorTheme {
+    pub text: Paint,
+    pub placeholder: Paint,
+    pub caret: Paint,
+    pub selection: Paint,
+    pub size: f32,
+}
+
+#[derive(Default)]
+struct History {
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    /// The last edit was typing a character (consecutive typing is one undo step).
+    typing: bool,
+}
+
+pub struct EditorCtx {
+    pub ix: Ix,
+    pub disabled: Flag,
+    pub empty: Rc<dyn Fn() -> bool>,
+    /// Number of lines (multi-line editors), tracked.
+    pub lines: Rc<dyn Fn() -> usize>,
+}
+
+pub struct EditorOpts {
+    pub value: Model<String>,
+    pub placeholder: String,
+    pub disabled: Flag,
+    pub multiline: bool,
+    pub max_length: Option<usize>,
+    /// Called with the value on Enter (single-line) or Ctrl+Enter (multi-line).
+    pub on_submit: Option<Rc<dyn Fn(String)>>,
+    pub theme: EditorTheme,
+}
+
+impl EditorOpts {
+    pub fn new(value: impl Into<Model<String>>, theme: EditorTheme) -> EditorOpts {
+        EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme }
+    }
+}
+
+/// What the text view needs from the document, recomputed when it changes.
+#[derive(Clone, PartialEq, Default)]
+struct View {
+    lines: Vec<String>,
+    /// Selection as ((line, col), (line, col)) in order, if any.
+    sel: Option<((usize, usize), (usize, usize))>,
+    cursor: (usize, usize),
+    /// The caret is at the selection's start (otherwise its end).
+    head_first: bool,
+}
+
+impl View {
+    fn of(doc: &Doc) -> View {
+        let sel = doc.selection().map(|(s, e)| (doc.line_col(s), doc.line_col(e)));
+        View {
+            lines: doc.text.split('\n').map(str::to_owned).collect(),
+            sel,
+            cursor: doc.line_col(doc.cursor),
+            head_first: doc.selection().is_some_and(|(s, _)| s == doc.cursor),
+        }
+    }
+
+    /// `(before, selected, after)` of line `i` in characters.
+    fn parts(&self, i: usize) -> (String, String, String) {
+        let Some(line) = self.lines.get(i) else { return Default::default() };
+        let n = line.chars().count();
+        let (s, e) = match self.sel {
+            Some((a, b)) if i >= a.0 && i <= b.0 => (if i == a.0 { a.1 } else { 0 }, if i == b.0 { b.1 } else { n }),
+            _ => {
+                let c = if self.cursor.0 == i { self.cursor.1.min(n) } else { 0 };
+                (c, c)
+            }
+        };
+        let take = |from: usize, to: usize| line.chars().skip(from).take(to - from).collect::<String>();
+        (take(0, s), take(s, e), take(e, n))
+    }
+
+    fn caret_before_sel(&self, i: usize) -> bool {
+        self.cursor.0 == i && (self.sel.is_none() || self.head_first)
+    }
+
+    fn caret_after_sel(&self, i: usize) -> bool {
+        self.cursor.0 == i && self.sel.is_some() && !self.head_first
+    }
+}
+
+const CARET_MARGIN: f32 = 12.0;
+
+/// The editor behind `input` and `textarea`: caret, selection (Shift+movement), word movement,
+/// kill-line, undo/redo, copy/cut (OSC 52) and paste. `render` receives the editor content
+/// (the line rows) and wraps it in the field's box; the returned element is the focus stop.
+pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El {
+    let EditorOpts { value, placeholder, disabled, multiline, max_length, on_submit, theme } = opts;
+    let ix = Ix::new();
+    let cursor = create_signal(value.get_untracked_len());
+    let anchor: Signal<Option<usize>> = create_signal(None);
+    let hist: Rc<RefCell<History>> = Rc::default();
+    let view: ReadSignal<View> = {
+        let v = value.reader();
+        create_memo(move || {
+            let text = v();
+            let len = text.chars().count();
+            let mut doc = Doc { text, cursor: cursor.get().min(len), anchor: anchor.get().map(|a| a.min(len)) };
+            doc.cursor = doc.cursor.min(doc.len());
+            View::of(&doc)
+        })
+    };
+    let caret_a: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+    let caret_b: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+    let caret_h = (theme.size * 1.2).ceil().max(1.0);
+    let line_row = {
+        let (theme, ca, cb) = (theme.clone(), caret_a.clone(), caret_b.clone());
+        move |i: usize| -> El {
+            let caret = |cell: Rc<Cell<Option<NodeId>>>, show: fn(&View, usize) -> bool, theme: &EditorTheme| {
+                let c = theme.caret.clone();
+                boxed()
+                    .width(px(1.5))
+                    .height(px(caret_h))
+                    .shrink(0.0)
+                    .bg(move || if ix.focus.get() && view.with(|v| show(v, i)) { c() } else { Color::TRANSPARENT })
+                    .on_mount(move |id| cell.set(Some(id)))
+            };
+            let sel = theme.selection.clone();
+            boxed().row().align(Align::Center).shrink(0.0).children((
+                text(move || view.with(|v| v.parts(i).0)).size(theme.size).color(wrap(&theme.text)).nowrap(true),
+                caret(ca.clone(), View::caret_before_sel, &theme),
+                boxed()
+                    .bg(move || if view.with(|v| !v.parts(i).1.is_empty()) { sel() } else { Color::TRANSPARENT })
+                    .child(text(move || view.with(|v| v.parts(i).1)).size(theme.size).color(wrap(&theme.text)).nowrap(true)),
+                caret(cb.clone(), View::caret_after_sel, &theme),
+                text(move || view.with(|v| v.parts(i).2)).size(theme.size).color(wrap(&theme.text)).nowrap(true),
+            ))
+        }
+    };
+    let line_count = move || view.with(|v| v.lines.len());
+    let rows = if multiline {
+        boxed().column().shrink(0.0).child(each(move || (0..line_count()).collect::<Vec<_>>(), |i| *i, line_row))
+    } else {
+        boxed().row().align(Align::Center).shrink(0.0).child(line_row(0))
+    };
+    // The placeholder shows while the field is empty and unfocused (like the TypeScript input).
+    let ph = text(placeholder).size(theme.size).color(wrap(&theme.placeholder)).nowrap(true).hidden({
+        let v = value.reader();
+        move || !v().is_empty() || ix.focus.get()
+    });
+    let content = boxed().row().shrink(0.0).children((rows, ph));
+    let ctx = EditorCtx {
+        ix,
+        disabled: disabled.clone(),
+        empty: { let v = value.reader(); Rc::new(move || v().is_empty()) },
+        lines: Rc::new(line_count),
+    };
+    let apply = {
+        let (value, hist) = (value.clone(), hist.clone());
+        move |mut doc: Doc, record: bool| {
+            if let Some(max) = max_length {
+                if doc.len() > max {
+                    return false;
+                }
+            }
+            let _ = record;
+            batch(|| {
+                if value.get_untracked_text() != doc.text {
+                    value.set(std::mem::take(&mut doc.text));
+                }
+                cursor.set(doc.cursor);
+                anchor.set(doc.anchor);
+            });
+            let _ = &hist;
+            true
+        }
+    };
+    let snapshot = {
+        let value = value.clone();
+        move || Doc { text: value.get_untracked_text(), cursor: cursor.get_untracked().min(value.get_untracked_len()), anchor: anchor.get_untracked() }
+    };
+    let push_history = {
+        let hist = hist.clone();
+        move |before: &Doc, typing: bool| {
+            let mut h = hist.borrow_mut();
+            if !(typing && h.typing) {
+                h.undo.push((before.text.clone(), before.cursor));
+                if h.undo.len() > 200 {
+                    h.undo.remove(0);
+                }
+            }
+            h.redo.clear();
+            h.typing = typing;
+        }
+    };
+    let (key_value, key_dis, key_hist) = (value.clone(), disabled.clone(), hist.clone());
+    let (paste_dis, paste_apply, paste_snap, paste_push) = (disabled.clone(), apply.clone(), snapshot.clone(), push_history.clone());
+    let (key_apply, key_snap, key_push) = (apply, snapshot, push_history);
+    let (ra, rb) = (caret_a, caret_b);
+    ix.attach(render(ctx, content))
+        .focusable()
+        .on_key(move |e| {
+            let EventKind::Key(k) = e.kind else { return };
+            if key_dis() {
+                return;
+            }
+            if let (Key::Enter, Some(f)) = (k.key, on_submit.as_ref()) {
+                if !multiline || k.mods.ctrl {
+                    f(key_value.get_untracked_text());
+                    e.stop_propagation();
+                    return;
+                }
+            }
+            let mut doc = key_snap();
+            let before = doc.clone();
+            let out = doc.key(k, multiline);
+            if !out.handled {
+                return;
+            }
+            e.stop_propagation();
+            e.prevent_default();
+            if out.copy {
+                crate::host::copy_to_clipboard(&before.selected_text());
+            }
+            if out.undo || out.redo {
+                let mut h = key_hist.borrow_mut();
+                h.typing = false;
+                let (from, to) = if out.undo { (&mut h.undo, true) } else { (&mut h.redo, false) };
+                let Some((t, c)) = from.pop() else { return };
+                let cur = (before.text.clone(), before.cursor);
+                if to {
+                    h.redo.push(cur);
+                } else {
+                    h.undo.push(cur);
+                }
+                drop(h);
+                key_apply(Doc { text: t, cursor: c, anchor: None }, false);
+            } else {
+                if out.edited {
+                    let typing = matches!(k.key, Key::Char(_)) && !k.mods.ctrl;
+                    if !key_apply(doc.clone(), true) {
+                        return;
+                    }
+                    key_push(&before, typing);
+                } else {
+                    key_hist.borrow_mut().typing = false;
+                    key_apply(doc.clone(), false);
+                }
+            }
+            let target = if doc.selection().is_some() && !before_head_first(&doc) { rb.get() } else { ra.get() };
+            if let Some(id) = target.or(ra.get()) {
+                e.reveal(id, CARET_MARGIN);
+            }
+        })
+        .on_paste(move |e| {
+            let EventKind::Paste(t) = e.kind else { return };
+            if paste_dis() {
+                return;
+            }
+            let clean: String = t.chars().filter(|c| !c.is_control() || (multiline && *c == '\n')).collect();
+            let mut doc = paste_snap();
+            let before = doc.clone();
+            doc.insert(&clean);
+            if paste_apply(doc, true) {
+                paste_push(&before, false);
+            }
+            e.stop_propagation();
+        })
+}
+
+fn before_head_first(doc: &Doc) -> bool {
+    doc.selection().is_some_and(|(s, _)| s == doc.cursor)
+}
+
+impl Model<String> {
+    fn get_untracked_text(&self) -> String {
+        untrack(|| self.get())
+    }
+    fn get_untracked_len(&self) -> usize {
+        untrack(|| self.get()).chars().count()
+    }
+}
+
+// ---- select ----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+}
+
+impl SelectOption {
+    pub fn new(value: &str, label: &str) -> SelectOption {
+        SelectOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
+    }
+}
+
+pub struct SelectCtx {
+    pub open: Rc<dyn Fn() -> bool>,
+    pub ix: Ix,
+    pub disabled: Flag,
+    /// Label of the selected option, or empty.
+    pub label: Rc<dyn Fn() -> String>,
+}
+
+pub struct OptionCtx {
+    pub selected: Rc<dyn Fn() -> bool>,
+    pub highlighted: Rc<dyn Fn() -> bool>,
+    pub disabled: bool,
+}
+
+/// A value out of a list shown in a floating menu below the trigger. On the trigger: Enter/Space
+/// opens (and selects the highlighted option while open), Down/Up open or move the highlight,
+/// Escape closes; a click outside the menu closes it.
+pub fn select(
+    model: impl Into<Model<String>>,
+    options: Vec<SelectOption>,
+    disabled: impl IntoFlag,
+    render_trigger: impl FnOnce(SelectCtx) -> El,
+    render_option: impl Fn(&SelectOption, OptionCtx) -> El + 'static,
+    render_list: impl Fn(Vec<El>) -> El + 'static,
+) -> El {
+    let model: Model<String> = model.into();
+    let disabled = disabled.into_flag();
+    let open = create_signal(false);
+    let hi: Signal<Option<usize>> = create_signal(None);
+    let ix = Ix::new();
+    let options = Rc::new(options);
+    let anchor = Anchor::cell();
+    let label = {
+        let (m, o) = (model.clone(), options.clone());
+        move || {
+            let v = m.get();
+            o.iter().find(|x| x.value == v).map(|x| x.label.clone()).unwrap_or_default()
+        }
+    };
+    let ctx = SelectCtx { open: Rc::new(move || open.get()), ix, disabled: disabled.clone(), label: Rc::new(label) };
+    let trigger = render_trigger(ctx);
+    let off = {
+        let o = options.clone();
+        move |i: usize| o[i].disabled
+    };
+    let open_menu = {
+        let (m, o, off) = (model.clone(), options.clone(), off.clone());
+        move || {
+            let cur = untrack(|| m.get());
+            let at = o.iter().position(|x| x.value == cur).or_else(|| Nav::first(o.len(), &off));
+            batch(|| {
+                hi.set(at);
+                open.set(true);
+            });
+        }
+    };
+    let (pm, po, pdis, popen) = (model.clone(), options.clone(), disabled.clone(), open_menu.clone());
+    let (km, ko, kdis, kopen, koff) = (model.clone(), options.clone(), disabled.clone(), open_menu, off.clone());
+    let nav = Nav::default();
+    let trigger = ix
+        .attach(trigger)
+        .focusable()
+        .on_mouse_down(move |_| ix.press.set(true))
+        .on_press(move |_| {
+            if pdis() {
+                return;
+            }
+            if open.get_untracked() {
+                open.set(false);
+            } else {
+                popen();
+            }
+            let _ = (&pm, &po);
+        })
+        .on_blur(move |_| ix.focus.set(false))
+        .on_key(move |e| {
+            let EventKind::Key(k) = e.kind else { return };
+            if kdis() {
+                return;
+            }
+            let is_open = untrack(|| open.get());
+            match k.key {
+                Key::Escape if is_open => {
+                    open.set(false);
+                    e.stop_propagation();
+                }
+                Key::Enter | Key::Char(' ') if is_open && !k.mods.ctrl => {
+                    if let Some(i) = untrack(|| hi.get()) {
+                        km.set(ko[i].value.clone());
+                    }
+                    open.set(false);
+                    e.stop_propagation();
+                    e.prevent_default();
+                }
+                Key::Down | Key::Up if !is_open => {
+                    kopen();
+                    e.stop_propagation();
+                    e.prevent_default();
+                }
+                _ if is_open && nav.handles(k) => {
+                    let to = nav.key(k, ko.len(), untrack(|| hi.get()), &koff);
+                    if to.is_some() {
+                        hi.set(to);
+                    }
+                    e.stop_propagation();
+                    e.prevent_default();
+                }
+                _ => {}
+            }
+        });
+    let (om, oo) = (model.clone(), options.clone());
+    trigger.on_mount({
+        let a = anchor.clone();
+        move |id| a.set(Some(id))
+    })
+    .child(menu_layer(
+        Anchor::Ref(anchor),
+        Placement::Below,
+        Alignment::Start,
+        4.0,
+        move || open.get(),
+        move || open.set(false),
+        move || {
+            let rows: Vec<El> = oo
+                .iter()
+                .enumerate()
+                .map(|(i, o)| {
+                    let (v, m) = (o.value.clone(), om.clone());
+                    let (sv, sm) = (o.value.clone(), om.clone());
+                    let odis = o.disabled;
+                    let ctx = OptionCtx {
+                        selected: Rc::new(move || sm.get() == sv),
+                        highlighted: Rc::new(move || hi.get() == Some(i)),
+                        disabled: odis,
+                    };
+                    render_option(o, ctx)
+                        .on_enter(move |_| {
+                            if !odis {
+                                hi.set(Some(i))
+                            }
+                        })
+                        .on_press(move |_| {
+                            if !odis {
+                                m.set(v.clone());
+                                open.set(false);
+                            }
+                        })
+                })
+                .collect();
+            render_list(rows)
+        },
+    ))
+}
+
+// ---- combobox ----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComboOption {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+}
+
+impl ComboOption {
+    pub fn new(value: &str, label: &str) -> ComboOption {
+        ComboOption { value: value.to_owned(), label: label.to_owned(), disabled: false }
+    }
+}
+
+pub struct ComboCtx {
+    pub open: Rc<dyn Fn() -> bool>,
+    pub query: Rc<dyn Fn() -> String>,
+    pub ix: Ix,
+    pub disabled: Flag,
+}
+
+pub fn default_filter(o: &ComboOption, q: &str) -> bool {
+    q.is_empty() || o.label.to_lowercase().contains(&q.to_lowercase())
+}
+
+/// A text field that filters a list of options (`filter`, default: label contains the query,
+/// case-insensitive). Typing opens the list and highlights the first enabled match; Down/Up move
+/// the highlight, Enter picks it (or opens the list), Escape closes. Picking sets `model` and the
+/// query to the label.
+pub fn combobox(
+    model: impl Into<Model<String>>,
+    options: Vec<ComboOption>,
+    filter: fn(&ComboOption, &str) -> bool,
+    disabled: impl IntoFlag,
+    render_field: impl FnOnce(ComboCtx) -> El,
+    render_option: impl Fn(&ComboOption, OptionCtx) -> El + 'static,
+    render_list: impl Fn(El) -> El + 'static,
+) -> El {
+    let model: Model<String> = model.into();
+    let disabled = disabled.into_flag();
+    let open = create_signal(false);
+    let query = create_signal(String::new());
+    let hi: Signal<Option<usize>> = create_signal(None);
+    let ix = Ix::new();
+    let options = Rc::new(options);
+    let anchor = Anchor::cell();
+    let filtered = {
+        let o = options.clone();
+        move || -> Vec<ComboOption> { o.iter().filter(|x| filter(x, &query.get_clone())).cloned().collect() }
+    };
+    let list = create_memo(filtered);
+    let ctx = ComboCtx { open: Rc::new(move || open.get()), query: Rc::new(move || query.get_clone()), ix, disabled: disabled.clone() };
+    let field = render_field(ctx);
+    let (kdis, km, ko) = (disabled.clone(), model.clone(), options.clone());
+    let nav = Nav::default();
+    let first_enabled = move |l: &[ComboOption]| Nav::first(l.len(), &|i| l[i].disabled);
+    let field = ix
+        .attach(field)
+        .focusable()
+        .on_press(move |_| {
+            if !untrack(|| open.get()) {
+                open.set(true);
+            }
+        })
+        .on_key(move |e| {
+            let EventKind::Key(k) = e.kind else { return };
+            if kdis() {
+                return;
+            }
+            let is_open = untrack(|| open.get());
+            let l = untrack(|| list.get_clone());
+            let mut q = untrack(|| query.get_clone());
+            match k.key {
+                Key::Char(c) if !k.mods.ctrl && !k.mods.alt && !k.mods.meta => q.push(c),
+                Key::Backspace => {
+                    if q.pop().is_none() {
+                        e.stop_propagation();
+                        return;
+                    }
+                }
+                Key::Escape if is_open => {
+                    open.set(false);
+                    e.stop_propagation();
+                    return;
+                }
+                Key::Enter => {
+                    if is_open {
+                        if let Some(o) = untrack(|| hi.get()).and_then(|i| l.get(i)) {
+                            batch(|| {
+                                km.set(o.value.clone());
+                                query.set(o.label.clone());
+                                open.set(false);
+                            });
+                        }
+                    } else {
+                        batch(|| {
+                            open.set(true);
+                            hi.set(first_enabled(&l));
+                        });
+                    }
+                    e.stop_propagation();
+                    return;
+                }
+                Key::Down if !is_open => {
+                    batch(|| {
+                        open.set(true);
+                        hi.set(first_enabled(&l));
+                    });
+                    e.stop_propagation();
+                    return;
+                }
+                _ if is_open && nav.handles(k) && !matches!(k.key, Key::Char(_)) => {
+                    let to = nav.key(k, l.len(), untrack(|| hi.get()), &|i| l[i].disabled);
+                    if to.is_some() {
+                        hi.set(to);
+                    }
+                    e.stop_propagation();
+                    e.prevent_default();
+                    return;
+                }
+                _ => return,
+            }
+            let next = ko.iter().filter(|x| filter(x, &q)).cloned().collect::<Vec<_>>();
+            batch(|| {
+                hi.set(first_enabled(&next));
+                query.set(q);
+                open.set(true);
+            });
+            e.stop_propagation();
+            e.prevent_default();
+        });
+    let (om, anchor_set) = (model.clone(), anchor.clone());
+    let render_option = Rc::new(render_option);
+    field
+        .on_mount(move |id| anchor_set.set(Some(id)))
+        .child(menu_layer(
+            Anchor::Ref(anchor),
+            Placement::Below,
+            Alignment::Start,
+            4.0,
+            move || open.get(),
+            move || open.set(false),
+            {
+                let (om, render_option) = (om.clone(), render_option.clone());
+                move || {
+                    let (om, render_option) = (om.clone(), render_option.clone());
+                    // Rows are keyed by value and follow the filtered list as the query changes.
+                    let rows = each(move || list.get_clone(), |o| o.value.clone(), move |o| {
+                        let (v, label, m) = (o.value.clone(), o.label.clone(), om.clone());
+                        let (sv, sm, hv) = (o.value.clone(), om.clone(), o.value.clone());
+                        let odis = o.disabled;
+                        let ctx = OptionCtx {
+                            selected: Rc::new(move || sm.get() == sv),
+                            highlighted: Rc::new(move || list.with(|l| hi.get().and_then(|i| l.get(i)).is_some_and(|x| x.value == hv))),
+                            disabled: odis,
+                        };
+                        let ev = o.value.clone();
+                        render_option(&o, ctx)
+                            .on_enter(move |_| {
+                                if !odis {
+                                    let at = list.with_untracked(|l| l.iter().position(|x| x.value == ev));
+                                    hi.set(at);
+                                }
+                            })
+                            .on_press(move |_| {
+                                if !odis {
+                                    batch(|| {
+                                        m.set(v.clone());
+                                        query.set(label.clone());
+                                        open.set(false);
+                                    });
+                                }
+                            })
+                    })
+                    .column();
+                    render_list(rows)
+                }
+            },
+        ))
+}
+
+#[allow(dead_code)]
+fn unused(_: &dyn Fn(&crate::events::EventKind) -> bool) {
+    let _ = is_activate;
+}

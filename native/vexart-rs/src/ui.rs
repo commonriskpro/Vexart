@@ -671,8 +671,8 @@ impl El {
         self
     }
 
-    pub fn child(mut self, c: El) -> Self {
-        self.children.push(c);
+    pub fn child(mut self, c: impl Into<El>) -> Self {
+        self.children.push(c.into());
         self
     }
 
