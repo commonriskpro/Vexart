@@ -29,6 +29,7 @@ pub use app::{App, AppConfig, FrameTimes, Presentation};
 pub use dynamic::{each, show};
 pub use events::{Event, EventKind, Input, Key, KeyEvent, Mods, MouseEvent, MouseKind};
 pub use style::*;
+pub use vexart_core::BackdropFilter;
 pub use tree::{Change, NodeId, Tree};
 pub use ui::{boxed, text, El};
 pub use widgets::{button, text_input};

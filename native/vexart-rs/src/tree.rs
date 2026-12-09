@@ -9,7 +9,7 @@ use crate::style::*;
 use std::ops::Range;
 use sycamore_reactive::NodeHandle;
 use taffy::{AvailableSpace, NodeId as TaffyId, TaffyTree};
-use vexart_core::Color;
+use vexart_core::{BackdropFilter, Color};
 
 const NONE: u32 = u32::MAX;
 
@@ -34,8 +34,25 @@ pub enum Change {
     Bg(Color),
     Radius([f32; 4]),
     Border(Border),
-    Gradient(Option<LinearGradient>),
+    /// Per-side border widths `[top, right, bottom, left]`.
+    BorderSides(Option<[f32; 4]>),
+    Margin([f32; 4]),
+    Min([Option<f32>; 2]),
+    Max([Option<f32>; 2]),
+    Shrink(Option<f32>),
+    AlignSelf(Option<Align>),
+    Gradient(Option<GradientFill>),
+    /// One shadow: sets the first slot and clears the others.
     Shadow(Option<BoxShadow>),
+    Shadows([Option<BoxShadow>; MAX_SHADOWS]),
+    Glow(Option<Glow>),
+    Opacity(f32),
+    Transform(Option<Transform>),
+    Filter(Option<BackdropFilter>),
+    Backdrop(Option<BackdropFilter>),
+    Z(i32),
+    Passthrough(bool),
+    TextEllipsis(bool),
     TextColor(Color),
     TextSize(f32),
     TextWeight(u16),
@@ -69,6 +86,14 @@ impl Change {
                 | Change::TextWeight(_)
                 | Change::TextItalic(_)
                 | Change::TextNoWrap(_)
+                | Change::TextEllipsis(_)
+                | Change::Border(_)
+                | Change::BorderSides(_)
+                | Change::Margin(_)
+                | Change::Min(_)
+                | Change::Max(_)
+                | Change::Shrink(_)
+                | Change::AlignSelf(_)
                 | Change::TextLineHeight(_)
                 | Change::Text(_)
                 | Change::Overflow(_)
@@ -88,6 +113,10 @@ pub const FLAG_ACTIVE: u8 = 4;
 /// Some child has been `hidden` or absolutely positioned at some point: child positions are
 /// no longer monotonic, so the binary search over children is off for this node.
 pub const FLAG_IRREGULAR: u8 = 8;
+/// Some child has a non-zero `z`: paint and hit order are not tree order.
+pub const FLAG_ZORDER: u8 = 16;
+/// A text node with `ellipsis` (listed in `Tree::ellipsis` until it is freed).
+pub const FLAG_ELLIPSIS: u8 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -106,10 +135,12 @@ pub(crate) struct TextCache {
     pub lim: f32,
     pub lim_w: f32,
     pub lim_h: f32,
+    /// Width the ellipsis of this node was last resolved for (NaN: stale).
+    pub ell_for: f32,
 }
 
 impl TextCache {
-    const EMPTY: TextCache = TextCache { nat_w: f32::NAN, nat_h: f32::NAN, min_w: f32::NAN, lim: f32::NAN, lim_w: 0.0, lim_h: 0.0 };
+    const EMPTY: TextCache = TextCache { nat_w: f32::NAN, nat_h: f32::NAN, min_w: f32::NAN, lim: f32::NAN, lim_w: 0.0, lim_h: 0.0, ell_for: f32::NAN };
 }
 
 /// Per-node data only interactive, dynamic or stateful nodes need.
@@ -125,6 +156,8 @@ pub struct Ext {
     pub region: Option<crate::dynamic::Region>,
     /// Reactive scope of a dynamically mounted node, disposed with it.
     pub scope: Option<NodeHandle>,
+    /// The visible, truncated text (ending in an ellipsis) of a text node that does not fit.
+    pub ellipsized: Option<String>,
 }
 
 pub struct Node {
@@ -140,6 +173,9 @@ pub struct Node {
     pub(crate) tcache: TextCache,
     pub dirty: u8,
     pub flags: u8,
+    /// Extent of the node and everything it paints or can be hit at, relative to its own
+    /// top-left: `[min_x, min_y, max_x, max_y]`. Equals the box unless children overflow it.
+    pub(crate) reach: [f32; 4],
     pub(crate) ext: Option<Box<Ext>>,
 }
 
@@ -214,6 +250,20 @@ impl Node {
         self.tstyle.color
     }
 
+    /// The ring to draw around the border box now: the focus ring, else the hover ring.
+    pub fn ring(&self) -> Option<Ring> {
+        if self.flags & (FLAG_HOVER | FLAG_FOCUS) == 0 {
+            return None;
+        }
+        let e = self.ext.as_ref()?;
+        if self.flags & FLAG_FOCUS != 0 {
+            if let Some(r) = e.states[1].ring {
+                return Some(r);
+            }
+        }
+        if self.flags & FLAG_HOVER != 0 { e.states[0].ring } else { None }
+    }
+
     /// Whether any paint override exists for the state (so a state change needs a repaint).
     pub fn has_state_paint(&self, which: usize) -> bool {
         self.state(which).is_some_and(|s| *s != StatePaint::default())
@@ -238,6 +288,10 @@ pub struct Tree {
     pub(crate) families: Vec<String>,
     /// Scratch stack for subtree removal.
     stack: Vec<u32>,
+    /// Text nodes with an ellipsis (stale entries are dropped when seen).
+    pub(crate) ellipsis: Vec<u32>,
+    /// Set by a layout pass: `reach` of every node must be recomputed.
+    reach_dirty: bool,
 }
 
 impl Default for Tree {
@@ -258,6 +312,8 @@ impl Tree {
             paint_dirty: true,
             families: vec!["sans-serif".to_owned()],
             stack: Vec::new(),
+            ellipsis: Vec::new(),
+            reach_dirty: true,
         }
     }
 
@@ -289,6 +345,7 @@ impl Tree {
                     tcache: TextCache::EMPTY,
                     dirty: 0,
                     flags: 0,
+                    reach: [0.0; 4],
                     ext: None,
                 });
                 (self.nodes.len() - 1) as u32
@@ -308,6 +365,11 @@ impl Tree {
         node.dirty = 0;
         node.flags = 0;
         node.ext = None;
+        node.reach = [0.0; 4];
+        if kind == Kind::Text && node.tstyle.ellipsis {
+            node.flags |= FLAG_ELLIPSIS;
+            self.ellipsis.push(idx);
+        }
         let id = NodeId { idx, gen: node.gen };
         // A new node needs layout and paint like any change.
         self.mark(idx, DIRTY_LAYOUT | DIRTY_PAINT);
@@ -365,9 +427,15 @@ impl Tree {
         self.nodes[parent.idx as usize].children.insert(at, child.idx);
         let (pt, ct) = (self.nodes[parent.idx as usize].taffy, self.nodes[child.idx as usize].taffy);
         self.taffy.insert_child_at_index(pt, at, ct).expect("taffy insert");
-        let cs = &self.nodes[child.idx as usize].style;
-        if cs.hidden || cs.abs.is_some() {
+        let (hidden, abs, z) = {
+            let cs = &self.nodes[child.idx as usize].style;
+            (cs.hidden, cs.abs.is_some(), cs.z)
+        };
+        if hidden || abs || z != 0 {
             self.nodes[parent.idx as usize].flags |= FLAG_IRREGULAR;
+        }
+        if z != 0 {
+            self.nodes[parent.idx as usize].flags |= FLAG_ZORDER;
         }
         self.mark(parent.idx, DIRTY_LAYOUT | DIRTY_PAINT);
     }
@@ -461,8 +529,38 @@ impl Tree {
             Change::Bg(v) => replace(&mut node.style.bg, v),
             Change::Radius(v) => replace(&mut node.style.radius, v),
             Change::Border(v) => replace(&mut node.style.border, v),
+            Change::BorderSides(v) => replace(&mut node.style.border_sides, v),
+            Change::Margin(v) => replace(&mut node.style.margin, v),
+            Change::Min(v) => replace(&mut node.style.min, v),
+            Change::Max(v) => replace(&mut node.style.max, v),
+            Change::Shrink(v) => replace(&mut node.style.shrink, v),
+            Change::AlignSelf(v) => replace(&mut node.style.align_self, v),
             Change::Gradient(v) => replace(&mut node.style.gradient, v),
-            Change::Shadow(v) => replace(&mut node.style.shadow, v),
+            Change::Shadow(v) => replace(&mut node.style.shadows, [v, None, None, None]),
+            Change::Shadows(v) => replace(&mut node.style.shadows, v),
+            Change::Glow(v) => replace(&mut node.style.glow, v),
+            Change::Opacity(v) => replace(&mut node.style.opacity, v.clamp(0.0, 1.0)),
+            Change::Transform(v) => replace(&mut node.style.transform, v),
+            Change::Filter(v) => replace(&mut node.style.filter, v),
+            Change::Backdrop(v) => replace(&mut node.style.backdrop, v),
+            Change::Passthrough(v) => replace(&mut node.style.passthrough, v),
+            Change::Z(v) => {
+                let changed = replace(&mut node.style.z, v);
+                let parent = node.parent;
+                if changed && v != 0 && parent != NONE {
+                    self.nodes[parent as usize].flags |= FLAG_IRREGULAR | FLAG_ZORDER;
+                }
+                changed
+            }
+            Change::TextEllipsis(v) => {
+                let changed = replace(&mut node.tstyle.ellipsis, v);
+                node.tcache = TextCache::EMPTY;
+                if v && node.flags & FLAG_ELLIPSIS == 0 {
+                    node.flags |= FLAG_ELLIPSIS;
+                    self.ellipsis.push(idx);
+                }
+                changed
+            }
             Change::Scrollbar(v) => replace(&mut node.style.scrollbar, v),
             Change::TextColor(v) => replace(&mut node.tstyle.color, v),
             Change::TextAlign(v) => replace(&mut node.tstyle.align, v),
@@ -631,6 +729,7 @@ impl Tree {
                 },
             )
             .expect("taffy layout");
+        self.reach_dirty = true;
         true
     }
 
@@ -794,9 +893,120 @@ impl Tree {
         start..a
     }
 
-    /// The deepest node under the pixel `(px, py)`; later siblings win (they paint on top).
-    /// Descends only into nodes whose rectangle contains the point, so content overflowing
-    /// its parent's box is not hit-testable.
+    /// The union of the (visible) children's boxes, relative to the node's own top-left.
+    pub(crate) fn content_extent(&self, idx: u32) -> [f32; 4] {
+        let node = &self.nodes[idx as usize];
+        let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &c in &node.children {
+            if self.nodes[c as usize].style.hidden {
+                continue;
+            }
+            let l = self.lay(c);
+            r = [r[0].min(l[0]), r[1].min(l[1]), r[2].max(l[0] + l[2]), r[3].max(l[1] + l[3])];
+        }
+        if r[0] > r[2] { [0.0; 4] } else { r }
+    }
+
+    /// Recompute the truncated text of every `ellipsis` text node whose width changed (after a
+    /// layout pass). `measure(node, families, text)` is the width of `text` in the node's font.
+    pub fn resolve_ellipsis(&mut self, measure: &mut dyn FnMut(&Node, &[String], &str) -> f32) {
+        let mut list = std::mem::take(&mut self.ellipsis);
+        list.sort_unstable();
+        list.dedup();
+        let mut scratch = String::new();
+        list.retain(|&idx| {
+            let node = &self.nodes[idx as usize];
+            if !node.alive || node.flags & FLAG_ELLIPSIS == 0 {
+                return false;
+            }
+            if !node.tstyle.ellipsis {
+                self.nodes[idx as usize].flags &= !FLAG_ELLIPSIS;
+                if let Some(e) = self.nodes[idx as usize].ext.as_mut() {
+                    e.ellipsized = None;
+                }
+                return false;
+            }
+            let width = self.lay(idx)[2];
+            let node = &self.nodes[idx as usize];
+            if node.tcache.ell_for == width || node.tcache.nat_w.is_nan() {
+                return true;
+            }
+            let fits = node.tcache.nat_w <= width + 0.5;
+            let mut cut = None;
+            if !fits {
+                // Longest prefix (in chars) whose width plus the ellipsis fits.
+                let ends: Vec<usize> = node.text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(node.text.len())).collect();
+                let (mut lo, mut hi) = (0usize, ends.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    scratch.clear();
+                    scratch.push_str(&node.text[..ends[mid - 1]]);
+                    scratch.push('\u{2026}');
+                    if measure(node, &self.families, &scratch) <= width {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let keep = if lo == 0 { 0 } else { ends[lo - 1] };
+                let mut out = node.text[..keep].trim_end().to_owned();
+                out.push('\u{2026}');
+                cut = Some(out);
+            }
+            let node = &mut self.nodes[idx as usize];
+            node.tcache.ell_for = width;
+            let changed = node.ext().and_then(|e| e.ellipsized.as_ref()) != cut.as_ref();
+            if changed || node.ext.is_some() {
+                node.ext_mut().ellipsized = cut;
+            }
+            if changed {
+                self.mark(idx, DIRTY_PAINT);
+            }
+            true
+        });
+        self.ellipsis = list;
+    }
+
+    /// Recompute the `reach` of every node (after a layout pass). A node reaches its own box
+    /// plus whatever its children reach; a clipping node reaches only its own box.
+    pub fn update_reach(&mut self) {
+        if !self.reach_dirty || self.root == NONE {
+            return;
+        }
+        self.reach_dirty = false;
+        self.reach_of(self.root);
+    }
+
+    fn reach_of(&mut self, idx: u32) -> [f32; 4] {
+        let l = self.lay(idx);
+        let mut r = [0.0, 0.0, l[2], l[3]];
+        let node = &self.nodes[idx as usize];
+        if node.kind == Kind::Box && !node.children.is_empty() {
+            let clips = node.clips();
+            let n = node.children.len();
+            for i in 0..n {
+                let c = self.nodes[idx as usize].children[i];
+                if self.nodes[c as usize].style.hidden {
+                    continue;
+                }
+                let cr = self.reach_of(c);
+                if !clips {
+                    let cl = self.lay(c);
+                    r[0] = r[0].min(cl[0] + cr[0]);
+                    r[1] = r[1].min(cl[1] + cr[1]);
+                    r[2] = r[2].max(cl[0] + cr[2]);
+                    r[3] = r[3].max(cl[1] + cr[3]);
+                }
+            }
+        }
+        self.nodes[idx as usize].reach = r;
+        r
+    }
+
+    /// The deepest node under the pixel `(px, py)`; later (and higher `z`) siblings win. A node
+    /// is entered when the point is inside the box *or* inside what its children reach, so
+    /// content overflowing its parent can be hit; a clipping node confines its children to its
+    /// own box.
     pub fn hit_test(&self, px: f32, py: f32) -> Option<NodeId> {
         if self.root == NONE {
             return None;
@@ -811,21 +1021,37 @@ impl Tree {
         }
         let l = self.lay(idx);
         let (x, y) = (ox + l[0], oy + l[1]);
-        if px < x || py < y || px >= x + l[2] || py >= y + l[3] {
+        let reach = node.reach;
+        if px < x + reach[0] || py < y + reach[1] || px >= x + reach[2] || py >= y + reach[3] {
             return None;
         }
-        if node.kind == Kind::Box && !node.children.is_empty() {
+        let inside = px >= x && py >= y && px < x + l[2] && py < y + l[3];
+        if node.kind == Kind::Box && !node.children.is_empty() && (inside || !node.clips()) {
             let s = self.scroll_eff(idx);
             let (cx, cy) = (x - s[0], y - s[1]);
-            let (lo, hi) = if node.style.dir == Dir::Column { (py - cy, py - cy + 0.001) } else { (px - cx, px - cx + 0.001) };
-            let range = self.child_range(idx, lo, hi);
-            for &c in node.children[range].iter().rev() {
-                if let Some(h) = self.hit(c, cx, cy, px, py) {
-                    return Some(h);
+            if node.flags & FLAG_ZORDER != 0 {
+                let mut order: Vec<u32> = node.children.clone();
+                order.sort_by_key(|&c| self.nodes[c as usize].style.z);
+                for &c in order.iter().rev() {
+                    if let Some(h) = self.hit(c, cx, cy, px, py) {
+                        return Some(h);
+                    }
+                }
+            } else {
+                let (lo, hi) = if node.style.dir == Dir::Column { (py - cy, py - cy + 0.001) } else { (px - cx, px - cx + 0.001) };
+                let range = if node.flags & FLAG_IRREGULAR == 0 && node.children.len() >= 24 {
+                    self.child_range(idx, lo, hi)
+                } else {
+                    0..node.children.len()
+                };
+                for &c in node.children[range].iter().rev() {
+                    if let Some(h) = self.hit(c, cx, cy, px, py) {
+                        return Some(h);
+                    }
                 }
             }
         }
-        Some(idx)
+        (inside && !node.style.passthrough).then_some(idx)
     }
 
     /// Focusable, visible nodes in tree order (the Tab order).
@@ -889,26 +1115,46 @@ fn dim(d: Dim) -> taffy::Dimension {
 
 /// Text leaves shrink (and so wrap) when their row is too narrow, down to their longest word.
 pub(crate) fn text_to_taffy(s: &Style) -> taffy::Style {
-    taffy::Style { flex_shrink: 1.0, ..to_taffy(s) }
+    taffy::Style { flex_shrink: s.shrink.unwrap_or(1.0), ..to_taffy(s) }
 }
 
 pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
-    use taffy::{AlignItems, FlexDirection, JustifyContent, LengthPercentage as Lp};
+    use taffy::{AlignItems, FlexDirection, JustifyContent, LengthPercentage as Lp, LengthPercentageAuto as Lpa};
     let ov = |o: Overflow| match o {
         Overflow::Visible => taffy::Overflow::Visible,
         Overflow::Hidden => taffy::Overflow::Hidden,
         Overflow::Scroll => taffy::Overflow::Scroll,
     };
+    let align = |a: Align| match a {
+        Align::Stretch => AlignItems::STRETCH,
+        Align::Start => AlignItems::FLEX_START,
+        Align::Center => AlignItems::CENTER,
+        Align::End => AlignItems::FLEX_END,
+    };
     let clips = s.overflow != [Overflow::Visible; 2];
+    let bw = s.border_widths();
+    // An explicit pixel size of a clipping box is rigid: it has no automatic minimum otherwise.
+    let rigid = |d: Dim| match d {
+        Dim::Px(v) if clips => Lpa::length(v),
+        _ => Lpa::auto(),
+    };
+    let min_of = |explicit: Option<f32>, d: Dim| match explicit {
+        Some(v) => Lpa::length(v),
+        None => rigid(d),
+    };
+    let max_of = |explicit: Option<f32>| match explicit {
+        Some(v) => Lpa::length(v),
+        None => Lpa::auto(),
+    };
     taffy::Style {
         display: if s.hidden { taffy::Display::None } else { taffy::Display::Flex },
         position: if s.abs.is_some() { taffy::Position::Absolute } else { taffy::Position::Relative },
         inset: match s.abs {
             Some([x, y]) => taffy::Rect {
-                left: taffy::LengthPercentageAuto::length(x),
-                top: taffy::LengthPercentageAuto::length(y),
-                right: taffy::LengthPercentageAuto::auto(),
-                bottom: taffy::LengthPercentageAuto::auto(),
+                left: Lpa::length(x),
+                top: Lpa::length(y),
+                right: Lpa::auto(),
+                bottom: Lpa::auto(),
             },
             None => taffy::Rect::auto(),
         },
@@ -918,42 +1164,41 @@ pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
             Dir::Column => FlexDirection::Column,
         },
         size: taffy::Size { width: dim(s.width), height: dim(s.height) },
-        // A clipping box has an automatic minimum size of zero, so it could be squeezed away by
-        // its parent; an explicit pixel size is rigid.
-        min_size: taffy::Size {
-            width: match s.width {
-                Dim::Px(v) if clips => taffy::LengthPercentageAuto::length(v),
-                _ => taffy::LengthPercentageAuto::auto(),
-            },
-            height: match s.height {
-                Dim::Px(v) if clips => taffy::LengthPercentageAuto::length(v),
-                _ => taffy::LengthPercentageAuto::auto(),
-            },
-        },
+        min_size: taffy::Size { width: min_of(s.min[0], s.width), height: min_of(s.min[1], s.height) },
+        max_size: taffy::Size { width: max_of(s.max[0]), height: max_of(s.max[1]) },
         padding: taffy::Rect {
             top: Lp::length(s.padding[0]),
             right: Lp::length(s.padding[1]),
             bottom: Lp::length(s.padding[2]),
             left: Lp::length(s.padding[3]),
         },
+        border: taffy::Rect {
+            top: Lp::length(bw[0]),
+            right: Lp::length(bw[1]),
+            bottom: Lp::length(bw[2]),
+            left: Lp::length(bw[3]),
+        },
+        margin: taffy::Rect {
+            top: Lpa::length(s.margin[0]),
+            right: Lpa::length(s.margin[1]),
+            bottom: Lpa::length(s.margin[2]),
+            left: Lpa::length(s.margin[3]),
+        },
         gap: taffy::Size { width: Lp::length(s.gap), height: Lp::length(s.gap) },
         flex_grow: s.grow,
         // A clipping box may be squeezed by its parent (its content scrolls instead); with a
         // grow factor it starts from zero like CSS `flex: 1`.
-        flex_shrink: if clips { 1.0 } else { 0.0 },
+        flex_shrink: s.shrink.unwrap_or(if clips { 1.0 } else { 0.0 }),
         flex_basis: if clips && s.grow > 0.0 { taffy::Dimension::length(0.0) } else { taffy::Dimension::auto() },
-        align_items: match s.align {
-            Align::Stretch => AlignItems::STRETCH,
-            Align::Start => AlignItems::FLEX_START,
-            Align::Center => AlignItems::CENTER,
-            Align::End => AlignItems::FLEX_END,
-        },
+        align_items: align(s.align),
+        align_self: s.align_self.map(align),
         justify_content: match s.justify {
             Justify::Start => JustifyContent::FLEX_START,
             Justify::Center => JustifyContent::CENTER,
             Justify::End => JustifyContent::FLEX_END,
             Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
             Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+            Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
         },
         ..taffy::Style::default()
     }

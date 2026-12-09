@@ -7,7 +7,7 @@ use crate::reactive::{bind, IntoReactive, Reactive};
 use crate::style::*;
 use crate::tree::{Change, Ext, NodeId, Tree};
 use std::rc::Rc;
-use vexart_core::Color;
+use vexart_core::{BackdropFilter, Color};
 
 pub(crate) type Binder = Box<dyn FnOnce(NodeId)>;
 
@@ -163,16 +163,170 @@ impl El {
         self
     }
 
+    /// Uniform border. Takes part in layout: it insets the content like padding.
     pub fn border(self, v: impl IntoReactive<Border>) -> Self {
         self.prop(v, |e, v| e.style.border = v, Change::Border)
     }
 
+    /// Per-side border widths `[top, right, bottom, left]` (colour from `border`).
+    pub fn border_sides(self, v: impl IntoReactive<Option<[f32; 4]>>) -> Self {
+        self.prop(v, |e, v| e.style.border_sides = v, Change::BorderSides)
+    }
+
+    pub fn border_left(mut self, width: f32, color: Color) -> Self {
+        let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
+        s[3] = width;
+        self.style.border_sides = Some(s);
+        self.style.border.color = color;
+        self
+    }
+
+    pub fn border_right(mut self, width: f32, color: Color) -> Self {
+        let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
+        s[1] = width;
+        self.style.border_sides = Some(s);
+        self.style.border.color = color;
+        self
+    }
+
+    pub fn border_top(mut self, width: f32, color: Color) -> Self {
+        let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
+        s[0] = width;
+        self.style.border_sides = Some(s);
+        self.style.border.color = color;
+        self
+    }
+
+    pub fn border_bottom(mut self, width: f32, color: Color) -> Self {
+        let mut s = self.style.border_sides.unwrap_or([0.0; 4]);
+        s[2] = width;
+        self.style.border_sides = Some(s);
+        self.style.border.color = color;
+        self
+    }
+
     pub fn gradient(self, v: impl IntoReactive<Option<LinearGradient>>) -> Self {
+        self.prop(v, |e, v| e.style.gradient = v.map(Into::into), |v| Change::Gradient(v.map(Into::into)))
+    }
+
+    /// A linear, radial or conic gradient fill.
+    pub fn fill(self, v: impl IntoReactive<Option<GradientFill>>) -> Self {
         self.prop(v, |e, v| e.style.gradient = v, Change::Gradient)
     }
 
     pub fn shadow(self, v: impl IntoReactive<Option<BoxShadow>>) -> Self {
-        self.prop(v, |e, v| e.style.shadow = v, Change::Shadow)
+        self.prop(v, |e, v| e.style.shadows = [v, None, None, None], Change::Shadow)
+    }
+
+    /// Several shadows (at most `MAX_SHADOWS`), painted first to last.
+    pub fn shadows(self, list: &[BoxShadow]) -> Self {
+        let mut slots = [None; MAX_SHADOWS];
+        for (slot, s) in slots.iter_mut().zip(list) {
+            *slot = Some(*s);
+        }
+        self.prop(slots, |e, v| e.style.shadows = v, Change::Shadows)
+    }
+
+    pub fn glow(self, v: impl IntoReactive<Option<Glow>>) -> Self {
+        self.prop(v, |e, v| e.style.glow = v, Change::Glow)
+    }
+
+    /// Alpha multiplier of the box's paint and, inherited, its subtree (0..=1).
+    pub fn opacity(self, v: impl IntoReactive<f32>) -> Self {
+        self.prop(v, |e, v| e.style.opacity = v.clamp(0.0, 1.0), Change::Opacity)
+    }
+
+    /// Scale, rotate and translate the box and its subtree (layout is unaffected).
+    pub fn transform(self, v: impl IntoReactive<Option<Transform>>) -> Self {
+        self.prop(v, |e, v| e.style.transform = v, Change::Transform)
+    }
+
+    /// CSS-like filter on the box's own pixels (blur, brightness, ...; `100` is the identity of
+    /// brightness/contrast/saturate, `0` of the rest).
+    pub fn filter(self, v: impl IntoReactive<Option<BackdropFilter>>) -> Self {
+        self.prop(v, |e, v| e.style.filter = v, Change::Filter)
+    }
+
+    /// Filter on what was painted behind the box.
+    pub fn backdrop(self, v: impl IntoReactive<Option<BackdropFilter>>) -> Self {
+        self.prop(v, |e, v| e.style.backdrop = v, Change::Backdrop)
+    }
+
+    /// Backdrop blur of `radius` pixels (glassmorphism).
+    pub fn backdrop_blur(self, radius: f32) -> Self {
+        self.backdrop(Some(BackdropFilter { blur: radius, ..BackdropFilter::IDENTITY }))
+    }
+
+    /// Stacking order among siblings.
+    pub fn z(self, v: impl IntoReactive<i32>) -> Self {
+        self.prop(v, |e, v| e.style.z = v, Change::Z)
+    }
+
+    /// The box itself is transparent to the pointer (its children still are not).
+    pub fn passthrough(self, v: impl IntoReactive<bool>) -> Self {
+        self.prop(v, |e, v| e.style.passthrough = v, Change::Passthrough)
+    }
+
+    pub fn margin(self, v: impl IntoReactive<f32>) -> Self {
+        self.prop(v, |e, v| e.style.margin = [v; 4], |v| Change::Margin([v; 4]))
+    }
+
+    /// `[top, right, bottom, left]` margins.
+    pub fn margins(self, v: impl IntoReactive<[f32; 4]>) -> Self {
+        self.prop(v, |e, v| e.style.margin = v, Change::Margin)
+    }
+
+    pub fn margin_xy(mut self, x: f32, y: f32) -> Self {
+        self.style.margin = [y, x, y, x];
+        self
+    }
+
+    pub fn min_width(mut self, v: f32) -> Self {
+        self.style.min[0] = Some(v);
+        self
+    }
+
+    pub fn min_height(mut self, v: f32) -> Self {
+        self.style.min[1] = Some(v);
+        self
+    }
+
+    pub fn max_width(mut self, v: f32) -> Self {
+        self.style.max[0] = Some(v);
+        self
+    }
+
+    pub fn max_height(mut self, v: f32) -> Self {
+        self.style.max[1] = Some(v);
+        self
+    }
+
+    pub fn shrink(mut self, v: f32) -> Self {
+        self.style.shrink = Some(v);
+        self
+    }
+
+    pub fn align_self(mut self, v: Align) -> Self {
+        self.style.align_self = Some(v);
+        self
+    }
+
+    /// Single-line text that does not fit ends in an ellipsis (implies `nowrap`).
+    pub fn ellipsis(self, v: impl IntoReactive<bool>) -> Self {
+        self.prop(v, |e, v| e.tstyle.ellipsis = v, Change::TextEllipsis)
+    }
+
+    /// A ring around the border box while the node has keyboard focus (drawn outside the box,
+    /// no layout effect).
+    pub fn focus_ring(mut self, color: Color, width: f32, offset: f32) -> Self {
+        self.ext().states[1].ring = Some(Ring { color, width, offset });
+        self
+    }
+
+    /// A ring around the border box while the pointer is over the node.
+    pub fn hover_ring(mut self, color: Color, width: f32, offset: f32) -> Self {
+        self.ext().states[0].ring = Some(Ring { color, width, offset });
+        self
     }
 
     // text props

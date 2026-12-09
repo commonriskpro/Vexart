@@ -5,7 +5,7 @@
 
 use crate::events::Input;
 use crate::input::{MouseCoords, Parser};
-use crate::paint::PaintScratch;
+use crate::paint::{Op, PaintScratch};
 use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
 use crate::tree::{Change, Node, NodeId, Tree};
@@ -13,9 +13,28 @@ use crate::ui::El;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
-    Color, Context, ContextConfig, Gpu, LayoutOptions, LoadMode, Output, Result, ShmHandle, Sink, TargetId,
-    TransportMode, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayoutOptions, LoadMode, Output, Radii, Result,
+    RoundedMask, ShmHandle, Sink, TargetId, TransportMode, WhiteSpaceMode, WordBreakMode,
 };
+
+/// What `draw` returns to when a surface closes.
+struct Parent {
+    target: TargetId,
+    scissor: Option<[u32; 4]>,
+    size: (u32, u32),
+}
+
+/// Where `draw` is: the target being drawn on, its scissor, and the enclosing surfaces.
+struct DrawRun {
+    target: TargetId,
+    scissor: Option<[u32; 4]>,
+    size: (u32, u32),
+    /// The parents of the open surfaces: target, its scissor and size.
+    stack: Vec<Parent>,
+    /// Surfaces already composited, kept alive until their parent's pass is submitted.
+    deferred: Vec<TargetId>,
+    glyphs: u32,
+}
 
 /// Where Kitty bytes go.
 pub enum Presentation {
@@ -224,6 +243,10 @@ impl App {
         let ran = self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
             measure_text(core, node, families, known, avail)
         });
+        if ran {
+            self.tree.update_reach();
+            self.tree.resolve_ellipsis(&mut |node, families, text| text_width(core, node, families, text));
+        }
         (applied, ran)
     }
 
@@ -238,54 +261,158 @@ impl App {
 
     /// Draw the built segments onto the target (no presentation).
     fn draw(&mut self) -> Result<u32> {
-        let target = self.ensure_target()?;
-        self.core.begin_layer(target, LoadMode::Clear(self.clear))?;
-        let mut glyphs = 0;
-        let mut scissored = false;
+        let main = self.ensure_target()?;
+        self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
+        let mut run = DrawRun { target: main, scissor: None, size: (self.width, self.height), stack: Vec::new(), deferred: Vec::new(), glyphs: 0 };
         let mut result = Ok(());
         for i in 0..self.scratch.segments().len() {
-            let seg = &self.scratch.segments()[i];
-            if seg.commands.is_empty() && seg.texts.is_empty() {
-                continue;
-            }
-            match seg.scissor {
-                Some([x, y, w, h]) => {
-                    if let Err(e) = self.core.set_scissor(target, x, y, w, h) {
-                        result = Err(e);
-                        break;
-                    }
-                    scissored = true;
-                }
-                None if scissored => {
-                    if let Err(e) = self.core.reset_scissor(target) {
-                        result = Err(e);
-                        break;
-                    }
-                    scissored = false;
-                }
-                None => {}
-            }
-            if let Err(e) = self.core.submit(target, &self.scratch.segments()[i].commands) {
+            if let Err(e) = self.draw_segment(i, &mut run) {
                 result = Err(e);
                 break;
             }
-            let runs = self.scratch.runs(i, &self.tree, &mut self.core);
-            let drawn = self.core.render_text_batch(target, &runs);
-            self.scratch.finish_runs(runs);
-            match drawn {
-                Ok(n) => glyphs += n,
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
         }
-        if scissored {
-            let _ = self.core.reset_scissor(target);
+        // Unwind on an error: close every open surface and reset the scissors.
+        while let Some(Parent { target: parent, scissor, size }) = run.stack.pop() {
+            let _ = self.core.end_layer(run.target);
+            run.deferred.push(run.target);
+            run.target = parent;
+            run.scissor = scissor;
+            run.size = size;
+        }
+        if run.scissor.is_some() {
+            let _ = self.core.reset_scissor(run.target);
+        }
+        let ended = if result.is_ok() { self.core.end_layer(main) } else { Ok(()) };
+        // A surface's texture goes back to the pool only now: the encoder of its parent, which
+        // samples it, is submitted by the `end_layer` above.
+        for t in run.deferred.drain(..) {
+            let _ = self.core.destroy_target(t);
         }
         result?;
+        ended?;
+        Ok(run.glyphs)
+    }
+
+    fn set_scissor_to(&mut self, run: &mut DrawRun, want: Option<[u32; 4]>) -> Result<()> {
+        if run.scissor == want {
+            return Ok(());
+        }
+        match want {
+            Some([x, y, w, h]) => self.core.set_scissor(run.target, x, y, w, h)?,
+            None => self.core.reset_scissor(run.target)?,
+        }
+        run.scissor = want;
+        Ok(())
+    }
+
+    fn draw_segment(&mut self, i: usize, run: &mut DrawRun) -> Result<()> {
+        let seg = &self.scratch.segments()[i];
+        let (op, scissor) = (seg.op, seg.scissor);
+        match op {
+            Op::Draw => {
+                if seg.commands.is_empty() && seg.texts.is_empty() {
+                    return Ok(());
+                }
+                self.set_scissor_to(run, scissor)?;
+                self.core.submit(run.target, &self.scratch.segments()[i].commands)?;
+                let runs = self.scratch.runs(i, &self.tree, &mut self.core);
+                let drawn = self.core.render_text_batch(run.target, &runs);
+                self.scratch.finish_runs(runs);
+                run.glyphs += drawn?;
+            }
+            Op::Push { w, h } => {
+                let child = self.core.create_target(w, h)?;
+                self.core.begin_layer(child, LoadMode::Clear(Color::TRANSPARENT))?;
+                run.stack.push(Parent { target: run.target, scissor: run.scissor, size: run.size });
+                run.target = child;
+                run.scissor = None;
+                run.size = (w, h);
+            }
+            Op::Pop { corners, radius, filter } => {
+                let child = run.target;
+                self.core.end_layer(child)?;
+                let size = run.size;
+                let Parent { target: parent, scissor: parent_scissor, size: parent_size } = run.stack.pop().expect("balanced surfaces");
+                run.size = parent_size;
+                run.target = parent;
+                run.scissor = parent_scissor;
+                self.set_scissor_to(run, scissor)?;
+                // The quad is in clip space of the parent, vertices ordered TL, TR, BL, BR.
+                let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
+                let ndc = |p: [f32; 2]| [p[0] / pw * 2.0 - 1.0, 1.0 - p[1] / ph * 2.0];
+                let quad = ImageQuad {
+                    corners: [ndc(corners[0]), ndc(corners[1]), ndc(corners[3]), ndc(corners[2])],
+                    opacity: 1.0,
+                    fit: [0.0; 2],
+                    radius,
+                };
+                let composited = match filter {
+                    None => self.core.update_uniform(parent, child, &quad, Color::TRANSPARENT),
+                    Some(f) => self.composite_filtered(parent, child, size, &quad, f),
+                };
+                run.deferred.push(child);
+                composited?;
+                // Many surfaces in one frame: submit the main pass so their textures can be reused.
+                if run.stack.is_empty() && run.deferred.len() >= 8 {
+                    self.core.end_layer(parent)?;
+                    for t in run.deferred.drain(..) {
+                        self.core.destroy_target(t)?;
+                    }
+                    self.core.begin_layer(parent, LoadMode::Load)?;
+                    let scissor = run.scissor.take();
+                    self.set_scissor_to(run, scissor)?;
+                }
+            }
+            Op::Backdrop { x, y, w, h, radii, filter } => {
+                self.set_scissor_to(run, scissor)?;
+                self.draw_backdrop(run, x, y, w, h, radii, filter)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Composite `child` onto `parent` after running `filter` on its pixels.
+    fn composite_filtered(&mut self, parent: TargetId, child: TargetId, size: (u32, u32), quad: &ImageQuad, filter: BackdropFilter) -> Result<()> {
+        let image = self.core.copy_region_to_image(child, 0, 0, size.0, size.1)?;
+        let filtered = self.core.filter_backdrop(image, filter);
+        let _ = self.core.remove_image(image);
+        match filtered {
+            Ok(f) => {
+                let drawn = self.core.render_image_transform_layer(parent, f, quad, Color::TRANSPARENT);
+                let _ = self.core.remove_image(f);
+                drawn
+            }
+            // A filter with nothing to apply: composite as is.
+            Err(_) => self.core.update_uniform(parent, child, quad, Color::TRANSPARENT),
+        }
+    }
+
+    /// Filter the pixels behind a rectangle of the current surface and draw them back (rounded
+    /// to `radii`). The surface's pending draws are submitted first, so the copy sees them.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_backdrop(&mut self, run: &mut DrawRun, x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter) -> Result<()> {
+        let target = run.target;
         self.core.end_layer(target)?;
-        Ok(glyphs)
+        let scissor = run.scissor;
+        let copied = self.core.copy_region_to_image(target, x, y, w, h);
+        // The pass is reopened whatever happened, to keep the layer balanced.
+        self.core.begin_layer(target, LoadMode::Load)?;
+        run.scissor = None;
+        self.set_scissor_to(run, scissor)?;
+        let image = copied?;
+        let filtered = self.core.filter_backdrop(image, filter);
+        let _ = self.core.remove_image(image);
+        let Ok(mut f) = filtered else { return Ok(()) };
+        if radii.iter().any(|&r| r > 0.0) {
+            let corner = CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] };
+            let mask = RoundedMask { radii: Radii::PerCorner(corner), region: None };
+            let masked = self.core.mask_rounded_rect(f, &mask);
+            let _ = self.core.remove_image(f);
+            f = masked?;
+        }
+        let drawn = self.core.render_image_layer(target, f, x as f32, y as f32, w as f32, h as f32, 0, Color::TRANSPARENT);
+        let _ = self.core.remove_image(f);
+        drawn
     }
 
     /// Run one frame. `None` when nothing was dirty (no GPU or terminal work happened).
@@ -401,9 +528,10 @@ pub fn measure_text(
         names[count] = f;
         count += 1;
     }
+    let nowrap = ts.no_wrap();
     let options = LayoutOptions {
         italic: ts.italic,
-        white_space: if ts.nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
+        white_space: if nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
         word_break: WordBreakMode::Normal,
     };
     if node.tcache.nat_w.is_nan() {
@@ -412,7 +540,13 @@ pub fn measure_text(
             .unwrap_or_default();
         node.tcache.nat_w = m.total_width.ceil();
         node.tcache.nat_h = m.total_height;
-        node.tcache.min_w = if ts.nowrap { node.tcache.nat_w } else { m.min_content_width.ceil().min(node.tcache.nat_w) };
+        node.tcache.min_w = if ts.ellipsis {
+            0.0
+        } else if nowrap {
+            node.tcache.nat_w
+        } else {
+            m.min_content_width.ceil().min(node.tcache.nat_w)
+        };
         node.tcache.lim = f32::NAN;
     }
     let (nat_w, nat_h, min_w) = (node.tcache.nat_w, node.tcache.nat_h, node.tcache.min_w);
@@ -421,7 +555,16 @@ pub fn measure_text(
         AvailableSpace::MinContent => Some(min_w),
         AvailableSpace::MaxContent => None,
     });
-    let (w, h) = match limit.filter(|&l| !ts.nowrap && l >= 0.0 && nat_w > l + 0.5) {
+    if ts.ellipsis {
+        // Single line that may shrink: as wide as it wants but never wider than what it is given.
+        let w = match avail.width {
+            AvailableSpace::Definite(a) => nat_w.min(a.max(0.0)),
+            AvailableSpace::MinContent => 0.0,
+            AvailableSpace::MaxContent => nat_w,
+        };
+        return taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(nat_h) };
+    }
+    let (w, h) = match limit.filter(|&l| !nowrap && l >= 0.0 && nat_w > l + 0.5) {
         Some(limit) => {
             if node.tcache.lim != limit {
                 let m = core
@@ -436,6 +579,19 @@ pub fn measure_text(
         None => (nat_w, nat_h),
     };
     taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
+}
+
+/// Width of `text` in the node's font on one line.
+fn text_width(core: &mut Context, node: &Node, families: &[String], text: &str) -> f32 {
+    let ts = &node.tstyle;
+    let mut names = [""; 8];
+    let mut count = 0;
+    for f in families[ts.family as usize].split('\0').take(8) {
+        names[count] = f;
+        count += 1;
+    }
+    let options = LayoutOptions { italic: ts.italic, white_space: WhiteSpaceMode::NoWrap, word_break: WordBreakMode::Normal };
+    core.layout_measure(text, &names[..count], ts.size, ts.line_px(), 1.0e6, ts.weight, options, None).map_or(0.0, |m| m.total_width.ceil())
 }
 
 impl Drop for App {

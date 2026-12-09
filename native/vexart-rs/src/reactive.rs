@@ -96,7 +96,17 @@ static_into_reactive!(
     crate::style::TextAlign,
     bool,
     Option<crate::style::LinearGradient>,
+    Option<crate::style::GradientFill>,
     Option<crate::style::BoxShadow>,
+    [Option<crate::style::BoxShadow>; crate::style::MAX_SHADOWS],
+    Option<crate::style::Glow>,
+    Option<crate::style::Transform>,
+    Option<vexart_core::BackdropFilter>,
+    Option<f32>,
+    Option<[f32; 4]>,
+    [Option<f32>; 2],
+    Option<crate::style::Align>,
+    i32,
     String,
 );
 
