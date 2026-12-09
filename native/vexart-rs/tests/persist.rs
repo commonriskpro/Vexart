@@ -60,7 +60,7 @@ fn state_survives_a_restart_and_a_changed_type_falls_back_to_the_initial_value()
         m.name.set("multi\nline\ttext".to_owned());
         m.flag.set(true);
         m.maybe.set(Some(-4));
-        save().unwrap();
+        a.in_root(save).unwrap();
     });
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(saved.contains("count\t2\n") && saved.contains("name\tmulti\\nline\\ttext\n"), "{saved}");
@@ -96,9 +96,9 @@ fn state_survives_a_restart_and_a_changed_type_falls_back_to_the_initial_value()
 
     // Without the variable `persist` does nothing at all: no file is written.
     std::env::remove_var(ENV);
-    run(|_, m| {
-        m.count.set(9);
-        save().unwrap();
+    run(|a, m| {
+        a.in_root(|| m.count.set(9));
+        a.in_root(save).unwrap();
     });
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);

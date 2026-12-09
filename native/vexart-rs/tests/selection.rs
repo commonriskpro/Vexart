@@ -43,7 +43,7 @@ fn test_a_drag_across_wrapped_lines_selects_through_the_soft_wrap_and_highlights
     let t = kids(&a)[0];
     let r = a.tree().abs_rect(t).unwrap();
     assert!(r[3] >= 3.0 * 17.0, "the text wraps onto several lines: {r:?}");
-    vexart_rs::host::take();
+    a.in_root(vexart_rs::host::take);
     // From the first line, left part, to the third line, middle.
     drag(&mut a, (r[0] as u32 + 4, r[1] as u32 + 8), (r[0] as u32 + 50, r[1] as u32 + 17 * 2 + 8));
     a.frame().expect("frame");
@@ -51,7 +51,7 @@ fn test_a_drag_across_wrapped_lines_selects_through_the_soft_wrap_and_highlights
     assert!(LONG.contains(&picked) && !picked.contains('\n'), "a soft wrap adds no newline: {picked:?}");
     assert!(picked.split(' ').count() >= 4, "it reaches across three lines: {picked:?}");
     assert_eq!(a.tree().selection_rects(t).len(), 3, "one highlight rectangle per wrapped line");
-    let sent = String::from_utf8(vexart_rs::host::take()).unwrap();
+    let sent = String::from_utf8(a.in_root(vexart_rs::host::take)).unwrap();
     assert_eq!(osc52_text(&sent), picked, "OSC 52 carries the selection");
 }
 
@@ -63,7 +63,7 @@ fn test_a_drag_across_several_text_nodes_joins_rows_with_newlines() {
     a.frame().expect("frame");
     let k = kids(&a);
     let (r0, r2) = (a.tree().abs_rect(k[0]).unwrap(), a.tree().abs_rect(k[2]).unwrap());
-    vexart_rs::host::take();
+    a.in_root(vexart_rs::host::take);
     drag(&mut a, (r0[0] as u32 + 40, r0[1] as u32 + 8), (r2[0] as u32 + 40, r2[1] as u32 + 8));
     let picked = a.selected_text();
     let parts: Vec<&str> = picked.split('\n').collect();
@@ -73,7 +73,7 @@ fn test_a_drag_across_several_text_nodes_joins_rows_with_newlines() {
     assert!("third line of text".starts_with(parts[2]) && !parts[2].is_empty());
     a.frame().expect("frame");
     assert_eq!(a.tree().selection_rects(k[1]).len(), 1, "the middle node is highlighted whole");
-    assert_eq!(osc52_text(&String::from_utf8(vexart_rs::host::take()).unwrap()), picked);
+    assert_eq!(osc52_text(&String::from_utf8(a.in_root(vexart_rs::host::take)).unwrap()), picked);
 }
 
 #[test]

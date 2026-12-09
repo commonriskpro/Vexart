@@ -37,10 +37,20 @@ fn default_font() -> FontDescriptor {
     FontDescriptor::new("sans-serif", 14.0)
 }
 
-thread_local! {
-    static REGISTRY: RefCell<HashMap<u32, FontDescriptor>> = RefCell::new(HashMap::from([(0, default_font())]));
-    static CLEAR: Cell<bool> = const { Cell::new(false) };
+/// The font registry of one app, and whether its text cache must be dropped.
+pub(crate) struct State {
+    registry: RefCell<HashMap<u32, FontDescriptor>>,
+    clear: Cell<bool>,
 }
+
+impl Default for State {
+    fn default() -> State {
+        State { registry: RefCell::new(HashMap::from([(0, default_font())])), clear: Cell::new(false) }
+    }
+}
+
+static REGISTRY: crate::ctx::Field<RefCell<HashMap<u32, FontDescriptor>>> = crate::ctx::Field(|c| &c.fonts.registry);
+static CLEAR: crate::ctx::Field<Cell<bool>> = crate::ctx::Field(|c| &c.fonts.clear);
 
 /// Register (or replace) the descriptor of font `id`. Clears the text cache.
 pub fn register_font(id: u32, desc: FontDescriptor) {

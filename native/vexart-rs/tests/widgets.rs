@@ -69,5 +69,5 @@ fn test_tooltip_appears_after_the_hover_delay_and_leaves_with_the_pointer() {
     a.feed(&common::sgr(35, 200, 80, true));
     a.update();
     assert_eq!(count(&a), 0, "tooltip gone, overlay stays");
-    assert_eq!(timers::timer_count(), 0);
+    assert_eq!(a.in_root(timers::timer_count), 0);
 }

@@ -6,9 +6,8 @@
 //! Non-colour tokens (radius, spacing, font sizes, weights, shadows, glows, gradients) are
 //! constants like in the TypeScript design system: only colours are themed.
 
-use crate::reactive::{create_signal, Signal};
+use crate::reactive::Signal;
 use crate::style::{rgba, BoxShadow, Glow, LinearGradient};
-use sycamore_reactive::{provide_context, try_use_context, use_global_scope};
 use vexart_core::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,16 +123,9 @@ impl Default for Theme {
     }
 }
 
-/// The theme signal of the running app, created on first use at the root scope.
+/// The theme signal of the current app (created with the app, dark until set).
 pub fn theme() -> Signal<Theme> {
-    if let Some(s) = try_use_context::<Signal<Theme>>() {
-        return s;
-    }
-    use_global_scope().run_in(|| {
-        let s = create_signal(Theme::dark());
-        provide_context(s);
-        s
-    })
+    crate::ctx::with(|c| c.theme)
 }
 
 /// Switch the active theme: every subscribed prop repaints, nothing is rebuilt.

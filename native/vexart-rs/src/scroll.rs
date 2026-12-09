@@ -28,9 +28,11 @@ pub(crate) struct Inner {
     max_y: Signal<f32>,
 }
 
-thread_local! {
-    static LIVE: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
-}
+/// The live scroll handles of one app.
+#[derive(Default)]
+pub(crate) struct State(RefCell<Vec<Weak<Inner>>>);
+
+static LIVE: crate::ctx::Field<RefCell<Vec<Weak<Inner>>>> = crate::ctx::Field(|c| &c.scroll.0);
 
 /// Controls and position of one scroll container.
 #[derive(Clone)]

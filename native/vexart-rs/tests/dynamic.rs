@@ -173,7 +173,7 @@ fn test_removed_items_stop_reacting() {
     assert_eq!(live.count(), 0);
     // Writing the signal the dead items read must queue nothing.
     a.in_root(|| shared.set("b".into()));
-    assert_eq!(reactive::pending_len(), 0, "no effect of a removed item is alive");
+    assert_eq!(a.in_root(reactive::pending_len), 0, "no effect of a removed item is alive");
 }
 
 #[test]

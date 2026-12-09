@@ -1,14 +1,19 @@
 //! Requests from application code to the terminal that are not pixels: the clipboard (OSC 52,
 //! like the TypeScript engine's `writeClipboard`, wrapped for tmux passthrough) and the window
-//! title. They are queued here (single-threaded, like the reactive runtime) and written by the
-//! run loop after the frame, or read by tests through `take`.
+//! title. They are queued per app (single-threaded, like the reactive runtime; see `ctx` (the per-app context)) and
+//! written by the run loop after the frame, or read by tests through `take` inside `App::in_root`.
 
 use std::cell::RefCell;
 
-thread_local! {
-    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// The host requests of one app.
+#[derive(Default)]
+pub(crate) struct State {
+    out: RefCell<Vec<u8>>,
+    quit: std::cell::Cell<bool>,
 }
+
+static OUT: crate::ctx::Field<RefCell<Vec<u8>>> = crate::ctx::Field(|c| &c.host.out);
+static QUIT: crate::ctx::Field<std::cell::Cell<bool>> = crate::ctx::Field(|c| &c.host.quit);
 
 /// Ask the run loop to stop after the current frame (from any handler or timer).
 pub fn request_quit() {
@@ -97,6 +102,8 @@ mod tests {
 
     #[test]
     fn test_clipboard_sequence_is_osc52_base64() {
+        let scope = crate::reactive::Scope::new(|| {});
+        let _scope = scope.enter();
         take();
         copy_to_clipboard("hello");
         assert_eq!(take(), b"\x1b]52;c;aGVsbG8=\x07".to_vec());

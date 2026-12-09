@@ -7,7 +7,7 @@ use vexart_rs::events::{Key, KeyEvent, Mods};
 use vexart_rs::framework::class::{cache_len, clear_cache, diagnostics};
 use vexart_rs::framework::mount::{build_app, key_matches, use_app, AppOptions, ThemePreset, Transport};
 use vexart_rs::framework::terminal::{infer_caps, Transmission};
-use vexart_rs::{boxed, host, text, Presentation};
+use vexart_rs::{boxed, text, Presentation};
 
 fn key(k: Key, ctrl: bool, shift: bool) -> KeyEvent {
     KeyEvent { key: k, mods: Mods { ctrl, shift, ..Mods::NONE } }
@@ -42,7 +42,7 @@ fn test_build_app_provides_context_and_quit_keys() {
     assert_eq!(*seen.borrow(), "demo:/");
     app.feed(b"\x11"); // ctrl+q
     app.frame().unwrap();
-    assert!(host::quit_requested(), "the configured quit key requests quit");
+    assert!(app.quit_requested(), "the configured quit key requests quit");
 }
 
 #[cfg(feature = "styled")]

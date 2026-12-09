@@ -68,11 +68,9 @@ const MAX_LINE: usize = 1 << 20;
 /// A client that does not read its answer within this long is dropped; the UI never blocks longer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-type Reader = Box<dyn Fn() -> String>;
+pub(crate) type Reader = Box<dyn Fn() -> String>;
 
-thread_local! {
-    static EXPOSED: RefCell<Vec<(String, Reader)>> = const { RefCell::new(Vec::new()) };
-}
+static EXPOSED: crate::ctx::Field<RefCell<Vec<(String, Reader)>>> = crate::ctx::Field(|c| &c.exposed);
 
 /// Opt a value in for the `state` operation under `name`: `read` is called (outside reactive
 /// tracking, on the app thread) whenever a client asks. Call it from the view; the entry is removed when the
@@ -80,7 +78,7 @@ thread_local! {
 ///
 /// ```
 /// # use vexart_rs::reactive::create_signal;
-/// # vexart_rs::reactive::create_root(|| {
+/// # vexart_rs::reactive::Scope::new(|| {
 /// let count = create_signal(0u32);
 /// vexart_rs::devtools::expose("count", move || count.get_clone_untracked().to_string());
 /// # });
@@ -283,7 +281,7 @@ impl Devtools {
         }
         let now = Instant::now();
         let busy = frame.is_some()
-            || crate::timers::next_deadline(now).is_some_and(|d| d.is_zero())
+            || app.next_timer_in(now).is_some_and(|d| d.is_zero())
             || app.next_animation_in(now).is_some_and(|d| d.is_zero());
         let mut done = Vec::new();
         self.waiters.retain(|w| {

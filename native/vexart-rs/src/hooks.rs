@@ -2,9 +2,10 @@
 //! `onInput` / `useKeyboard` / `useMouse` / `useInput`, `focusedId` / `setFocus` / `clearFocus` /
 //! `pushFocusScope` / `useFocus` and the selection API.
 //!
-//! The hooks are free functions over thread-local state (like the theme signal): signals live
-//! in the global reactive scope and the app updates them as input, resizes and focus changes
-//! happen, so any view or handler can read them without a handle to the `App`.
+//! The hooks are free functions over the state of the current app (like the theme signal, see
+//! `ctx` (the per-app context)): its signals live in the app's reactive root and the app updates them as input,
+//! resizes and focus changes happen, so any view or handler can read them without a handle to
+//! the `App`.
 
 #![allow(clippy::type_complexity)]
 
@@ -14,7 +15,6 @@ use crate::tree::NodeId;
 use crate::ui::El;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use sycamore_reactive::use_global_scope;
 
 // ---- terminal dimensions ----
 
@@ -31,23 +31,50 @@ pub struct TerminalSize {
     pub height: u32,
 }
 
-fn global<T: Clone + 'static>(init: T) -> Signal<T> {
-    use_global_scope().run_in(|| create_signal(init))
+/// The hook state of one app. The signals are created in the app's reactive root and disposed with it.
+pub(crate) struct State {
+    dims: Signal<TerminalSize>,
+    focused: Signal<Option<NodeId>>,
+    key: Signal<Option<KeyEvent>>,
+    mods: Signal<Mods>,
+    pointer: Signal<Pointer>,
+    last: Signal<Option<Input>>,
+    subs: RefCell<Vec<(u64, Rc<dyn Fn(&Input) -> bool>)>>,
+    next: Cell<u64>,
+    // Which input state hooks were ever used: the others cost nothing per event.
+    used: Cell<u8>,
+    selection: Signal<Option<TextSelection>>,
 }
 
-thread_local! {
-    static DIMS: Signal<TerminalSize> = global(TerminalSize::default());
-    static FOCUSED: Signal<Option<NodeId>> = global(None);
-    static KEY: Signal<Option<KeyEvent>> = global(None);
-    static MODS: Signal<Mods> = global(Mods::NONE);
-    static POINTER: Signal<Pointer> = global(Pointer::default());
-    static LAST: Signal<Option<Input>> = global(None);
-    static SUBS: RefCell<Vec<(u64, Rc<dyn Fn(&Input) -> bool>)>> = const { RefCell::new(Vec::new()) };
-    static NEXT: Cell<u64> = const { Cell::new(1) };
-    // Which input state hooks were ever used: the others cost nothing per event.
-    static USED: Cell<u8> = const { Cell::new(0) };
-    static SELECTION: Signal<Option<TextSelection>> = global(None);
+impl State {
+    /// Must run inside the app's reactive root.
+    pub(crate) fn new() -> State {
+        State {
+            dims: create_signal(TerminalSize::default()),
+            focused: create_signal(None),
+            key: create_signal(None),
+            mods: create_signal(Mods::NONE),
+            pointer: create_signal(Pointer::default()),
+            last: create_signal(None),
+            subs: RefCell::new(Vec::new()),
+            next: Cell::new(1),
+            used: Cell::new(0),
+            selection: create_signal(None),
+        }
+    }
 }
+
+use crate::ctx::Field;
+static DIMS: Field<Signal<TerminalSize>> = Field(|c| &c.hooks.dims);
+static FOCUSED: Field<Signal<Option<NodeId>>> = Field(|c| &c.hooks.focused);
+static KEY: Field<Signal<Option<KeyEvent>>> = Field(|c| &c.hooks.key);
+static MODS: Field<Signal<Mods>> = Field(|c| &c.hooks.mods);
+static POINTER: Field<Signal<Pointer>> = Field(|c| &c.hooks.pointer);
+static LAST: Field<Signal<Option<Input>>> = Field(|c| &c.hooks.last);
+static SUBS: Field<RefCell<Vec<(u64, Rc<dyn Fn(&Input) -> bool>)>>> = Field(|c| &c.hooks.subs);
+static NEXT: Field<Cell<u64>> = Field(|c| &c.hooks.next);
+static USED: Field<Cell<u8>> = Field(|c| &c.hooks.used);
+static SELECTION: Field<Signal<Option<TextSelection>>> = Field(|c| &c.hooks.selection);
 
 /// The terminal size as a signal, updated on every resize (`useTerminalDimensions`).
 pub fn use_terminal_dimensions() -> ReadSignal<TerminalSize> {

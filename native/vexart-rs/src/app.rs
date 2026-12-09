@@ -10,6 +10,7 @@ use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
 use crate::tree::{Change, Node, NodeId, Tree};
 use crate::ui::El;
+use std::rc::Rc;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
@@ -179,6 +180,8 @@ fn allocs() -> u64 {
 /// The application: reactive UI tree, layout, input state, GPU context and presentation.
 pub struct App {
     pub(crate) core: Context,
+    /// This app's component-API state; see `ctx` (the per-app context).
+    pub(crate) ctx: Rc<crate::ctx::Ctx>,
     pub(crate) tree: Tree,
     pub(crate) root: Option<RootHandle>,
     scratch: PaintScratch,
@@ -239,7 +242,13 @@ impl App {
         scratch.set_tracking(partial);
         let mut tree = Tree::new();
         let mut scene = None;
-        let root = create_root(|| {
+        // The context's signals are created in the root, so they are disposed with it. Everything
+        // the view and the code below run reads this app's context, not another app's.
+        let mut made = None;
+        let root = create_root(|| made = Some(crate::ctx::Ctx::new()));
+        let ctx = made.expect("create_root runs its closure");
+        let entered = crate::ctx::enter(&ctx);
+        root.run_in(|| {
             let el = build();
             scene = Some(tree.mount(el));
         });
@@ -254,8 +263,10 @@ impl App {
         }
         tree.set_root(frame_root);
         tree.sync_overlay();
+        drop(entered);
         Ok(App {
             core,
+            ctx,
             tree,
             root: Some(root),
             scratch,
@@ -287,10 +298,42 @@ impl App {
     /// Run `f` with the app's reactive root current: signal writes from outside the scene
     /// closure (timers, input handlers) must happen inside it.
     pub fn in_root<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _entered = self.enter();
         match &self.root {
             Some(root) => root.run_in(f),
             None => f(),
         }
+    }
+
+    /// Make this app's context current until the guard is dropped: the entry points call it so the
+    /// free-function component API reads this app's state (see `ctx` (the per-app context)).
+    pub(crate) fn enter(&self) -> crate::ctx::Entered {
+        crate::ctx::enter(&self.ctx)
+    }
+
+    /// Time until this app's earliest timer is due (`None`: no timer).
+    pub fn next_timer_in(&self, now: Instant) -> Option<std::time::Duration> {
+        let _entered = self.enter();
+        crate::timers::next_deadline(now)
+    }
+
+    /// The descriptor that becomes readable when one of this app's background tasks finished
+    /// (`-1` before the first task).
+    pub fn tasks_wake_fd(&self) -> i32 {
+        let _entered = self.enter();
+        crate::tasks::wake_fd()
+    }
+
+    /// Write the queued clipboard and title requests of this app to the terminal.
+    pub fn flush_host(&self) {
+        let _entered = self.enter();
+        crate::host::flush();
+    }
+
+    /// Drop the queued clipboard and title requests (an app with no terminal).
+    pub fn discard_host(&self) {
+        let _entered = self.enter();
+        crate::host::take();
     }
 
     /// The UI tree (read only).
@@ -328,6 +371,7 @@ impl App {
     /// own initial values, so this runs until quiet) and lay it out. Returns
     /// `(applied, layout_ran)`.
     pub fn update(&mut self) -> (u32, bool) {
+        let _entered = self.enter();
         self.ix.wheel_acc = [0.0; 2];
         let mut applied = 0;
         let mut focus_ops: Vec<crate::reactive::FocusOp> = Vec::new();
@@ -440,6 +484,7 @@ impl App {
     /// Block up to `ms` milliseconds until every requested decode has landed (tests, headless
     /// renders); returns whether nothing is outstanding.
     pub fn wait_media(&mut self, ms: u64) -> bool {
+        let _entered = self.enter();
         let deadline = Instant::now() + std::time::Duration::from_millis(ms);
         self.pump_media();
         while self.loader.busy() {
@@ -493,6 +538,7 @@ impl App {
     /// Run the animations as if it were `now` (the run loop does it every frame; a test can
     /// pass a later instant instead of sleeping).
     pub fn advance_animations_to(&mut self, now: Instant) {
+        let _entered = self.enter();
         self.advance_animations(now);
     }
 
@@ -810,6 +856,7 @@ impl App {
 
     /// Run one frame. `None` when nothing was dirty (no GPU or terminal work happened).
     pub fn frame(&mut self) -> Result<Option<FrameTimes>> {
+        let _entered = self.enter();
         let t0 = Instant::now();
         let a0 = allocs();
         let (applied, _) = self.update();
@@ -948,6 +995,7 @@ impl App {
     /// Resize the target to `width` x `height` pixels: the old target is destroyed (its GPU
     /// memory returns to the pool), the next frame creates the new one and lays out again.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        let _entered = self.enter();
         let (width, height) = (width.max(1), height.max(1));
         if (width, height) == (self.width, self.height) {
             return Ok(());
@@ -1135,6 +1183,7 @@ impl App {
     /// in document order. Text nodes on separate rows are joined with a newline; nodes side by
     /// side on one row are joined directly. A soft wrap inside a node adds nothing.
     pub fn selected_text(&self) -> String {
+        let _entered = self.enter();
         let Some((first, last, nodes)) = self.selection_span() else { return String::new() };
         let mut out = String::new();
         let mut prev: Option<[f32; 4]> = None;
@@ -1160,6 +1209,7 @@ impl App {
 
     /// Lay out, paint and read the frame back as RGBA8 without presenting it.
     pub fn render_rgba(&mut self) -> Result<Vec<u8>> {
+        let _entered = self.enter();
         self.build_only();
         let target = self.paint_target()?;
         self.draw(target)?;
@@ -1339,6 +1389,9 @@ fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str,
 
 impl Drop for App {
     fn drop(&mut self) {
+        // Disposing the root runs the cleanups of everything in it (timers, overlays, subscriptions),
+        // which reach this app's state through the current context.
+        let _entered = crate::ctx::enter(&self.ctx);
         if let Some(root) = self.root.take() {
             root.dispose();
         }

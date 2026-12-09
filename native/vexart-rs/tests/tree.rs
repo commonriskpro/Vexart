@@ -4,7 +4,7 @@
 use vexart_core::{Color, CommandBuffer, Context, ContextConfig, Gpu, Output, TransportMode};
 use vexart_rs::app::measure_text;
 use vexart_rs::paint::PaintScratch;
-use vexart_rs::reactive::{self, batch, create_root, create_signal, Signal};
+use vexart_rs::reactive::{self, batch, create_signal, Scope, Signal};
 use vexart_rs::tree::{DIRTY_LAYOUT, DIRTY_PAINT};
 use vexart_rs::{boxed, px, rgba, text, Change, Dim, NodeId, Tree};
 
@@ -112,7 +112,7 @@ fn test_signal_write_marks_exactly_the_bound_nodes() {
     let mut tree = Tree::new();
     let mut ids = None;
     let mut sigs = None;
-    let root = create_root(|| {
+    let root = Scope::new(|| {
         let color: Signal<u32> = create_signal(0x112233ff);
         let wide: Signal<f32> = create_signal(10.0);
         let el = boxed().width(px(200.0)).height(px(100.0)).children((
@@ -124,6 +124,7 @@ fn test_signal_write_marks_exactly_the_bound_nodes() {
         sigs = Some((color, wide));
         ids = Some(id);
     });
+    let _scope = root.enter();
     let top = ids.unwrap();
     tree.set_root(top);
     let kids: Vec<NodeId> = tree.children(top).collect();
@@ -162,11 +163,12 @@ fn test_signal_write_marks_exactly_the_bound_nodes() {
 fn test_batched_writes_apply_once() {
     let mut tree = Tree::new();
     let mut made = None;
-    let root = create_root(|| {
+    let root = Scope::new(|| {
         let n: Signal<f32> = create_signal(1.0);
         let id = tree.mount(boxed().width(px(10.0)).height(move || px(n.get())));
         made = Some((id, n));
     });
+    let _scope = root.enter();
     let (id, n) = made.unwrap();
     tree.set_root(id);
     drain(&mut tree);
@@ -189,12 +191,13 @@ fn test_layout_produces_the_expected_commands() {
     // A 200x100 column: a 200x40 red box with 8px radius, then a text node.
     let mut tree = Tree::new();
     let mut top = None;
-    let root = create_root(|| {
+    let root = Scope::new(|| {
         top = Some(tree.mount(boxed().column().width(px(200.0)).height(px(100.0)).bg(rgba(0x101010ff)).padding(10.0).gap(4.0).children((
             boxed().height(40.0).stretch().bg(rgba(0xff0000ff)).radius(8.0),
             text("hello").size(14.0),
         ))));
     });
+    let _scope = root.enter();
     let top = top.unwrap();
     tree.set_root(top);
     drain(&mut tree);
@@ -222,13 +225,14 @@ fn test_layout_produces_the_expected_commands() {
 fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     let mut tree = Tree::new();
     let mut top = None;
-    let root = create_root(|| {
+    let root = Scope::new(|| {
         top = Some(tree.mount(boxed().column().width(px(100.0)).height(px(100.0)).children((
             boxed().height(30.0).stretch().bg(rgba(0x00ff00ff)).radii([8.0, 8.0, 0.0, 0.0]),
             boxed().height(30.0).stretch().gradient(Some(vexart_rs::LinearGradient { from: rgba(0x000000ff), to: rgba(0xffffffff), angle: 90.0 })),
             boxed().height(30.0).stretch().shadow(Some(vexart_rs::BoxShadow { dx: 0.0, dy: 2.0, blur: 6.0, color: rgba(0x00000080) })).bg(rgba(0x333333ff)),
         ))));
     });
+    let _scope = root.enter();
     tree.set_root(top.unwrap());
     drain(&mut tree);
     let mut core = core();

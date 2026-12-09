@@ -269,13 +269,11 @@ the like) have no Rust counterpart: functions returning `El` replace them.
   table in the README (overflowing rows shrink text differently: Flexily shrinks to zero, taffy to
   min-content).
 * A layout tree owned by this crate (taffy's traits on `Tree`): evaluated and not done, see the README's "Layout tree ownership" (rounding was made incremental instead).
-* One `App` per process thread: the hooks, overlay stack, timers and theme are thread-local
-  state (about twenty cells in `hooks`, `overlay`, `timers`, `tasks`, `reactive`, `host`, `fonts`,
-  `error`). A second `App` on a thread hits the first one's disposed global signals. Lifting this
-  means moving that state into a context object swapped in on every `App` entry point; the cost
-  on the hot path would be small, but the change touches every module and the free-function
-  component API (which has no `App` to reach), so it is not done. Use one process per `App`
-  (the `bench` example does).
+* Several `App`s on one thread work: each has its own context (`src/ctx.rs`) that every `App` entry
+  point installs, so the free-function component API (`timers`, `overlay`, `hooks`, `fonts`, `tasks`,
+  `host`, `theme`, `error`) reads the current app's state. Using that API with no app current, or
+  keeping a signal of a dropped app, panics with a message that says so. Effects belong to the app
+  that created them, so writing a signal from anywhere queues its changes on its own app.
 * tmux placeholder transport (unicode placeholders) for the Rust frontend: the engine has the
   placeholder encoder (`vexart-core` `kitty/placeholder*.rs`), so the work is wiring `AppConfig`
   and the cell grid/diacritics layout into `present`; not done.

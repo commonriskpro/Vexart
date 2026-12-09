@@ -19,9 +19,8 @@
 //! start of the app's `frame()` to its return), bytes written to the terminal per frame, the
 //! consumer's frame and shared-memory counts, allocations per frame (with `--features
 //! count-alloc`, else 0), and the process RSS and macOS footprint at the end of the run.
-//! `--json PATH` also writes the table as JSON. Every mode runs in one process, one after the
-//! other in a fresh process (an `App` keeps thread-local reactive state, so one per process), so
-//! the footprint figures are per mode. `--only MODE` runs a single mode.
+//! `--json PATH` also writes the table as JSON. Every mode runs one after the
+//! other in a fresh process, so the footprint figures are per mode. `--only MODE` runs a single mode.
 
 #![allow(dead_code, unused_imports, clippy::duplicate_mod)]
 
@@ -309,8 +308,7 @@ fn main() {
     let (w, h) = size.split_once('x').expect("--size WxH");
     let (w, h): (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
     let modes = [("shm-whole", TransportMode::Shm, false), ("shm-partial", TransportMode::Shm, true), ("direct-whole", TransportMode::Direct, false), ("direct-partial", TransportMode::Direct, true)];
-    // One mode per process: an `App` owns thread-local reactive state, so a second one on the same
-    // thread would hit the first one's disposed signals. The parent re-runs itself per mode.
+    // One mode per process, so the footprint of each mode is its own. The parent re-runs itself per mode.
     if let Some(mode) = &only {
         let &(m, t, p) = modes.iter().find(|(m, _, _)| m == mode).expect("--only shm-whole|shm-partial|direct-whole|direct-partial");
         let r = run(m, &scene, t, p, w, h, frames, warmup);

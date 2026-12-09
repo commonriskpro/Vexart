@@ -25,10 +25,15 @@ struct Entry {
     close: Rc<dyn Fn()>,
 }
 
-thread_local! {
-    static STACK: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-    static NEXT: Cell<u64> = const { Cell::new(0) };
+/// The overlay stack of one app.
+#[derive(Default)]
+pub(crate) struct State {
+    stack: RefCell<Vec<Entry>>,
+    next: Cell<u64>,
 }
+
+static STACK: crate::ctx::Field<RefCell<Vec<Entry>>> = crate::ctx::Field(|c| &c.overlay.stack);
+static NEXT: crate::ctx::Field<Cell<u64>> = crate::ctx::Field(|c| &c.overlay.next);
 
 /// Put an overlay on top of the stack for the lifetime of the current reactive scope.
 /// `close` is called when Escape reaches the overlay while it is the top one and `escape` is

@@ -345,8 +345,8 @@ hover state box are allocated per node); parsed for the first time 868 ns and 9 
 ## Known gaps against the removed TypeScript frontend
 
 Plugin slots, file-system routes and JSX/Solid-specific exports are dropped on purpose. Not done:
-AVIF images (native dav1d decoder), the tmux placeholder transport, hot reload, a CSS-like
-declarative `transition` prop, more than one `App` per thread (thread-local hook state). Binary
+AVIF images (native dav1d decoder), the tmux placeholder transport, live hot patching (restart with state kept exists, see `--keep-state`), a CSS-like
+declarative `transition` prop. Binary
 size of the image features and the reasons are in [PARITY.md](PARITY.md). Overview:
 [docs/RUST-FRONTEND.md](../../docs/RUST-FRONTEND.md).
 

@@ -170,11 +170,11 @@ fn test_input_types_edits_selects_undoes_and_submits() {
 fn test_input_copy_goes_to_the_clipboard_sequence() {
     let mut a = app(300, 100, || boxed().column().child(input("abc").width(px(200.0))));
     a.update();
-    vexart_rs::host::take();
+    a.in_root(vexart_rs::host::take);
     click(&mut a, 30, 15);
     a.feed(b"\x1b[97;9u"); // meta+a: select all
     a.feed(b"\x03"); // ctrl+c
-    let out = String::from_utf8(vexart_rs::host::take()).unwrap();
+    let out = String::from_utf8(a.in_root(vexart_rs::host::take)).unwrap();
     assert!(out.contains("]52;c;YWJj"), "OSC 52 with base64('abc'): {out:?}");
 }
 

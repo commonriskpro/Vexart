@@ -223,3 +223,8 @@ required-features = ["styled", "devtools"]
 name = "persist"
 path = "tests/persist.rs"
 required-features = ["hot-restart"]
+
+[[test]]
+name = "multi_app"
+path = "tests/multi_app.rs"
+required-features = ["styled"]

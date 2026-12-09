@@ -42,13 +42,13 @@ fn test_escape_closes_a_popover_and_keeps_focus_on_its_trigger() {
     click(&mut a, 20, 18);
     settle(&mut a);
     assert!(o.get_untracked(), "the trigger press opens");
-    assert_eq!(overlay::depth(), 1);
+    assert_eq!(a.in_root(overlay::depth), 1);
     let trigger = a.focused().expect("the press focused the trigger");
     a.feed(ESC);
     settle(&mut a);
     assert!(!o.get_untracked(), "Escape closes the popover");
     assert_eq!(a.focused(), Some(trigger), "focus stays on the trigger");
-    assert_eq!(overlay::depth(), 0, "the stack released the popover");
+    assert_eq!(a.in_root(overlay::depth), 0, "the stack released the popover");
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn test_escape_closes_only_the_top_overlay_popover_over_dialog() {
     click(&mut a, x, y);
     settle(&mut a);
     assert!(p.get_untracked(), "popover opened inside the dialog");
-    assert_eq!(overlay::depth(), 2);
+    assert_eq!(a.in_root(overlay::depth), 2);
     a.feed(ESC);
     settle(&mut a);
     assert!(!p.get_untracked(), "first Escape closes the popover");
@@ -94,7 +94,7 @@ fn test_escape_closes_only_the_top_overlay_popover_over_dialog() {
     settle(&mut a);
     assert!(!d.get_untracked(), "second Escape closes the dialog");
     assert_eq!(a.focused(), Some(behind), "focus returned to the dialog's trigger");
-    assert_eq!(overlay::depth(), 0);
+    assert_eq!(a.in_root(overlay::depth), 0);
 }
 
 #[test]
@@ -208,19 +208,19 @@ fn test_select_inside_a_dialog_closes_before_the_dialog() {
     let d = dopen.get().unwrap();
     d.set(true);
     settle(&mut a);
-    assert_eq!(overlay::depth(), 1);
+    assert_eq!(a.in_root(overlay::depth), 1);
     // Focus is on the select trigger (first focusable of the dialog scope); Enter opens it.
     a.feed(b"\r");
     settle(&mut a);
-    assert_eq!(overlay::depth(), 2, "dialog + select list");
+    assert_eq!(a.in_root(overlay::depth), 2, "dialog + select list");
     a.feed(ESC);
     settle(&mut a);
-    assert_eq!(overlay::depth(), 1, "Escape closed the select only");
+    assert_eq!(a.in_root(overlay::depth), 1, "Escape closed the select only");
     assert!(d.get_untracked());
     a.feed(ESC);
     settle(&mut a);
     assert!(!d.get_untracked());
-    assert_eq!(overlay::depth(), 0);
+    assert_eq!(a.in_root(overlay::depth), 0);
 }
 
 #[test]
@@ -240,14 +240,14 @@ fn test_escape_hides_a_shown_tooltip_before_anything_else() {
     for _ in 0..40 {
         a.in_root(|| vexart_rs::timers::run_due(std::time::Instant::now()));
         settle(&mut a);
-        if overlay::depth() == 2 {
+        if a.in_root(overlay::depth) == 2 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(overlay::depth(), 2, "dialog + tooltip");
+    assert_eq!(a.in_root(overlay::depth), 2, "dialog + tooltip");
     a.feed(ESC);
     settle(&mut a);
-    assert_eq!(overlay::depth(), 1, "the tooltip went first");
+    assert_eq!(a.in_root(overlay::depth), 1, "the tooltip went first");
     assert!(d.get_untracked(), "the dialog stays");
 }

@@ -59,7 +59,7 @@ fn main() {{
         let mut fds = [libc::pollfd {{ fd: 0, events: libc::POLLIN, revents: 0 }}, libc::pollfd {{ fd: state_fd, events: libc::POLLIN, revents: 0 }}];
         unsafe {{ libc::poll(fds.as_mut_ptr(), 2, -1) }};
         if fds[1].revents & libc::POLLIN != 0 {{
-            service();
+            app.in_root(service);
         }}
         if fds[0].revents & libc::POLLIN != 0 {{
             let mut buf = [0u8; 256];
