@@ -54,6 +54,16 @@ impl TextState {
         (self.fonts.get_or_insert_with(FontSystem::new), &mut self.atlas)
     }
 
+    /// Drop what text rendering can rebuild: the memoised runs and the glyph instance scratch.
+    /// The font database, the faces and the MSDF atlas stay (the atlas is append-only and
+    /// every run baked against it must stay valid).
+    pub(crate) fn trim(&mut self) {
+        if let Some(fonts) = self.fonts.as_mut() {
+            fonts.text_runs.clear();
+        }
+        self.glyph_scratch = Vec::new();
+    }
+
     /// Replace the atlas with a fresh one. Text-run cache entries built against the old
     /// atlas are dropped the next time they are looked up (`bind_atlas`).
     pub(crate) fn reset_atlas(&mut self) {

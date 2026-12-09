@@ -68,6 +68,19 @@ pub extern "C" fn vexart_composite_pool_clear(_ctx: u64) -> i32 {
     ffi_guard!({ status(with_context(|ctx| ctx.clear_texture_pool())) })
 }
 
+/// Release the memory that only makes the next frame cheaper (pooled textures, readback buffers,
+/// text-run cache, compression workers). For an application that has been idle; the next frame
+/// rebuilds what it needs. See `Context::trim`.
+#[no_mangle]
+pub extern "C" fn vexart_context_trim(_ctx: u64) -> i32 {
+    ffi_guard!({
+        status(with_context(|ctx| {
+            ctx.trim();
+            Ok(())
+        }))
+    })
+}
+
 /// The wire encodes a layer's first-pass load as `0` = clear to the packed colour,
 /// anything else = keep the contents.
 fn load_mode_of(load_mode: u32, clear_rgba: u32) -> LoadMode {

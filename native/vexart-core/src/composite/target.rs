@@ -148,6 +148,29 @@ impl TargetRecord {
         self.unmap_staging(1);
     }
 
+    /// Free the readback buffers and the bind group that points at them. They are created
+    /// again by `ensure_readback_buffers` at the next full readback, so a target that is not
+    /// read back for a while stops costing a frame of memory. Returns the bytes released.
+    /// A target with an open layer is left alone.
+    pub(crate) fn release_readback_buffers(&mut self) -> u64 {
+        if self.active_layer.is_some() {
+            return 0;
+        }
+        self.unmap_all_staging();
+        let released = [self.storage_buffer.as_ref(), self.staging_buffers[0].as_ref(), self.staging_buffers[1].as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|buffer| buffer.size())
+            .sum();
+        self.storage_buffer = None;
+        self.staging_buffers = [None, None];
+        self.staging_rx = [None, None];
+        self.uniform_buffer = None;
+        self.compute_bind_group = None;
+        self.readback_path = None;
+        released
+    }
+
     /// Advance the ping-pong staging slot (alternating 0 and 1).
     /// Unmaps the target slot if it was previously mapped so it is ready for copy.
     pub(crate) fn advance_staging_slot(&mut self) -> usize {
@@ -400,6 +423,11 @@ impl TargetRegistry {
             .map(|t| (t.width as u64) * (t.height as u64) * 4)
             .sum();
         (count, bytes)
+    }
+
+    /// Release the readback buffers of every target at rest; returns the bytes freed.
+    pub(crate) fn release_readback_buffers(&mut self) -> u64 {
+        self.targets.values_mut().map(TargetRecord::release_readback_buffers).sum()
     }
 
     pub(crate) fn has_active_layers(&self) -> bool {

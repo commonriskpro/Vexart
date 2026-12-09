@@ -275,6 +275,15 @@ impl Transport {
     }
 
 
+    /// Free the buffers and caches that only make the next frame cheaper: the band
+    /// compressor (worker threads and compressed-band cache) and the reusable escape buffers.
+    /// What the terminal shows (frame digests, shm segments, placeholders) is kept.
+    pub(crate) fn trim(&mut self) {
+        self.zlib.shutdown();
+        self.direct_buf = Vec::new();
+        self.patch_scratch = Vec::new();
+    }
+
     // ─── Native Presentation (Phase 2b) ────────────────────────────────────
 
     /// Emit a complete frame with native stats output.

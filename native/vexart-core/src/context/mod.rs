@@ -353,6 +353,30 @@ impl Context {
         Ok(())
     }
 
+    /// Give back the memory that only exists to make the next frame cheaper: pooled textures,
+    /// the full-frame readback buffers, the regional readback pool, the text-run cache and the
+    /// compression workers and caches. Freed heap goes back to the allocator, which keeps the
+    /// pages it shares with live blocks (measured: `malloc_zone_pressure_relief` returned
+    /// nothing after a trim), so the GPU buffers are what a trim gives back to the system. Nothing the terminal or the caller can observe changes;
+    /// each of these is rebuilt on demand, so the first frame after a trim costs a little more.
+    /// Call it when the application has been idle, never between `begin_layer` and `end_layer`
+    /// (a target with an open layer keeps its buffers). Returns the GPU bytes released.
+    pub fn trim(&mut self) -> u64 {
+        self.text.trim();
+        self.transport.trim();
+        let released = match self.paint.as_mut() {
+            None => 0,
+            Some(paint) => {
+                let pooled = paint.texture_pool.total_bytes as u64;
+                paint.texture_pool.clear();
+                let regional = paint.regional_pool.take().map_or(0, |pool| pool.capacity_bytes * 3);
+                let readback = paint.targets.release_readback_buffers();
+                pooled + regional + readback
+            }
+        };
+        released
+    }
+
     /// Begin a render layer on `target`; its first pass clears or loads per `load`.
     pub fn begin_layer(&mut self, target: TargetId, load: LoadMode) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
