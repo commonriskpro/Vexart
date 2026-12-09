@@ -63,7 +63,9 @@ def main() -> int:
     socket = out / "tmux.sock"
     fixture = repo / "scripts/visual-test/tmux-shm-runtime-fixture.ts"
     env = dict(os.environ, TERM="xterm-256color", TERM_PROGRAM="kitty",
-               KITTY_WINDOW_ID="998877", COLORTERM="truecolor")
+               KITTY_WINDOW_ID="998877", COLORTERM="truecolor",
+               # Whole-frame oracle: partial emission is on by default and its probe is not a frame.
+               VEXART_PARTIAL_EMIT="0")
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
 

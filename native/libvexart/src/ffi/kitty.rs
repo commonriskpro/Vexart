@@ -286,8 +286,9 @@ pub extern "C" fn vexart_kitty_shm_cleanup_all() -> i32 {
     })
 }
 
-/// Configure partial (dirty-region) emission. EXPERIMENTAL; off unless called (or
-/// `VEXART_PARTIAL_EMIT` is set when the context is created).
+/// Configure partial (dirty-region) emission. On by default behind the capability probe
+/// (`ContextConfig::from_env` turns it on when the context is created, unless
+/// `VEXART_PARTIAL_EMIT=0|false|off`); this call overrides what the environment chose.
 ///
 /// `flags`: bit 0 enables the mode (0 disables it), bit 1 skips the functional probe (only
 /// for terminals known to take frame edits). `max_rects` and `max_area_percent` set the

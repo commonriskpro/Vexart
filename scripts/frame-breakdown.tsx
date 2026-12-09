@@ -27,6 +27,10 @@ import {
 import { DsrTimeout, openDsrChannel, type DsrChannel } from "./dsr-channel"
 import { createTextRelay } from "./shm-consumer"
 import { createTerminalStandIn, DSR_REPLY } from "./terminal-standin"
+import { partialEmitMode } from "../packages/engine/src/ffi/partial-emit"
+
+/** Partial emission is on by default (VEXART_PARTIAL_EMIT=0|false|off opts out): the stand-in then answers the probe. */
+const PARTIAL_EMIT_ON = () => partialEmitMode(process.env.VEXART_PARTIAL_EMIT) !== "off"
 
 /** Set in the producer process the benchmark re-executes itself as when it runs behind the built-in stand-in consumer's pty. */
 const CHILD_ENV = "VEXART_FRAME_BREAKDOWN_CHILD"
@@ -287,7 +291,8 @@ function parseCli(): FrameBreakdownOptions {
   return parseFrameBreakdownOptions(process.argv.slice(2))
 }
 
-function createMockTerminal(width: number, height: number, transport: TransmissionMode): MockTerminal {
+/** `observeInput`: something answers on stdin (a consumer, built-in or real), so the engine may read the probe reply there. */
+function createMockTerminal(width: number, height: number, transport: TransmissionMode, observeInput: boolean): MockTerminal {
   const noop = () => {}
   const cellWidth = 8
   const cellHeight = 16
@@ -324,7 +329,8 @@ function createMockTerminal(width: number, height: number, transport: Transmissi
     onResize: () => noop,
     // Terminal input for the engine. Only partial emission reads it (the probe answer and error replies).
     onData: (handler: (data: Buffer) => void) => {
-      if (!process.env.VEXART_PARTIAL_EMIT) return noop
+      // A listener on stdin keeps the process alive: only where a consumer answers and the mode is on.
+      if (!observeInput || !PARTIAL_EMIT_ON()) return noop
       const listener = (chunk: Uint8Array | string) => handler(Buffer.from(chunk))
       process.stdin.on("data", listener)
       return () => void process.stdin.off("data", listener)
@@ -703,7 +709,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
     preferredMode: transport,
     probe: { shm: transport === "shm" },
   })
-  const term = createMockTerminal(size.width, size.height, transport)
+  const term = createMockTerminal(size.width, size.height, transport, channel !== null)
   const forceLayerRepaint = name === SCENARIO.DASHBOARD_SMOKE || name === SCENARIO.DASHBOARD_1080P
   const loop = engine.createRenderLoop(term as never, {
     experimental: {
@@ -1054,11 +1060,11 @@ function printMeaning(kind: ConsumerKind) {
  */
 async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<number> {
   const relay = createTextRelay((text) => process.stdout.write(text))
-  // With VEXART_PARTIAL_EMIT the stand-in plays a terminal that supports frame edits: it answers the probe.
+  // Unless partial emission is opted out the stand-in plays a terminal that supports frame edits: it answers the probe.
   const standin = createTerminalStandIn({
     onText: relay.write,
     onMarker: () => child.terminal?.write(DSR_REPLY),
-    answerProbes: !!process.env.VEXART_PARTIAL_EMIT,
+    answerProbes: PARTIAL_EMIT_ON(),
     reply: (text) => child.terminal?.write(text),
   })
   // Resolves when the pty reports EOF, i.e. every byte the producer wrote has been delivered to `data`.

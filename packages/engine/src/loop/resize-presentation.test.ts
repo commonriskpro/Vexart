@@ -39,6 +39,9 @@ test("native presentation starts a new Kitty canvas after every resize", async (
       ...process.env,
       VEXART_GPU_FORCE_LAYER_STRATEGY: "final-frame",
       VEXART_NATIVE_PRESENTATION: "1",
+      // This test is about whole frames: pin the mode (partial emission is on by default, and
+      // its capability probe would put bytes that are not frames in the captured stream).
+      VEXART_PARTIAL_EMIT: "0",
     },
     stdout: "pipe",
     stderr: "pipe",

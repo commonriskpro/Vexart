@@ -93,6 +93,8 @@ def child_environment(route: str) -> dict[str, str]:
         "VEXART_NATIVE_LAYER_REGISTRY": "1",
         "VEXART_GPU_FORCE_LAYER_STRATEGY": "final-frame",
         "VEXART_KITTY_SHM_COMPRESSION": "0",
+        # Both routes send whole frames (tmux always does): partial emission is on by default.
+        "VEXART_PARTIAL_EMIT": "0",
     })
     # A measurement child must not inherit stale diagnostics or a transport
     # override from the invoking shell.  The production environment itself is

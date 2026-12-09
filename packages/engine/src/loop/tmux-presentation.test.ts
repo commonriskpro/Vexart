@@ -205,6 +205,9 @@ async function runFixture(tmux: boolean): Promise<{ output: ParsedOutput; report
       ...childEnv,
       VEXART_GPU_FORCE_LAYER_STRATEGY: "final-frame",
       VEXART_NATIVE_PRESENTATION: "1",
+      // This test is about whole frames: pin the mode (partial emission is on by default, and
+      // its capability probe would put bytes that are not frames in the captured stream).
+      VEXART_PARTIAL_EMIT: "0",
       VEXART_FIXTURE_TMUX: tmux ? "1" : "0",
     },
     stdout: "pipe",
