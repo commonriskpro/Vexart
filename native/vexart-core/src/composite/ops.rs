@@ -105,7 +105,8 @@ pub struct ClippedRegion {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct ImageQuad {
-    /// Destination corners in pixels: top-left, top-right, bottom-right, bottom-left.
+    /// Destination corners in the target's clip space (NDC, y up), ordered top-left, top-right,
+    /// bottom-left, bottom-right (the vertex order of the two triangles, not a perimeter walk).
     pub corners: [[f32; 2]; 4],
     pub opacity: f32,
     /// Positive values crop centred source UVs (cover); negative values inset destination

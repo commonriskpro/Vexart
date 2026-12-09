@@ -98,7 +98,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let source_size_px = vec2<f32>(textureDimensions(t_source));
   let mask_size_px = source_size_px * abs(in.mask_rect.zw) * 0.5;
   let hs = mask_size_px * 0.5;
-  let p = (in.local_uv - vec2<f32>(0.5, 0.5)) * mask_size_px;
+  // `local_uv` runs with clip space (y up); the corner table of the SDF is screen-oriented
+  // (y down), so flip y or a top-left radius would land on the bottom-left corner.
+  let p = vec2<f32>(in.local_uv.x - 0.5, 0.5 - in.local_uv.y) * mask_size_px;
 
   let dist = sd_rounded_rect(p, hs, in.radii);
 
