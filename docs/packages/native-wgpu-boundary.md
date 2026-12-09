@@ -312,8 +312,8 @@ every edit batch is bracketed by synchronized updates (`CSI ? 2026 h/l`) where t
 without 2026 shows the rectangles in order, each internally consistent.
 
 **Enabling.**
-- Environment: `VEXART_PARTIAL_EMIT=1` (probe first), `force` (skip the probe: only where edits are known to work). Applies to
-  both frontends because it is read by `ContextConfig::default()`.
+- Environment: `VEXART_PARTIAL_EMIT=1` (probe first), `force` (skip the probe: only where edits are known to work). Read by `ContextConfig::from_env()`,
+  which the C shim (`libvexart`) uses; `ContextConfig::default()` is pure and never reads the environment.
 - Rust: `ContextConfig { partial_emit: Some(PartialEmit::default()), .. }` or `Context::set_partial_emit`.
 - TypeScript: `setPartialEmit(ctx, { enabled: true })` from `packages/engine/src/ffi/partial-emit.ts` (internal).
 

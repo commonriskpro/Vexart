@@ -183,21 +183,34 @@ pub struct ContextConfig {
     pub transport: TransportMode,
     pub output: Output,
     pub gpu: Gpu,
-    /// EXPERIMENTAL dirty-region emission (see `PartialEmit`). `None` (the default, unless
-    /// `VEXART_PARTIAL_EMIT` asks for it) keeps today's full-frame emission byte for byte.
+    /// EXPERIMENTAL dirty-region emission (see `PartialEmit`). `None` (the default) keeps
+    /// today's full-frame emission byte for byte. An embedder that wants the mode sets
+    /// `Some(PartialEmit::default())`, or starts from `ContextConfig::from_env()` to honour
+    /// the `VEXART_PARTIAL_EMIT` environment variable the way the C shim does.
     pub partial_emit: Option<PartialEmit>,
 }
 
 impl Default for ContextConfig {
-    /// The default budget, direct transport to stdout, GPU created up front.
+    /// The default budget, direct transport to stdout, GPU created up front. Pure: it reads
+    /// nothing from the environment (see `from_env`).
     fn default() -> Self {
         Self {
             budget_bytes: DEFAULT_BUDGET_BYTES,
             transport: TransportMode::Direct,
             output: Output::Stdout,
             gpu: Gpu::Eager,
-            partial_emit: PartialEmit::from_env(),
+            partial_emit: None,
         }
+    }
+}
+
+impl ContextConfig {
+    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (see
+    /// `PartialEmit::from_env`). What the C ABI shim builds its contexts from, so the
+    /// TypeScript engine's `VEXART_PARTIAL_EMIT=1` keeps working; a Rust embedder calls it
+    /// explicitly, or sets the fields itself.
+    pub fn from_env() -> Self {
+        Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
     }
 }
 
