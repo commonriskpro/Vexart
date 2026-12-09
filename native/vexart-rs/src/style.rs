@@ -487,6 +487,31 @@ pub const fn rgba(word: u32) -> Color {
     Color::from_rgba_u32(word)
 }
 
+/// A colour from a CSS-style hex string, the form the TypeScript API took everywhere
+/// (`backgroundColor="#1e1e2e"`): `#rgb`, `#rrggbb` or `#rrggbbaa`, the `#` optional. `None` when
+/// the text is not one of those.
+///
+/// ```
+/// use vexart_rs::style::{hex, rgba};
+/// assert_eq!(hex("#1e1e2e"), Some(rgba(0x1e1e2eff)));
+/// assert_eq!(hex("fff"), Some(rgba(0xffffffff)));
+/// assert_eq!(hex("#00000080"), Some(rgba(0x00000080)));
+/// assert_eq!(hex("#12345"), None);
+/// ```
+pub fn hex(text: &str) -> Option<Color> {
+    let h = text.strip_prefix('#').unwrap_or(text);
+    if !h.is_ascii() {
+        return None;
+    }
+    let n = |s: &str| u8::from_str_radix(s, 16).ok();
+    match h.len() {
+        3 => Some(Color::rgba(n(&h[0..1])? * 17, n(&h[1..2])? * 17, n(&h[2..3])? * 17, 255)),
+        6 => Some(Color::rgba(n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?, 255)),
+        8 => Some(Color::rgba(n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?, n(&h[6..8])?)),
+        _ => None,
+    }
+}
+
 /// A fixed size in pixels.
 pub const fn px(v: f32) -> Dim {
     Dim::Px(v)

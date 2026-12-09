@@ -201,14 +201,7 @@ fn font_weight(v: &str) -> Option<u16> {
 }
 
 fn hex(v: &str) -> Option<Color> {
-    let h = v.strip_prefix("[#")?.strip_suffix(']')?;
-    let n = |s: &str| u8::from_str_radix(s, 16).ok();
-    match h.len() {
-        3 => Some(Color::rgba(n(&h[0..1])? * 17, n(&h[1..2])? * 17, n(&h[2..3])? * 17, 255)),
-        6 => Some(Color::rgba(n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?, 255)),
-        8 => Some(Color::rgba(n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?, n(&h[6..8])?)),
-        _ => None,
-    }
+    crate::style::hex(v.strip_prefix("[#")?.strip_suffix(']')?)
 }
 
 fn palette(name: &str) -> Option<Color> {
