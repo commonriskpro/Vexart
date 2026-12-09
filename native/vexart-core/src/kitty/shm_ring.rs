@@ -19,8 +19,12 @@ use crate::error::Error;
 pub(crate) const SHM_RING_SLOTS: usize = 3;
 
 // Process-wide on purpose: ring segment names (`/vx-{pid}-s{slot}-g{gen}`) live in the
-// kernel's process-wide SHM namespace, so two rings in one process must start from
-// distinct generations to never collide.
+// kernel's process-wide SHM namespace, shared by every ring of the process. Every segment a
+// ring creates takes the next value of this one counter, so no two segments of the process
+// ever share a generation (until the 32 bits the name keeps wrap): a ring can never create,
+// pre-unlink or reuse a name another ring (or its own earlier slot) still has in flight.
+// Starting each ring at its own base with a fixed stride would collide once a ring outran the
+// stride.
 static NEXT_RING_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// A slot in the POSIX SHM ring buffer.
@@ -39,13 +43,13 @@ pub(crate) struct ShmRingSlot {
 impl ShmRingSlot {
     #[cfg(test)]
     pub(crate) fn new(slot_index: usize) -> Self {
-        Self::with_generation(slot_index, 0)
+        Self::empty(slot_index)
     }
 
-    pub(crate) fn with_generation(slot_index: usize, start_gen: u64) -> Self {
+    fn empty(slot_index: usize) -> Self {
         Self {
             slot_index,
-            generation: start_gen,
+            generation: 0,
             name: None,
             in_use: false,
             handle: 0,
@@ -61,9 +65,8 @@ pub(crate) struct ShmRingBuffer {
 
 impl ShmRingBuffer {
     pub(crate) fn new() -> Self {
-        let base_gen = NEXT_RING_GEN.fetch_add(1000, Ordering::Relaxed);
         Self {
-            slots: std::array::from_fn(|i| ShmRingSlot::with_generation(i, base_gen)),
+            slots: std::array::from_fn(ShmRingSlot::empty),
             current: SHM_RING_SLOTS.saturating_sub(1),
         }
     }
@@ -120,10 +123,7 @@ impl ShmRingBuffer {
         slot.name = None;
         slot.in_use = false;
 
-        slot.generation = slot.generation.wrapping_add(1);
-        if slot.generation == 0 {
-            slot.generation = 1;
-        }
+        slot.generation = NEXT_RING_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let pid = std::process::id();
         let name_str = format!(
             "/vx-{pid:x}-s{:x}-g{:x}",
