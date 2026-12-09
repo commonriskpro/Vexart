@@ -20,6 +20,7 @@
 
 use crate::app::App;
 use crate::events::*;
+use crate::paint::{scrollbar_thumb, SCROLLBAR_INSET, SCROLLBAR_THICK};
 use crate::tree::{NodeId, FLAG_ACTIVE, FLAG_FOCUS, FLAG_HOVER};
 
 pub struct State {
@@ -29,6 +30,10 @@ pub struct State {
     /// Nodes under the pressed mouse button, leaf first (empty when no button is down).
     press: Vec<NodeId>,
     pub(crate) focus: Option<NodeId>,
+    /// The node holding the pointer capture.
+    capture: Option<NodeId>,
+    /// A scrollbar thumb being dragged.
+    thumb: Option<ThumbDrag>,
     mouse: (f32, f32),
     order: Vec<NodeId>,
     quit: bool,
@@ -44,6 +49,8 @@ impl Default for State {
             next: Vec::new(),
             press: Vec::new(),
             focus: None,
+            capture: None,
+            thumb: None,
             mouse: (-1.0, -1.0),
             order: Vec::new(),
             quit: false,
@@ -53,8 +60,21 @@ impl Default for State {
     }
 }
 
+/// A scrollbar thumb under the pointer: `axis` 0 horizontal, 1 vertical; `grab` is the distance
+/// from the thumb's start to where it was grabbed.
+#[derive(Clone, Copy)]
+struct ThumbDrag {
+    node: NodeId,
+    axis: usize,
+    grab: f32,
+}
+
+/// How wide the strip along a scrollable box's edge that grabs its scrollbar is.
+const SCROLLBAR_GRAB: f32 = SCROLLBAR_THICK + 2.0 * SCROLLBAR_INSET + 3.0;
+
 struct Outcome {
     prevented: bool,
+    capture: Option<NodeId>,
     focus: Option<NodeId>,
     reveal: Option<(NodeId, f32)>,
 }
@@ -123,6 +143,12 @@ impl App {
         }
         let tree = &self.tree;
         self.ix.hover.retain(|&n| tree.node(n).is_some());
+        if self.ix.capture.is_some_and(|c| self.tree.node(c).is_none()) {
+            self.ix.capture = None;
+        }
+        if self.ix.thumb.is_some_and(|t| self.tree.node(t.node).is_none()) {
+            self.ix.thumb = None;
+        }
         self.ix.press.retain(|&n| tree.node(n).is_some());
     }
 
@@ -152,7 +178,7 @@ impl App {
             Some(root) => root.run_in(&mut run),
             None => run(),
         }
-        Outcome { prevented: ev.prevented, focus: ev.focus_request, reveal: ev.reveal }
+        Outcome { prevented: ev.prevented, capture: ev.capture, focus: ev.focus_request, reveal: ev.reveal }
     }
 
     fn apply_focus_request(&mut self, out: Outcome) {
@@ -216,7 +242,7 @@ impl App {
         let out = self.fire(target, Class::Key, EventKind::Key(ke), true);
         let prevented = out.prevented;
         self.apply_focus_request(out);
-        let out = Outcome { prevented, focus: None, reveal: None };
+        let out = Outcome { prevented, capture: None, focus: None, reveal: None };
         if out.prevented {
             return;
         }
@@ -268,9 +294,23 @@ impl App {
     fn mouse(&mut self, m: MouseEvent) {
         self.ix.mouse = (m.x, m.y);
         match m.kind {
-            MouseKind::Move => self.update_hover(m.x, m.y),
+            MouseKind::Move => {
+                if let Some(t) = self.ix.thumb {
+                    self.drag_thumb(t, m);
+                    return;
+                }
+                if let Some(c) = self.ix.capture {
+                    let o = self.fire(c, Class::Drag, EventKind::Drag { x: m.x, y: m.y }, false);
+                    self.apply_focus_request(o);
+                    return;
+                }
+                self.update_hover(m.x, m.y)
+            }
             MouseKind::Down(button) => {
                 self.update_hover(m.x, m.y);
+                if button == Button::Left && self.scrollbar_press(m.x, m.y) {
+                    return;
+                }
                 let Some(target) = self.hover_leaf() else {
                     self.set_focus(None);
                     return;
@@ -286,9 +326,17 @@ impl App {
                 let focusable = self.ix.press.iter().copied().find(|&n| self.tree.node(n).is_some_and(|x| x.focusable()));
                 self.set_focus(focusable);
                 let o = self.fire(target, Class::MouseDown, EventKind::MouseDown { x: m.x, y: m.y, button }, true);
+                self.ix.capture = o.capture;
                 self.apply_focus_request(o);
             }
             MouseKind::Up(button) => {
+                if self.ix.thumb.take().is_some() {
+                    return;
+                }
+                if let Some(c) = self.ix.capture.take() {
+                    let o = self.fire(c, Class::MouseUp, EventKind::MouseUp { x: m.x, y: m.y, button }, false);
+                    self.apply_focus_request(o);
+                }
                 self.update_hover(m.x, m.y);
                 let up = self.hover_leaf();
                 let press = std::mem::take(&mut self.ix.press);
@@ -311,6 +359,64 @@ impl App {
                 self.ix.press.clear();
             }
             MouseKind::Wheel { dx, dy } => self.wheel(m, dx, dy),
+        }
+    }
+
+    /// A left press on a visible scrollbar of a scrollable box under the pointer: grabs the thumb,
+    /// or pages toward the click on the track. Returns whether the press was consumed.
+    fn scrollbar_press(&mut self, x: f32, y: f32) -> bool {
+        let mut cur = self.tree.hit_test(x, y);
+        while let Some(id) = cur {
+            cur = self.tree.parent(id);
+            let Some(node) = self.tree.node(id) else { continue };
+            if !node.style.scrollbar.is_visible() || !node.clips() {
+                continue;
+            }
+            let Some(r) = self.tree.abs_rect(id) else { continue };
+            let max = self.tree.scroll_max_of(id);
+            let s = self.tree.scroll_offset(id);
+            for axis in [1usize, 0] {
+                if max[axis] <= 0.0 {
+                    continue;
+                }
+                let (along, across, view, rstart, rcross, rcross_len) =
+                    if axis == 1 { (y, x, r[3], r[1], r[0], r[2]) } else { (x, y, r[2], r[0], r[1], r[3]) };
+                if across < rcross + rcross_len - SCROLLBAR_GRAB || across > rcross + rcross_len || along < rstart || along > rstart + view {
+                    continue;
+                }
+                let (off, len) = scrollbar_thumb(view, max[axis], s[axis]);
+                let rel = along - rstart;
+                if rel >= off && rel <= off + len {
+                    self.ix.thumb = Some(ThumbDrag { node: id, axis, grab: rel - off });
+                } else {
+                    // Track click: one page toward the pointer.
+                    let page = (view - self.wheel_step / 3.0).max(self.wheel_step / 3.0);
+                    let d = if rel < off { -page } else { page };
+                    if axis == 1 {
+                        self.tree.scroll_by(id, 0.0, d);
+                    } else {
+                        self.tree.scroll_by(id, d, 0.0);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drag_thumb(&mut self, t: ThumbDrag, m: MouseEvent) {
+        let Some(r) = self.tree.abs_rect(t.node) else { return };
+        let max = self.tree.scroll_max_of(t.node);
+        let (view, rstart, along) = if t.axis == 1 { (r[3], r[1], m.y) } else { (r[2], r[0], m.x) };
+        let (_, len) = scrollbar_thumb(view, max[t.axis], 0.0);
+        let track = (view - len).max(1.0);
+        let want = ((along - rstart - t.grab) / track).clamp(0.0, 1.0) * max[t.axis];
+        let cur = self.tree.scroll_offset(t.node);
+        let d = want - cur[t.axis];
+        if t.axis == 1 {
+            self.tree.scroll_by(t.node, 0.0, d);
+        } else {
+            self.tree.scroll_by(t.node, d, 0.0);
         }
     }
 

@@ -101,6 +101,8 @@ pub enum EventKind<'a> {
     Paste(&'a str),
     /// A wheel tick over the node (after the default scrolling took place, if any).
     Scroll { dx: f32, dy: f32 },
+    /// The pointer moved while this node holds the pointer capture (`Event::capture_pointer`).
+    Drag { x: f32, y: f32 },
     /// The node gained / lost keyboard focus (does not bubble).
     Focus,
     Blur,
@@ -116,11 +118,12 @@ pub struct Event<'a> {
     pub(crate) prevented: bool,
     pub(crate) focus_request: Option<NodeId>,
     pub(crate) reveal: Option<(NodeId, f32)>,
+    pub(crate) capture: Option<NodeId>,
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn new(kind: EventKind<'a>, target: NodeId) -> Self {
-        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None }
+        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None }
     }
 
     /// Do not run the handlers of the ancestors.
@@ -137,6 +140,13 @@ impl<'a> Event<'a> {
     /// it is inside their viewports with `pad` pixels to spare (a caret that follows typing).
     pub fn reveal(&mut self, node: NodeId, pad: f32) {
         self.reveal = Some((node, pad));
+    }
+
+    /// From a `MouseDown` handler: route the pointer to this node until the button is released.
+    /// Moves arrive as `Drag` events (they do not bubble) wherever the pointer is, and the
+    /// release as `MouseUp`, even outside the node.
+    pub fn capture_pointer(&mut self) {
+        self.capture = Some(self.current);
     }
 
     /// Move keyboard focus to the node whose handler is running (once the handler returns).
@@ -158,13 +168,14 @@ pub enum Class {
     Key,
     Paste,
     Scroll,
+    Drag,
     Focus,
     Blur,
 }
 
 #[derive(Default, Clone)]
 pub struct Handlers {
-    slots: [Option<Handler>; 10],
+    slots: [Option<Handler>; 11],
 }
 
 impl Handlers {

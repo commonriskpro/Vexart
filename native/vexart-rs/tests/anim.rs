@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{app, scene_root};
+use common::app;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};

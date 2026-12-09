@@ -534,6 +534,11 @@ impl El {
         self.on(Class::Scroll, f)
     }
 
+    /// The pointer moved while the node holds the pointer capture (see `Event::capture_pointer`).
+    pub fn on_drag(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on(Class::Drag, f)
+    }
+
     pub fn on_focus(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         self.on(Class::Focus, f)
     }

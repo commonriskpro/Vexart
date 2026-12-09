@@ -920,6 +920,11 @@ impl Tree {
     }
 
     /// Largest scroll offsets of the slot `idx` (zero on an axis that does not scroll).
+    /// How far a box can scroll on each axis.
+    pub fn scroll_max_of(&self, id: NodeId) -> [f32; 2] {
+        if self.live(id) { self.scroll_max(id.idx) } else { [0.0; 2] }
+    }
+
     pub(crate) fn scroll_max(&self, idx: u32) -> [f32; 2] {
         let node = &self.nodes[idx as usize];
         if !node.clips() {
