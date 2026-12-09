@@ -368,7 +368,8 @@ fn test_incremental_rounding_matches_a_fresh_layout_after_every_change() {
             .collect();
         boxed().column().width(px(300.0)).children(rows)
     };
-    let sigs: std::rc::Rc<std::cell::RefCell<Option<([Signal<f32>; 6], [Signal<usize>; 6])>>> = Default::default();
+    type Sigs = ([Signal<f32>; 6], [Signal<usize>; 6]);
+    let sigs: std::rc::Rc<std::cell::RefCell<Option<Sigs>>> = Default::default();
     let held = sigs.clone();
     let mut inc = app(300, 300, move || {
         let s: [Signal<f32>; 6] = std::array::from_fn(|i| create_signal(widths[i]));
