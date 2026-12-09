@@ -48,6 +48,8 @@ pub fn menu_layer(
 pub struct DialogOpts {
     /// Paint of the full-frame backdrop behind the content.
     pub backdrop: Rc<dyn Fn() -> vexart_core::Color>,
+    /// Backdrop blur radius (0: none).
+    pub blur: f32,
     /// Pressing the backdrop closes the dialog.
     pub close_on_backdrop: bool,
     /// Escape closes the dialog.
@@ -77,8 +79,8 @@ pub fn dialog(open: impl Into<Model<bool>>, opts: DialogOpts, content: impl Fn()
     });
     show(rd, move || {
         let (bd, content, cell, close_bd, close_esc) = (opts.backdrop.clone(), content.clone(), cell_for_build.clone(), close_bd.clone(), close_esc.clone());
-        let (on_bd, on_esc) = (opts.close_on_backdrop, opts.close_on_escape);
-        boxed()
+        let (on_bd, on_esc, blur) = (opts.close_on_backdrop, opts.close_on_escape, opts.blur);
+        let layer = boxed()
             .width(pct(100.0))
             .height(pct(100.0))
             .align(Align::Center)
@@ -98,8 +100,9 @@ pub fn dialog(open: impl Into<Model<bool>>, opts: DialogOpts, content: impl Fn()
                     }
                 }
             })
-            .child(content().on_press(|e| e.stop_propagation()))
-            .portal(Anchor::Point(0.0, 0.0), Placement::Below, Alignment::Start, 0.0)
+            .child(content().on_press(|e| e.stop_propagation()));
+        let layer = if blur > 0.0 { layer.backdrop_blur(blur) } else { layer };
+        layer.portal(Anchor::Point(0.0, 0.0), Placement::Below, Alignment::Start, 0.0)
     })
 }
 
@@ -177,6 +180,28 @@ pub enum MenuEntry {
 }
 
 impl MenuEntry {
+    /// Mark an item destructive (red text and tinted highlight).
+    pub fn destructive(mut self) -> MenuEntry {
+        if let MenuEntry::Item { destructive, .. } = &mut self {
+            *destructive = true;
+        }
+        self
+    }
+
+    pub fn disabled(mut self) -> MenuEntry {
+        if let MenuEntry::Item { disabled, .. } = &mut self {
+            *disabled = true;
+        }
+        self
+    }
+
+    pub fn shortcut(mut self, s: &str) -> MenuEntry {
+        if let MenuEntry::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(s.to_owned());
+        }
+        self
+    }
+
     pub fn item(label: &str, on_select: impl Fn() + 'static) -> MenuEntry {
         MenuEntry::Item { label: label.to_owned(), shortcut: None, disabled: false, destructive: false, on_select: Rc::new(on_select) }
     }

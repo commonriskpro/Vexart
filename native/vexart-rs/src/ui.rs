@@ -501,9 +501,19 @@ impl El {
         self
     }
 
+    /// Handlers of one class on one element chain: setting a second one runs it after the
+    /// first, so layers (a styled component's visuals, a headless component's behaviour) can each
+    /// add theirs. `stop_propagation` only affects ancestors, never the chain.
     fn on(mut self, class: Class, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
         let handlers: &mut Handlers = &mut self.ext().handlers;
-        handlers.set(class, Rc::new(f));
+        let next: crate::events::Handler = match handlers.get(class).cloned() {
+            Some(prev) => Rc::new(move |e: &mut Event<'_>| {
+                prev(e);
+                f(e);
+            }),
+            None => Rc::new(f),
+        };
+        handlers.set(class, next);
         self
     }
 

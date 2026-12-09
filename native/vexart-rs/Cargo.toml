@@ -41,3 +41,8 @@ path = "examples/interactive.rs"
 name = "components_inputs"
 path = "tests/components_inputs.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "components_more"
+path = "tests/components_more.rs"
+required-features = ["styled"]
