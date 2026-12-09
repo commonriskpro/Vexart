@@ -666,6 +666,24 @@ impl Tree {
         self.mark(idx, DIRTY_LAYOUT | DIRTY_PAINT);
     }
 
+    /// Make every image node showing the file `src` display the texture `tex` (the next frame
+    /// of an animation): a paint change only, the size does not change.
+    pub(crate) fn show_image_frame(&mut self, src: &str, tex: Option<vexart_core::ImageId>) {
+        let hits: Vec<u32> = (0..self.nodes.len() as u32)
+            .filter(|&i| {
+                let n = &self.nodes[i as usize];
+                n.alive && n.ext.as_ref().and_then(|e| e.image.as_ref()).is_some_and(|d| d.source == Source::File && d.src == src && d.state == State::Ready)
+            })
+            .collect();
+        for idx in hits {
+            if let Some(img) = self.nodes[idx as usize].ext.as_mut().and_then(|e| e.image.as_mut()) {
+                img.id = tex;
+                img.rev = img.rev.wrapping_add(1);
+            }
+            self.mark(idx, DIRTY_PAINT);
+        }
+    }
+
     /// A text node that also carries box properties (`hidden`, `abs`).
     pub fn create_text_with(&mut self, text: String, tstyle: TextStyle, style: Style) -> NodeId {
         self.alloc(Kind::Text, style, tstyle, text)

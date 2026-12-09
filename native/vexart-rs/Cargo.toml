@@ -16,7 +16,8 @@ taffy = { version = "0.16", default-features = false, features = ["std", "taffy_
 sycamore-reactive = "0.9"
 # ioctl(TIOCGWINSZ), termios raw mode, getrusage, mach task_info. Already in the workspace graph (via nix/wgpu).
 libc = "0.2"
-# Image decoding (PNG, JPEG, GIF first frame) on a worker thread; pixels go to the GPU and the CPU copy is dropped.
+# Image decoding on a worker thread; pixels go to the GPU and the CPU copy is dropped. PNG, JPEG and
+# GIF (animated too) are always on; the other formats are cargo features (`image-*`, below).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 # Markdown parsing for the `markdown` feature (CommonMark + GFM tables/strikethrough); no default features.
@@ -24,9 +25,17 @@ pulldown-cmark = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
 flate2 = "1.1" # the example's PNG writer only; already a vexart-core dependency
+# Encoders for the image-format tests only (they write one small file per format).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 
 [features]
-default = ["styled", "framework"]
+default = ["styled", "framework", "image-formats"]
+# Extra image formats the `image(src)` node decodes (PNG, JPEG and GIF are always built in).
+image-formats = ["image-webp", "image-bmp", "image-ico"] # the small, pure-Rust ones
+image-webp = ["image/webp"] # WebP, animated too
+image-bmp = ["image/bmp"]
+image-ico = ["image/ico"]
+image-tiff = ["image/tiff"] # larger (the `tiff` crate and its LZW/deflate/JPEG decoders): opt in
 framework = ["headless"]
 headless = []
 markdown = ["dep:pulldown-cmark"]
@@ -181,3 +190,7 @@ required-features = ["headless"]
 name = "router_states"
 path = "tests/router_states.rs"
 required-features = ["framework"]
+
+[[test]]
+name = "image_formats"
+path = "tests/image_formats.rs"

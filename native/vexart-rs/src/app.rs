@@ -456,8 +456,49 @@ impl App {
         true
     }
 
+    /// Show the frame of every animated image that is due at `now`.
+    fn advance_animations(&mut self, now: Instant) {
+        if self.loader.anims.is_empty() {
+            return;
+        }
+        let mut changed: Vec<(String, Option<vexart_core::ImageId>)> = Vec::new();
+        for (src, anim) in &mut self.loader.anims {
+            let (frame, _) = anim.at(now);
+            if frame != anim.shown {
+                anim.shown = frame;
+                changed.push((src.clone(), anim.ids[frame]));
+            }
+        }
+        for (src, tex) in changed {
+            if let Some(e) = self.loader.cache.get_mut(&src) {
+                e.id = tex;
+            }
+            self.tree.show_image_frame(&src, tex);
+        }
+    }
+
+    /// Time until an animated image next changes frame (`None` when nothing animates): the run
+    /// loop sleeps no longer than this.
+    pub fn next_animation_in(&self, now: Instant) -> Option<std::time::Duration> {
+        self.loader.anims.values().map(|a| a.at(now).1).min()
+    }
+
+    /// The frame of the animated image `node` shows now (`None` for a still image or a node
+    /// that is not an image).
+    pub fn image_frame(&self, node: NodeId) -> Option<usize> {
+        let src = self.tree.image_src(node)?;
+        self.loader.anims.get(&src).map(|a| a.shown)
+    }
+
+    /// Run the animations as if it were `now` (the run loop does it every frame; a test can
+    /// pass a later instant instead of sleeping).
+    pub fn advance_animations_to(&mut self, now: Instant) {
+        self.advance_animations(now);
+    }
+
     /// Start requested loads, land finished decodes, upload canvas pixels, free textures.
     fn pump_media(&mut self) {
+        self.advance_animations(Instant::now());
         self.loader.drain_wake();
         for idx in std::mem::take(&mut self.tree.image_requests) {
             let Some(id) = self.tree.live_slot(idx) else { continue };
@@ -488,9 +529,16 @@ impl App {
         for r in std::mem::take(&mut self.tree.image_releases) {
             match r {
                 crate::media::Release::Src(src) => {
-                    if let Some(e) = self.loader.cache.remove(&src) {
-                        if let Some(t) = e.id {
+                    let cached = self.loader.cache.remove(&src);
+                    match self.loader.anims.remove(&src) {
+                        // Every frame of an animation has its own texture.
+                        Some(anim) => anim.ids.into_iter().flatten().for_each(|t| {
                             let _ = self.core.release_image(t);
+                        }),
+                        None => {
+                            if let Some(t) = cached.and_then(|e| e.id) {
+                                let _ = self.core.release_image(t);
+                            }
                         }
                     }
                 }
@@ -505,15 +553,25 @@ impl App {
         let nodes = self.loader.waiting.remove(&src).unwrap_or_default();
         // Nodes may have left or changed `src` while it decoded; the cache entry is kept only
         // while somebody uses the file.
-        let size_tex = match result {
-            Ok((rgba, w, h)) => Some(([w, h], self.core.register_image(&rgba, w, h).ok())),
-            Err(_) => None,
-        };
+        let decoded = result.ok();
+        let frames = decoded.as_ref().map_or(0, crate::media::playable);
+        let mut textures: Vec<Option<vexart_core::ImageId>> = Vec::new();
+        if let Some(d) = &decoded {
+            for f in d.frames.iter().take(frames) {
+                textures.push(self.core.register_image(&f.rgba, d.w, d.h).ok());
+            }
+        }
+        let size_tex = decoded.as_ref().map(|d| ([d.w, d.h], textures.first().copied().flatten()));
         let used = nodes.iter().any(|&n| self.tree.image_src(n).as_deref() == Some(src.as_str()));
         if let (Some((size, tex)), true) = (size_tex, used) {
             self.loader.cache.insert(src.clone(), crate::media::Entry { id: tex, size, users: 0 });
-        } else if let Some((_, Some(t))) = size_tex {
-            let _ = self.core.release_image(t);
+            if let (Some(d), true) = (&decoded, frames > 1) {
+                self.loader.anims.insert(src.clone(), crate::media::start_animation(textures, d, Instant::now()));
+            }
+        } else {
+            for t in textures.into_iter().flatten() {
+                let _ = self.core.release_image(t);
+            }
         }
         for n in nodes {
             if self.tree.image_src(n).as_deref() != Some(src.as_str()) {
