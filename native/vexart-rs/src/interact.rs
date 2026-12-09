@@ -615,7 +615,9 @@ impl App {
             let mut cur = Some(target);
             while let Some(id) = cur {
                 if self.tree.can_scroll(id, dx, dy) {
-                    self.tree.scroll_by(id, dx, dy);
+                    // A container's own speed scales the tick, whichever container it is.
+                    let k = if self.tree.aux.is_empty() { 1.0 } else { self.tree.aux.get(&id).and_then(|a| a.scroll_speed).unwrap_or(1.0) };
+                    self.tree.scroll_by(id, dx * k, dy * k);
                     break;
                 }
                 cur = self.tree.parent(id);

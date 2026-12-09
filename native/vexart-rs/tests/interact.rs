@@ -424,3 +424,15 @@ fn test_wheel_tick_is_one_cell_and_the_per_frame_cap_limits_a_burst() {
     a.feed(&sgr(65, 10, 10, true));
     assert_eq!(a.tree().scroll_offset(scene_root(&a))[1], 48.0, "the next frame moves again");
 }
+
+#[test]
+fn test_scroll_speed_scales_the_wheel_tick_of_that_container_only() {
+    let list = |speed: f32| boxed().column().height(100.0).scroll_y().scroll_speed(speed).children((0..10).map(|_| boxed().height(30.0).stretch()).collect::<Vec<_>>());
+    let mut a = app(300, 300, move || boxed().column().width(px(300.0)).height(px(300.0)).children((list(3.0), list(1.0))));
+    a.build_only();
+    let (fast, normal) = (kids(&a)[0], kids(&a)[1]);
+    a.feed(&sgr(65, 10, 50, true));
+    a.feed(&sgr(65, 10, 150, true));
+    let (f, n) = (a.tree().scroll_offset(fast)[1], a.tree().scroll_offset(normal)[1]);
+    assert!(n > 0.0 && (f - 3.0 * n).abs() < 0.01, "3x container moved {f}, default one {n}");
+}

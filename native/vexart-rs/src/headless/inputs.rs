@@ -352,12 +352,185 @@ pub struct EditorOpts {
     pub theme: EditorTheme,
     /// Custom key bindings; they take precedence over the built-in keys.
     pub key_bindings: Vec<crate::headless::editor::KeyBinding>,
+    /// Imperative access to the editor once it is built (see [`EditorHandle`]).
+    pub handle: Option<EditorHandle>,
+}
+
+/// Programmatic control of an `input` or `textarea` (`TextareaHandle`): read and replace the
+/// text, move the caret, select, focus. Create one with `EditorHandle::new()`, pass it to the
+/// component (`Textarea::handle`, `Input::handle`, `EditorOpts::handle`) and use it from event
+/// handlers or effects. Clones share one editor. Before the component is built (and after it is
+/// removed) reads return empty values and writes do nothing.
+///
+/// Changes made through the handle are not recorded in the undo history, and they respect the
+/// editor's `max_length` (an over-long write is refused, returning `false`). Call it from event
+/// handlers, effects and timers, which run inside the app's reactive root (from other code, wrap
+/// the call in `App::in_root`).
+#[derive(Clone, Default)]
+pub struct EditorHandle {
+    inner: Rc<RefCell<Option<HandleInner>>>,
+}
+
+#[derive(Clone)]
+struct HandleInner {
+    value: Model<String>,
+    cursor: Signal<usize>,
+    anchor: Signal<Option<usize>>,
+    focus: Signal<bool>,
+    max_length: Option<usize>,
+    node: Rc<Cell<Option<NodeId>>>,
+}
+
+impl EditorHandle {
+    /// A handle not yet attached to an editor.
+    pub fn new() -> EditorHandle {
+        EditorHandle::default()
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&HandleInner) -> R) -> Option<R> {
+        self.inner.borrow().as_ref().map(f)
+    }
+
+    fn doc(h: &HandleInner) -> Doc {
+        let text = h.value.get_untracked_text();
+        let len = text.chars().count();
+        Doc { cursor: untrack(|| h.cursor.get()).min(len), anchor: untrack(|| h.anchor.get()).map(|a| a.min(len)), text }
+    }
+
+    fn put(h: &HandleInner, doc: Doc) -> bool {
+        if h.max_length.is_some_and(|m| doc.len() > m) {
+            return false;
+        }
+        batch(|| {
+            if h.value.get_untracked_text() != doc.text {
+                h.value.set(doc.text);
+            }
+            h.cursor.set(doc.cursor);
+            h.anchor.set(doc.anchor);
+        });
+        true
+    }
+
+    /// The whole text (`plainText`).
+    pub fn text(&self) -> String {
+        self.with(|h| h.value.get_untracked_text()).unwrap_or_default()
+    }
+
+    /// Replace the whole text; the caret goes to the end (`setText`).
+    pub fn set_text(&self, text: &str) -> bool {
+        self.with(|h| Self::put(h, Doc::new(text))).unwrap_or(false)
+    }
+
+    /// Insert at the caret, replacing the selection if there is one (`insertText`).
+    pub fn insert_text(&self, text: &str) -> bool {
+        self.with(|h| {
+            let mut doc = Self::doc(h);
+            doc.insert(text);
+            Self::put(h, doc)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Remove all text (`clear`).
+    pub fn clear(&self) -> bool {
+        self.set_text("")
+    }
+
+    /// The text in characters `start..end` (`getTextRange`), clamped to the text.
+    pub fn text_range(&self, start: usize, end: usize) -> String {
+        self.text().chars().skip(start).take(end.saturating_sub(start)).collect()
+    }
+
+    /// Caret position as a character offset (`cursorOffset`).
+    pub fn cursor(&self) -> usize {
+        self.with(|h| Self::doc(h).cursor).unwrap_or(0)
+    }
+
+    /// Caret as `(row, column)`, both 0-based (`cursorRow`, `cursorCol`).
+    pub fn cursor_row_col(&self) -> (usize, usize) {
+        self.with(|h| {
+            let d = Self::doc(h);
+            d.line_col(d.cursor)
+        })
+        .unwrap_or((0, 0))
+    }
+
+    /// Move the caret to character `offset` (clamped) and drop the selection.
+    pub fn set_cursor(&self, offset: usize) {
+        self.with(|h| {
+            let mut d = Self::doc(h);
+            d.cursor = offset.min(d.len());
+            d.anchor = None;
+            Self::put(h, d)
+        });
+    }
+
+    /// Caret to the end of the text (`gotoBufferEnd`).
+    pub fn goto_buffer_end(&self) {
+        self.set_cursor(usize::MAX);
+    }
+
+    /// Caret to the end of its line (`gotoLineEnd`).
+    pub fn goto_line_end(&self) {
+        let at = self.with(|h| {
+            let d = Self::doc(h);
+            let (row, _) = d.line_col(d.cursor);
+            d.index_of(row, usize::MAX)
+        });
+        if let Some(i) = at {
+            self.set_cursor(i);
+        }
+    }
+
+    /// Select characters `start..end` (either order, clamped); the caret goes to `end`.
+    pub fn select(&self, start: usize, end: usize) {
+        self.with(|h| {
+            let mut d = Self::doc(h);
+            let n = d.len();
+            (d.anchor, d.cursor) = (Some(start.min(n)), end.min(n));
+            Self::put(h, d)
+        });
+    }
+
+    /// Select all the text.
+    pub fn select_all(&self) {
+        self.select(0, usize::MAX);
+    }
+
+    /// The selected range `(start, end)` in characters, if any.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        self.with(|h| Self::doc(h).selection()).flatten()
+    }
+
+    /// The selected text (empty without a selection).
+    pub fn selected_text(&self) -> String {
+        self.with(|h| Self::doc(h).selected_text()).unwrap_or_default()
+    }
+
+    /// The editor has keyboard focus (tracked when read in an effect or binding).
+    pub fn focused(&self) -> bool {
+        self.with(|h| h.focus.get()).unwrap_or(false)
+    }
+
+    /// Give the editor keyboard focus at the next frame (`focus`).
+    pub fn focus(&self) {
+        if let Some(n) = self.with(|h| h.node.clone()) {
+            crate::reactive::push_focus(crate::reactive::FocusOp::Focus(n));
+        }
+    }
+
+    /// Take focus away if the editor has it (`blur`).
+    pub fn blur(&self) {
+        if self.with(|h| h.focus.get_untracked()) == Some(true) {
+            crate::hooks::clear_focus();
+        }
+    }
 }
 
 impl EditorOpts {
     /// Options for `value` and `theme`: empty placeholder, enabled, single line, no limit, no submit handler or key bindings.
     pub fn new(value: impl Into<Model<String>>, theme: EditorTheme) -> EditorOpts {
-        EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme, key_bindings: Vec::new() }
+        EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme, key_bindings: Vec::new(), handle: None }
     }
 }
 
@@ -416,7 +589,7 @@ pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(53
 /// kill-line, undo/redo, copy/cut (OSC 52) and paste. `render` receives the editor content
 /// (the line rows) and wraps it in the field's box; the returned element is the focus stop.
 pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El {
-    let EditorOpts { value, placeholder, disabled, multiline, max_length, on_submit, theme, key_bindings } = opts;
+    let EditorOpts { value, placeholder, disabled, multiline, max_length, on_submit, theme, key_bindings, handle } = opts;
     let ix = Ix::new();
     let cursor = create_signal(value.get_untracked_len());
     let anchor: Signal<Option<usize>> = create_signal(None);
@@ -434,6 +607,12 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
     // The caret blinks while the field has focus: a timer exists only then (an unfocused field
     // costs nothing), and any key or click shows the caret and restarts the cycle.
     let blink = create_signal(true);
+    let node_cell: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+    if let Some(h) = &handle {
+        *h.inner.borrow_mut() = Some(HandleInner { value: value.clone(), cursor, anchor, focus: ix.focus, max_length, node: node_cell.clone() });
+        let inner = h.inner.clone();
+        crate::reactive::on_cleanup(move || *inner.borrow_mut() = None);
+    }
     let blink_timer: Rc<Cell<Option<crate::timers::TimerId>>> = Rc::new(Cell::new(None));
     let restart_blink = {
         let timer = blink_timer.clone();
@@ -572,6 +751,7 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
     };
     let (down_at, drag_at, down_dis, down_blink) = (at.clone(), at, disabled.clone(), restart_blink);
     ix.attach(render(ctx, content))
+        .on_mount(move |id| node_cell.set(Some(id)))
         .focusable()
         .on_focus(move |_| focus_blink(true))
         .on_blur(move |_| blur_blink(false))
