@@ -107,7 +107,15 @@ export type RenderLoopOptions = {
     forceLayerRepaint?: boolean
     nativePresentation?: boolean
     nativeLayerRegistry?: boolean
+    /** Milliseconds without a frame before idle memory is trimmed; 0 disables. Default 5000 (`VEXART_IDLE_TRIM_MS`). */
+    idleTrimMs?: number
   }
+}
+
+/** Idle time before the loop trims frame-cost memory: `VEXART_IDLE_TRIM_MS`, 5 s by default, 0 = never. */
+function idleTrimDefaultMs() {
+  const value = Number(process.env.VEXART_IDLE_TRIM_MS)
+  return process.env.VEXART_IDLE_TRIM_MS !== undefined && Number.isFinite(value) && value >= 0 ? value : 5000
 }
 
 /** @public */
@@ -440,6 +448,23 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     lastFrameTime,
   }
 
+  // Idle trim: once nothing has rendered for a while, give back the memory that only makes the
+  // next frame cheaper (see `RendererBackend.trim`). Armed after every frame, so an application
+  // that draws continuously never trims and one that went quiet trims exactly once.
+  const idleTrimMs = opts?.experimental?.idleTrimMs ?? idleTrimDefaultMs()
+  let idleTrimTimer: ReturnType<typeof setTimeout> | null = null
+  function armIdleTrim() {
+    if (idleTrimTimer !== null) clearTimeout(idleTrimTimer)
+    idleTrimTimer = null
+    if (idleTrimMs <= 0 || isSuspended) return
+    idleTrimTimer = setTimeout(() => {
+      idleTrimTimer = null
+      if (isSuspended || isRenderingFrame || isDirty() || hasActiveAnimations()) return
+      try { loopBackend.trim?.() } catch (e) { console.error("[vexart] idle trim error:", e) }
+    }, idleTrimMs)
+    ;(idleTrimTimer as { unref?: () => void }).unref?.()
+  }
+
   function frame() {
     tickNativePresentationRecovery()
     if (isRenderingFrame) return
@@ -482,6 +507,7 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
       if (root._engineContext) setActiveEngineContext(prevEngineCtx)
       isRenderingFrame = false
       hasRetainedFrame = true
+      armIdleTrim()
       pointerObservers = null
       if (pendingInteractionFrameKind && !isSuspended && isDirty()) {
         const kind = pendingInteractionFrameKind
@@ -616,6 +642,7 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     destroy() {
       loopStarted = false
       isSuspended = true
+      if (idleTrimTimer !== null) { clearTimeout(idleTrimTimer); idleTrimTimer = null }
       if (timer) {
         clearTimeout(timer)
         timer = null

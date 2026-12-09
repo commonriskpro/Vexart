@@ -51,6 +51,8 @@ export const VEXART_SYMBOLS = {
   vexart_composite_target_create:       { args: [FFIType.u64, FFIType.u32, FFIType.u32, FFIType.ptr],              returns: FFIType.i32 },
   vexart_composite_target_destroy:      { args: [FFIType.u64, FFIType.u64],                                        returns: FFIType.i32 },
   vexart_composite_pool_clear:          { args: [FFIType.u64],                                                     returns: FFIType.i32 },
+  // Idle trim: pooled textures, readback buffers, text-run cache, compression workers (rebuilt on demand)
+  vexart_context_trim:                  { args: [FFIType.u64],                                                     returns: FFIType.i32 },
   vexart_composite_target_begin_layer:  { args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u32],             returns: FFIType.i32 },
   vexart_composite_target_end_layer:    { args: [FFIType.u64, FFIType.u64],                                        returns: FFIType.i32 },
   vexart_composite_target_set_scissor:  { args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i32 },

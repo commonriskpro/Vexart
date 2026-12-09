@@ -161,6 +161,8 @@ export type RendererBackend = {
   compositeRetainedFrame?: (ctx: { frame: RendererBackendFrameContext; layers: RendererBackendRetainedLayer[] }) => RendererBackendFrameResult | null | void
   endFrame?: (ctx: RendererBackendFrameContext) => RendererBackendFrameResult | null | void
   drainProfile?: () => RendererBackendProfile
+  /** Called when the loop has been idle: release memory that only makes the next frame cheaper. */
+  trim?: () => void
   destroy?: () => void
 }
 

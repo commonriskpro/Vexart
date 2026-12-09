@@ -146,6 +146,7 @@ fn main() {
     let mut ring = false;
     let mut pipe = false;
     let mut still = false;
+    let mut trim = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--transport" => transport = args.next().unwrap(),
@@ -156,6 +157,7 @@ fn main() {
             "--ring" => ring = true,
             "--pipe" => pipe = true,
             "--static" => still = true,
+            "--trim" => trim = true,
             "--size" => {
                 let v = args.next().unwrap();
                 let (a, b) = v.split_once('x').unwrap();
@@ -169,6 +171,7 @@ fn main() {
     fp("process start");
     let mut core = Context::new(ContextConfig { transport: mode, output: if ring { Output::Writer(Box::new(UnlinkSink)) } else if pipe { Output::Writer(pipe_sink()) } else { Output::Discard }, ..ContextConfig::default() }).unwrap();
     fp("Context::new");
+    if std::env::var("PROBE_PAUSE").as_deref() == Ok("new") { std::thread::sleep(std::time::Duration::from_secs(4)); }
     let t = core.create_target(w, h).unwrap();
     fp("create_target");
 
@@ -222,6 +225,10 @@ fn main() {
         core.submit(t, &cmds).unwrap();
         core.end_layer(t).unwrap();
         let c1 = ALLOCS.load(Relaxed);
+        if frame == 0 {
+            fp("frame0 after shapes");
+            if std::env::var("PROBE_PAUSE").as_deref() == Ok("shapes") { std::thread::sleep(std::time::Duration::from_secs(4)); }
+        }
 
         texts.clear();
         for i in 0..40 {
@@ -248,6 +255,10 @@ fn main() {
         core.render_text_batch(t, &runs).unwrap();
         core.end_layer(t).unwrap();
         let c3 = ALLOCS.load(Relaxed);
+        if frame == 0 {
+            fp("frame0 after text");
+            if std::env::var("PROBE_PAUSE").as_deref() == Ok("text") { std::thread::sleep(std::time::Duration::from_secs(4)); }
+        }
         if frame == warmup {
             a0 = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
         }
@@ -261,6 +272,7 @@ fn main() {
         }
         if frame == 0 {
             fp("first frame");
+            if std::env::var("PROBE_PAUSE").as_deref() == Ok("present") { std::thread::sleep(std::time::Duration::from_secs(4)); }
         }
         peak_foot = peak_foot.max(memory().1);
         if frame >= warmup {
@@ -277,6 +289,31 @@ fn main() {
     }
     let a1 = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
     fp("end");
+    if trim {
+        // What an idle application does: give the frame-cost memory back, then draw again and
+        // see what the first frame after it costs.
+        let t0 = std::time::Instant::now();
+        let released = core.trim();
+        let trim_us = t0.elapsed().as_micros();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        fp(&format!("after trim ({:.1} MB gpu released, {} us)", released as f64 / 1048576.0, trim_us));
+        if std::env::var("PROBE_PAUSE").as_deref() == Ok("trim") { std::thread::sleep(std::time::Duration::from_secs(5)); }
+        let mut after = Vec::new();
+        for _ in 0..6 {
+            let t1 = std::time::Instant::now();
+            let mut cmds = CommandBuffer::new();
+            cmds.push_shape_rect(&rect(0.0, 0.0, wf, hf, Color::rgba(10, 10, 10, 255), 0.0)).unwrap();
+            cmds.push_shape_rect(&rect(20.0, 20.0, 220.0, 64.0, Color::rgba(200, 40, 40, 255), 12.0)).unwrap();
+            core.begin_layer(t, LoadMode::Clear(Color::rgba(0, 0, 0, 255))).unwrap();
+            core.submit(t, &cmds).unwrap();
+            core.end_layer(t).unwrap();
+            let _ = present(&mut core, t, mode, ring);
+            after.push(t1.elapsed().as_micros());
+        }
+        println!("  frames after trim (us, draw+present): {after:?}");
+        fp("after frames post-trim");
+    }
+    if std::env::var("PROBE_PAUSE").as_deref() == Ok("end") { std::thread::sleep(std::time::Duration::from_secs(5)); }
     for v in [&mut series.total, &mut series.readback, &mut series.encode, &mut series.compress, &mut series.shm, &mut series.write] {
         v.sort_unstable();
     }

@@ -649,6 +649,7 @@ function topStageP95(summary: StageSummary) {
 
 
 async function runScenario(engine: EngineModules, name: ScenarioName, size: Size, frames: number, warmup: number, transport: TransmissionMode, nativePresentation: boolean, channel: DsrChannel | null): Promise<ScenarioReport> {
+  memPhase(`${name}:setup`)
   engine.resetVexartFfiCallCounts()
   const capturedProfiles: FrameSample[] = []
   engine.setFrameProfileSink((profile) => {
@@ -816,6 +817,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       // Scroll deltas are routed to the container under the pointer; park it mid-viewport.
       loop.feedPointer(size.width / 2, size.height / 2, false)
     }
+    memPhase(`${name}:warmup`)
     for (let i = 0; i < warmup; i++) {
       if (compositorTarget) {
         applyCompositorTransform(compositorTarget, (node, prop, value) => engine.setProp(node, prop, value), i)
@@ -835,6 +837,7 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
     capturedProfiles.length = 0
     lastStats = engine.getLastNativeStats()
     engine.resetVexartFfiCallCounts()
+    memPhase(`${name}:run`)
     const manualFrames: FrameSample[] = []
     for (let i = 0; i < frames; i++) {
       const beforeFfi = engine.getVexartFfiCallCount()
@@ -936,6 +939,8 @@ async function runScenario(engine: EngineModules, name: ScenarioName, size: Size
       await settle()
     }
 
+    memPhase(`${name}:idle`)
+    if (process.env.FB_MEM) await printMemory(name)
     const parsed = capturedProfiles
     const framesMeasured = name === SCENARIO.NOOP_RETAINED
       ? manualFrames
@@ -1108,6 +1113,39 @@ async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<n
     return code === 0 ? 1 : code
   }
   return code
+}
+
+/** FB_MEM=1: a sampler of the process RSS, remembering the highest value and the phase it happened in. */
+const memTrace = { phase: "start", peak: 0, peakPhase: "", last: 0, timer: null as ReturnType<typeof setInterval> | null }
+function memPhase(phase: string) {
+  memTrace.phase = phase
+  if (!process.env.FB_MEM || memTrace.timer) return
+  memTrace.timer = setInterval(() => {
+    const rss = process.memoryUsage.rss()
+    if (rss > memTrace.peak) { memTrace.peak = rss; memTrace.peakPhase = memTrace.phase }
+    if (process.env.FB_MEM === "trace" && performance.now() - memTrace.last > 150) {
+      memTrace.last = performance.now()
+      console.log(`   memtrace ${memTrace.phase} rss=${(rss / 1048576).toFixed(0)}MB`)
+    }
+  }, 5)
+  memTrace.timer.unref()
+}
+
+/** FB_MEM=1: the producer's memory after a scenario, steady (rss now, JS heap after a full GC) and peak (maxRSS). */
+async function printMemory(name: string) {
+  const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1)
+  const active = process.memoryUsage().rss
+  if (process.env.FB_HOLD_MS) await Bun.sleep(Number(process.env.FB_HOLD_MS)) // idle: lets the loop's idle trim run, or time to attach vmmap
+  const before = process.memoryUsage()
+  Bun.gc(true)
+  const after = process.memoryUsage()
+  const { heapStats } = await import("bun:jsc")
+  const stats = heapStats()
+  const { getNativeResourceStats } = await import("../packages/engine/src/loop/resource-stats")
+  const kinds = getNativeResourceStats()?.resourcesByKind ?? {}
+  const native = Object.entries(kinds).map(([kind, v]) => `${kind}=${v.count}/${mb(v.bytes)}MB`).join(" ")
+  console.log(`   native ${name}: ${native}`)
+  console.log(`   memory ${name}: rssActive=${mb(active)}MB rss=${mb(before.rss)}MB peakRss=${mb(process.resourceUsage().maxRSS * 1024)}MB sampledPeak=${mb(memTrace.peak)}MB@${memTrace.peakPhase} heapUsed=${mb(after.heapUsed)}MB heapCapacity=${mb(stats.heapCapacity)}MB external=${mb(after.external)}MB arrayBuffers=${mb(after.arrayBuffers)}MB objects=${stats.objectCount} rssAfterGc=${mb(after.rss)}MB`)
 }
 
 async function main() {

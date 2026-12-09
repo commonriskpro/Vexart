@@ -55,6 +55,7 @@ export const TARGET_FFI_CLASS: Record<string, TargetFfiClass> = {
   vexart_composite_target_destroy: "destroy",
   // Drops pooled textures only; no live target is touched.
   vexart_composite_pool_clear: "none",
+  vexart_context_trim: "none",
   vexart_composite_target_begin_layer: "hashed",
   vexart_composite_target_end_layer: "hashed",
   vexart_composite_target_set_scissor: "hashed",

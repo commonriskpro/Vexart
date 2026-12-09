@@ -29,6 +29,7 @@ import {
 } from "./gpu-layer-strategy"
 import {
   vexartCompositeReadbackRgba,
+  vexartContextTrim,
 } from "./gpu-composite-ops"
 import {
   createKittyShmPresentation,
@@ -395,6 +396,10 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
       return compositor.drainProfile()
     },
     instanceImageHandles: targetManager.instanceImageHandles,
+    trim() {
+      const vctx = gpuContext.rawHandle
+      if (vctx) vexartContextTrim(vctx)
+    },
     destroy() {
       compositor.destroy()
       if (gpuContext.rawHandle !== null) {
