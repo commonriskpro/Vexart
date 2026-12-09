@@ -31,6 +31,12 @@ fn contained() -> bool {
     CONTAINED.with(Cell::get)
 }
 
+/// Inside a tmux pane: `TMUX` set and a `screen`/`tmux` TERM (a terminal started from a pane
+/// inherits `TMUX` but restores its own TERM). `env` looks a variable up (empty counts as unset).
+pub fn in_tmux(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env("TMUX").is_some() && env("TERM").is_some_and(|t| t.starts_with("screen") || t.starts_with("tmux"))
+}
+
 /// Terminal size: character cells and pixels (pixels are 0 when the terminal does not report them).
 #[derive(Debug, Clone, Copy)]
 pub struct TermSize {

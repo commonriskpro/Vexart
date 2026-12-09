@@ -82,7 +82,7 @@ pub fn detect(env: Env) -> TerminalKind {
 /// Inside a tmux pane: `TMUX` set and a `screen`/`tmux` TERM (a terminal started from a pane
 /// inherits `TMUX` but restores its own TERM).
 pub fn in_tmux(env: Env) -> bool {
-    has(env, "TMUX") && env("TERM").is_some_and(|t| t.starts_with("screen") || t.starts_with("tmux"))
+    crate::term::in_tmux(env)
 }
 
 /// The terminal behind tmux, from the variables the outer emulator exports and tmux inherits.

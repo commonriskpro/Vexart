@@ -128,7 +128,10 @@ removals, restyles, stacking order, portals, scroll, transforms, filters and bac
 covered because the old and new footprints are both in the tiles; a backdrop filter folds a digest of
 the tiles under it into its own hash, and a surface (transform, rounded clip, group opacity) is one
 footprint, its composited quad. Default frames are unchanged (the field is `None`). The terminal must
-answer the capability probe first (`force` skips it); until then, and in tmux, frames stay whole.
+answer the capability probe first (`force` skips it); until then frames stay whole. Inside tmux partial
+emission is never armed, `force` included (`AppConfig::full_frames_only`, set by `AppConfig::from_env` and by
+`build_app` from the same tmux test the TypeScript compositor uses for `fullFramesOnly`): frames always go out
+whole there.
 
 `tests/partial_emit.rs` runs the dashboard scenes, `interactive`, `showcase` and an effects stress scene
 (shadow, glow, rotation, filter, group opacity, rounded scroll clip, canvas, z-order flips, hidden nodes,

@@ -61,6 +61,43 @@ fn test_transport_follows_the_capabilities() {
     assert_eq!(infer_caps(&env).transmission, Transmission::Shm);
 }
 
+/// Partial emission requested by the options (the `force`-like case: no probe wait either) is
+/// ignored inside tmux, as the TypeScript compositor's `fullFramesOnly` does; elsewhere it is on.
+#[test]
+fn test_partial_emission_stays_off_inside_tmux() {
+    let mut opts = AppOptions::new("p");
+    opts.partial_emission = Some(true);
+    let build = |pairs: &'static [(&'static str, &'static str)]| {
+        let env = move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned());
+        build_app(&opts, infer_caps(&env), (64, 64), Presentation::Discard, Gpu::Lazy, |_| boxed()).expect("app")
+    };
+    let tmux = build(&[("TMUX", "/tmp/t,1,0"), ("TERM", "tmux-256color"), ("GHOSTTY_RESOURCES_DIR", "/x")]);
+    assert!(!tmux.partial_emission(), "tmux frames stay whole");
+    // TMUX inherited by a terminal started from a pane (TERM restored): not tmux.
+    let plain = build(&[("TMUX", "/tmp/t,1,0"), ("TERM", "xterm-256color"), ("GHOSTTY_RESOURCES_DIR", "/x")]);
+    assert!(plain.partial_emission());
+    assert!(build(&[("GHOSTTY_RESOURCES_DIR", "/x")]).partial_emission());
+}
+
+#[test]
+fn test_full_frames_only_overrides_a_forced_partial_emission() {
+    use vexart_core::PartialEmit;
+    let on = |full_frames_only| {
+        let config = vexart_rs::AppConfig {
+            width: 64,
+            height: 64,
+            presentation: Presentation::Discard,
+            gpu: Gpu::Lazy,
+            partial_emit: Some(PartialEmit { probe: false, ..PartialEmit::default() }),
+            full_frames_only,
+            ..vexart_rs::AppConfig::default()
+        };
+        vexart_rs::App::new(config, boxed).expect("app").partial_emission()
+    };
+    assert!(on(false));
+    assert!(!on(true), "`force` does not reach past the gate");
+}
+
 #[test]
 fn test_class_parses_once_and_resolves_the_scales() {
     clear_cache();

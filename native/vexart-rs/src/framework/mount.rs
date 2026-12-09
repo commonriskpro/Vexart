@@ -247,7 +247,7 @@ pub fn build_app(
         Some(false) => None,
         None => vexart_core::PartialEmit::from_env(),
     };
-    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, partial_emit, ..AppConfig::default() };
+    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, partial_emit, full_frames_only: caps.tmux, ..AppConfig::default() };
     let theme = options.theme;
     let quit: Rc<Vec<String>> = Rc::new(options.quit.clone());
     let app = App::new(cfg, move || {

@@ -88,6 +88,11 @@ pub struct AppConfig {
     /// as before. The terminal must confirm support first (see [`PartialEmit`]), and until it
     /// does, frames stay whole. [`AppConfig::from_env`] reads `VEXART_PARTIAL_EMIT`.
     pub partial_emit: Option<PartialEmit>,
+    /// Present every frame whole, whatever `partial_emit` says (the TypeScript compositor's
+    /// `fullFramesOnly`): inside tmux the frame goes out through the placeholder path and no
+    /// image the terminal holds is patched in place. [`AppConfig::from_env`] sets it from the
+    /// environment; the framework sets it from the terminal capabilities. `false` by default.
+    pub full_frames_only: bool,
 }
 
 impl AppConfig {
@@ -96,7 +101,8 @@ impl AppConfig {
     /// read the way the TypeScript engine's native shim reads it. `AppConfig::default()` never
     /// reads the environment.
     pub fn from_env() -> Self {
-        Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
+        let full_frames_only = crate::term::in_tmux(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+        Self { partial_emit: PartialEmit::from_env(), full_frames_only, ..Self::default() }
     }
 }
 
@@ -114,6 +120,7 @@ impl Default for AppConfig {
             wheel_step: 16.0,
             scroll_speed: None,
             partial_emit: None,
+            full_frames_only: false,
         }
     }
 }
@@ -204,14 +211,17 @@ impl App {
             Presentation::Discard => Output::Discard,
             Presentation::Writer(w) => Output::Writer(w),
         };
+        // The last word on the mode, after the environment, the options and `force`: a terminal
+        // that cannot take patches never arms them.
+        let partial_emit = config.partial_emit.filter(|_| !config.full_frames_only);
         let core = Context::new(ContextConfig {
             budget_bytes: config.budget_bytes,
             transport: config.transport,
             output,
             gpu: config.gpu,
-            partial_emit: config.partial_emit,
+            partial_emit,
         })?;
-        let partial = config.partial_emit.is_some();
+        let partial = partial_emit.is_some();
         let mut scratch = PaintScratch::default();
         scratch.set_tracking(partial);
         let mut tree = Tree::new();
@@ -934,6 +944,12 @@ impl App {
         let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
         self.core.readback_rgba(target, &mut pixels)?;
         Ok(pixels)
+    }
+
+    /// Partial emission is on: frames are recomposed and sent by damage (see
+    /// [`AppConfig::partial_emit`]), not whole.
+    pub fn partial_emission(&self) -> bool {
+        self.partial
     }
 
     /// The draw plan built by the last frame (segments and text items).
