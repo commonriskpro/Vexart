@@ -5,8 +5,10 @@ frontend (`vexart-core`: WGPU painting, Kitty graphics output), but the scene gr
 layout and components are Rust: [sycamore-reactive](https://crates.io/crates/sycamore-reactive)
 signals, [taffy](https://crates.io/crates/taffy) flex and grid layout, no JavaScript runtime.
 
-**Status: experimental prototype.** It runs the examples below and passes its test suite, but
-the API is not stable and it is not published. See [PARITY.md](PARITY.md) for the exact surface
+**Status: experimental, feature-complete against the TypeScript surface it targets.** It runs the
+examples below and passes its test suite, but the API is not yet reviewed for stability and the
+crate is not published (`publish = false`; it needs `vexart-core` published first and a licence
+decision for crates.io, see `docs/decisions/DEC-016-pure-rust-frontend.md`). See [PARITY.md](PARITY.md) for the exact surface
 against the TypeScript packages.
 
 ## Hello world
@@ -51,7 +53,9 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
 ## Examples
 
 `cargo run --release -p vexart-rs --example <name>`: `counter`, `hello`, `dashboard`,
-`interactive`, `gallery`, `showcase` (six Void tabs), `app` (router app), `memprobe`.
+`interactive`, `gallery`, `showcase` (six Void tabs), `app` (router app), `memprobe`, `bench`
+(shm/direct x whole/partial against a stand-in Kitty terminal: producer p50/p95, bytes per frame,
+allocations, footprint; `--features count-alloc` for allocation counts).
 `showcase` and `app` take `--script DIR` to render PNGs headlessly.
 
 ## Features
@@ -62,6 +66,9 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
 | `markdown` | markdown parser for the markdown component | via `styled` |
 | `styled` | Void theme and styled components | yes |
 | `framework` | router, mount, class mapper | yes |
+| `image-formats` | WebP (animated too), BMP and ICO decoding (PNG, JPEG and animated GIF are always on) | yes |
+| `image-webp`, `image-bmp`, `image-ico` | one format each | via `image-formats` |
+| `image-tiff` | TIFF decoding | off |
 | `gpu-tests` | tests that need a GPU | off |
 | `count-alloc` | counting allocator and per-frame allocation counters | off |
 
@@ -291,6 +298,14 @@ hover state box are allocated per node); parsed for the first time 868 ns and 9 
 
 ## Known gaps against the TypeScript frontend
 
-Plugins, `keepAlive` routes, tmux placeholder transport, hot reload, `TextareaHandle`,
-multi-node and wrapped-line text selection, more than one `App` per thread. Full list with reasons: [PARITY.md](PARITY.md). Relation to the
+Plugin slots, file-system routes and JSX/Solid-specific exports are dropped on purpose. Not done:
+AVIF images (native dav1d decoder), the tmux placeholder transport, hot reload, a CSS-like
+declarative `transition` prop, more than one `App` per thread (thread-local hook state). Binary
+size of the image features and the reasons are in [PARITY.md](PARITY.md). Relation to the
 TypeScript frontend: [docs/RUST-FRONTEND.md](../../docs/RUST-FRONTEND.md).
+
+### Image format cost
+
+Release build of a small app (fat LTO, stripped, no default features): 3.47 MB with only PNG, JPEG
+and GIF; `image-bmp` +33 KB, `image-ico` +33 KB, `image-webp` +165 KB, `image-tiff` +281 KB; all four
++480 KB (3.95 MB).

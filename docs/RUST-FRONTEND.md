@@ -1,6 +1,6 @@
 # Rust frontend (`vexart-rs`)
 
-`native/vexart-rs` is an experimental second frontend for the Vexart engine. The engine
+`native/vexart-rs` is a second frontend (status EXPERIMENTAL in DEC-016, feature-complete against the TypeScript API it targets: see PARITY.md) for the Vexart engine. The engine
 (`native/vexart-core`: WGPU paint pipelines, compositing, Kitty encoding, SHM/direct transport)
 is shared and unchanged by it; what differs is the layer above:
 
@@ -22,3 +22,10 @@ TypeScript frontend stays supported for now. Partial (dirty-region) emission is 
 frontends, probe-gated and never in tmux; `VEXART_PARTIAL_EMIT=0` turns it off. The frontend sends only the
 changed rectangles while at most half of the screen changed and paints whole frames at the cost of the
 whole-frame mode otherwise.
+
+Tooling: `cargo run --release -p vexart-rs --features count-alloc --example bench` measures the
+presentation path (shm and direct, whole and partial) against a stand-in Kitty terminal, with no TTY.
+`tests/scene_parity.rs` owns its references: Rust snapshots in `native/vexart-rs/tests/snapshots`
+(`VEXART_BLESS=1` regenerates, a failing scene writes a diff image under `target/tmp`); the TypeScript
+goldens are an optional cross-check that skips when absent. The Rust crates depend on nothing under
+`packages/`, `scripts/` or the TypeScript `examples/`.

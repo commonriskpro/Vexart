@@ -10,6 +10,11 @@ Status: **done** (same behaviour), **partial** (works, a stated part is missing 
 differently), **missing** (not implemented; reason given), **n/a** (a JavaScript/Solid concept
 with no Rust meaning; what replaces it is named).
 
+Count of table rows (a row can cover several exports, e.g. the nine typography components):
+headless 55 (52 done, 1 partial, 2 n/a), styled 48 (47 done, 1 n/a), engine 59 (50 done, 2 partial,
+7 n/a), app 25 (13 done, 1 partial, 11 n/a). Nothing is marked missing: what is not carried over is
+either n/a or listed under "Dropped on purpose" and "Open work".
+
 Compound TypeScript components (`SelectTrigger`/`SelectContent`/`SelectItem`, `Dialog*`,
 `DropdownMenu*`) are one function here that takes the parts as arguments or closures: the Rust
 API is one call, not a tree of JSX parts.
@@ -29,7 +34,7 @@ API is one call, not a tree of JSX parts.
 | SelectItem | folded into `select` (`OptionCtx`) | done |
 | Slider | `headless::inputs::slider` | done |
 | Switch | `headless::inputs::switch` | done |
-| Textarea | `headless::inputs::editor` (multiline) | partial: custom key bindings are done (`Textarea::key_bindings`, `editor::KeyBinding`); no `TextareaHandle` (`visualCursor`, imperative edits) |
+| Textarea | `headless::inputs::editor` (multiline) | done: custom key bindings (`Textarea::key_bindings`), imperative control through `EditorHandle` (`Textarea::handle`; text, caret, selection, focus; `visualCursor` is `cursor_row_col`) |
 | createTextEditor | `headless::editor::Doc` + `editor` | done |
 | previousCodePointOffset | `headless::editor::previous_code_point_offset` | done |
 | nextCodePointOffset | `headless::editor::next_code_point_offset` | done |
@@ -64,7 +69,7 @@ API is one call, not a tree of JSX parts.
 | useDropdownMenuContext | `MenuCtx` passed to the render closure | done |
 | createToaster | `headless::overlays::Toaster` | done |
 | Tooltip | `headless::overlays::tooltip` (hover intent) | done |
-| Popover | `headless::overlays::popover` | done |
+| Popover | `headless::overlays::popover` / `popover_with` | done: Escape closes the top overlay, optional focus trap (`Popover::trap_focus`), outside-click and Escape policies, focus returns to the trigger |
 | Diff | `headless::diff::diff_view` | done |
 | parseDiff | `headless::diff::parse_diff` | done |
 | createDiff | `headless::diff::parse_diff` + `diff_stats` | done |
@@ -142,12 +147,12 @@ API is one call, not a tree of JSX parts.
 | pushFocusScope | `hooks::FocusHandle::scope` + `release_focus_scope` | done |
 | useFocus | `hooks::use_focus` | done |
 | useDrag | `El::on_drag` + `Event::capture_pointer` | done |
-| useHover | `El::on_enter` / `on_leave` (`headless::Ix`) | done |
-| useInteractionLayer | none | missing: bindings of a "layer" of interaction state to one node set; no component in this crate needs it, nothing to port against |
+| useHover | `El::on_enter` / `on_leave` (`headless::Ix`), plus `on_mouse_move` / `on_mouse_over` / `on_mouse_out` | done |
+| useInteractionLayer | none | n/a: it hints the TypeScript compositor which node to promote to a layer while dragging; the Rust frontend decides retained surfaces itself (`opacity`, transforms, clips), so there is nothing to bind |
 | setPointerCapture | `Event::capture_pointer` | done |
 | releasePointerCapture | `Event::release_pointer` (from a `Drag` handler), else released on mouse up | done |
 | onPostScroll | `scroll::ScrollHandle::{x, y, max_x, max_y}` signals (published after every update, so an effect on them runs after the scroll was applied) | done |
-| getSelection | `hooks::selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
+| getSelection | `hooks::selection` | done (painted highlight; `El::selectable` drag-selects across text nodes and wrapped lines and copies through OSC 52) |
 | getSelectedText | `App::selected_text` | done |
 | setSelection | `hooks::set_selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
 | clearSelection | `hooks::clear_selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
@@ -179,7 +184,7 @@ API is one call, not a tree of JSX parts.
 | unregisterFont | `fonts::unregister_font` | done |
 | createParticleSystem | `particles::ParticleSystem` (seeded, so runs are reproducible) | done |
 | ExtmarkManager | `extmarks::ExtmarkManager` | done |
-| ErrorBoundary | none | missing: Rust has no exceptions; a failing builder panics (the terminal is restored by the panic hook) |
+| ErrorBoundary | `error::error_boundary` (`Result`-returning builder, fallback with retry; failures of handlers, effects, timers, tasks and updates reach the nearest boundary) | done: panics are contained only where the profile unwinds (the workspace release profile has `panic = "abort"`; see `error::CAN_CONTAIN_PANICS`) |
 | For | `each` | done |
 | Index | `each` (keyed by index) | done |
 | Match | `show` / Rust `match` | n/a |
@@ -221,19 +226,54 @@ API is one call, not a tree of JSX parts.
 | mountApp | `framework::build_app` + `runtime::run` | done |
 | runCli | none | n/a: Cargo is the CLI; see `examples/template_app` |
 
-Route features of the TS router not carried over: `keepAlive` caching of a left route (a
-left route is always disposed here; keep state in signals owned by an ancestor), per-route
-`loading` and `error` components (Rust views cannot throw; use `use_query` for loading state).
-Added over the TS router: redirects and guards.
+Route features: `keepAlive` (`Route::keep_alive`), per-route `loading` and `error` views and an
+async `loader` (`Route::load`, `Route::loading`, `Route::error`, with retry) are done. Added over the
+TS router: redirects and guards.
+
+## Not in the TypeScript API, added here
+
+`on_mouse_move/over/out`, `white_space` / `word_break` text control (including break-all),
+`El::border_between`, `El::scroll_speed`, animated GIF and WebP, WebP/BMP/ICO/TIFF through cargo
+features (`image-formats`, `image-tiff`), `EditorHandle`, `error_boundary`, the overlay stack
+(`overlay` module), the `bench` example with a stand-in Kitty terminal.
+
+## Type-only exports
+
+Not counted one by one above. Each maps to the Rust type of its role: `*Props` types are the
+builder methods of the element or component, `*RenderContext` / `*Context` types are the `*Ctx`
+structs handed to render closures, `InputSubscriber`, `KeyboardState`, `MouseState`, `DragState`,
+`HoverState`, `QueryResult`, `MutationResult`, `TextSelection`, `FocusEvent` / `KeyEvent` /
+`MouseEvent` / `PasteEvent` / `ResizeEvent` are the structs and enums of `events`, `hooks`, `data`.
+Types that describe JSX typing (`JSX.IntrinsicElements`, `Component`, `ParentProps`, `Accessor` and
+the like) have no Rust counterpart: functions returning `El` replace them.
+
+## Dropped on purpose (Rust-first; not needed)
+
+* Plugin slots (`@vexart/app` extension points): Rust apps compose by calling functions.
+* File-system route discovery (`discoverAppRoutes`, `routeFilePathToRoutePath`, the manifest
+  writer): routes are Rust values.
+* JSX- and Solid-specific exports (`createComponent`, `createContext`, `Match`, `Switch`,
+  `RouterProvider`, `Page`, the theme-token resolver hooks): the language already provides them.
+* `useInteractionLayer` (see its row).
+* Cross-pixel parity with the TypeScript render is not a goal (DEC-016): `scene_parity` owns Rust
+  snapshots; the TypeScript goldens remain an optional cross-check.
 
 ## Open work
 
-* `TextareaHandle` (`visualCursor`, imperative edits) and `useInteractionLayer` (nothing in this
-  crate needs a layer of interaction state).
-* Selection is single text node, single line: dragging selects characters of one `selectable`
-  text node, not across nodes or wrapped lines.
+* AVIF images: the decoder is the native dav1d, a heavy native dependency; not offered.
 * Remaining layout and paint differences against the TypeScript render are listed with the scene
   table in the README (overflowing rows shrink text differently: Flexily shrinks to zero, taffy to
   min-content).
 * A layout tree owned by this crate (taffy's traits on `Tree`): evaluated and not done, see the README's "Layout tree ownership" (rounding was made incremental instead).
-* One `App` per thread: the hooks and the theme are thread-local signals tied to the first app.
+* One `App` per process thread: the hooks, overlay stack, timers and theme are thread-local
+  state (about twenty cells in `hooks`, `overlay`, `timers`, `tasks`, `reactive`, `host`, `fonts`,
+  `error`). A second `App` on a thread hits the first one's disposed global signals. Lifting this
+  means moving that state into a context object swapped in on every `App` entry point; the cost
+  on the hot path would be small, but the change touches every module and the free-function
+  component API (which has no `App` to reach), so it is not done. Use one process per `App`
+  (the `bench` example does).
+* tmux placeholder transport (unicode placeholders) for the Rust frontend: the engine has the
+  placeholder encoder (`vexart-core` `kitty/placeholder*.rs`), so the work is wiring `AppConfig`
+  and the cell grid/diacritics layout into `present`; not done.
+* Declarative per-element transitions: `anim::create_transition` / `create_spring` drive signals,
+  which covers the use; a CSS-like `transition` prop is not added.
