@@ -130,3 +130,23 @@ fn test_scrolled_list_shows_the_scrolled_rows() {
     assert_eq!(pixel(&after, w, 50, 5)[0], 0x30, "rows 0 and 1 scrolled out");
     assert_eq!(pixel(&after, w, 50, 95)[0], 0x70);
 }
+
+#[test]
+fn test_border_between_draws_a_line_between_children_only() {
+    let (w, h) = (100usize, 100usize);
+    let mut app = app_gpu(w as u32, h as u32, || {
+        boxed()
+            .column()
+            .width(px(100.0))
+            .height(px(100.0))
+            .gap(4.0)
+            .border_between(vexart_rs::Border { width: 2.0, color: rgba(0x00ff00ff) })
+            .children((boxed().height(20.0).stretch(), boxed().height(20.0).stretch(), boxed().height(20.0).stretch()))
+    });
+    let buf = app.render_rgba().expect("frame");
+    let green = |p: [u8; 4]| p[1] > 0xc0 && p[0] < 0x40 && p[2] < 0x40;
+    // Children at y 0..20, 24..44, 48..68; the lines sit in the 4 px gaps, centred: 21..23 and 45..47.
+    assert!(count(&buf, w, 0, 21, w, 23, green) == 2 * w, "line in the first gap");
+    assert!(count(&buf, w, 0, 45, w, 47, green) == 2 * w, "line in the second gap");
+    assert_eq!(count(&buf, w, 0, 0, w, h, green), 4 * w, "no line before the first or after the last child");
+}

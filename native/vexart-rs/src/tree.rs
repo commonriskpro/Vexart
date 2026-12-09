@@ -121,6 +121,18 @@ pub enum Change {
     Scrollbar(Color),
     /// Scroll offset `[x, y]` of a scroll container (paint only; clamped when painted).
     Scroll([f32; 2]),
+    /// Divider drawn between the children of a box (width 0 removes it); paint only.
+    BorderBetween(crate::style::Border),
+}
+
+/// Rarely used per-node settings, kept in a table of the tree (`Tree::aux`) so a node that uses
+/// none of them pays nothing: the table is empty until an element sets one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Aux {
+    /// Divider drawn between the children (`El::border_between`).
+    pub divider: Option<crate::style::Border>,
+    /// Wheel lines per tick of a scroll container (`El::scroll_speed`).
+    pub scroll_speed: Option<f32>,
 }
 
 impl Change {
@@ -432,6 +444,8 @@ pub struct Tree {
     /// `on_mouse_move` / `on_mouse_over` / `on_mouse_out` handlers: empty (and free) until an
     /// element registers one.
     pub(crate) motion: std::collections::HashMap<NodeId, Box<crate::events::MotionHandlers>>,
+    /// Dividers and per-container scroll speeds (see [`Aux`]).
+    pub(crate) aux: std::collections::HashMap<NodeId, Aux>,
 }
 
 impl Default for Tree {
@@ -472,6 +486,7 @@ impl Tree {
             overlay: NONE,
             portals: Vec::new(),
             motion: std::collections::HashMap::new(),
+            aux: std::collections::HashMap::new(),
         }
     }
 
@@ -853,6 +868,9 @@ impl Tree {
             if !self.motion.is_empty() {
                 self.motion.remove(&NodeId { idx, gen: node.gen });
             }
+            if !self.aux.is_empty() {
+                self.aux.remove(&NodeId { idx, gen: node.gen });
+            }
             stack.append(&mut node.children);
             node.alive = false;
             node.gen = node.gen.wrapping_add(1);
@@ -942,6 +960,18 @@ impl Tree {
         if !self.live(id) {
             return false;
         }
+        if let Change::BorderBetween(v) = change {
+            let aux = self.aux.entry(id).or_default();
+            let next = (v.width > 0.0).then_some(v);
+            let changed = std::mem::replace(&mut aux.divider, next) != next;
+            if *aux == Aux::default() {
+                self.aux.remove(&id);
+            }
+            if changed {
+                self.mark(id.idx, DIRTY_PAINT);
+            }
+            return changed;
+        }
         let affects_layout = change.affects_layout();
         let is_box_change = matches!(change, Change::Hidden(_) | Change::Position(_) | Change::Width(_) | Change::Height(_) | Change::AlignSelf(_));
         let is_dir_change = matches!(change, Change::Direction(_));
@@ -1026,6 +1056,7 @@ impl Tree {
                 changed
             }
             Change::Scrollbar(v) => replace(&mut node.style.scrollbar, v),
+            Change::BorderBetween(_) => unreachable!("handled before the node is borrowed"),
             Change::TextColor(v) => replace(&mut node.tstyle.color, v),
             Change::TextAlign(v) => replace(&mut node.tstyle.align, v),
             Change::TextSize(v) => {

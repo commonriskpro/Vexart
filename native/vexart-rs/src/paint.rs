@@ -577,6 +577,11 @@ impl PaintScratch {
             self.image(node, x, y, w, h);
         }
         self.paint_content(tree, idx, node, x, y, w, h);
+        if !tree.aux.is_empty() {
+            if let Some(d) = tree.aux.get(&tree.id_of(idx)).and_then(|a| a.divider) {
+                self.dividers(tree, idx, node, [x, y, w, h], d);
+            }
+        }
         if let Some(ring) = node.ring() {
             let g = ring.offset + ring.width;
             let radii = clamp_radii(style.radius, w, h).map(|r| if r > 0.0 { r + g } else { 0.0 });
@@ -584,6 +589,41 @@ impl PaintScratch {
         }
         if let Some(e) = effect {
             self.end_effect_surface(e, outer_clip);
+        }
+    }
+
+    /// The divider lines between the children of a box (`El::border_between`).
+    fn dividers(&mut self, tree: &Tree, idx: u32, node: &Node, rect: [f32; 4], d: Border) {
+        let [x, y, w, h] = rect;
+        let column = node.style.dir == Dir::Column;
+        let s = tree.scroll_eff(idx);
+        let gap = node.style.gap;
+        let color = scale_alpha(d.color, self.alpha);
+        if !color.is_visible() {
+            return;
+        }
+        let mut first = true;
+        for &c in &node.children {
+            let child = &tree.nodes[c as usize];
+            if child.style.hidden || child.style.abs.is_some() {
+                continue;
+            }
+            if std::mem::take(&mut first) {
+                continue;
+            }
+            let l = tree.lay(c);
+            // The line's start along the main axis: centred in the gap, else over the child's edge.
+            let lead = |pos: f32| if gap >= d.width { pos - (gap + d.width) / 2.0 } else { pos };
+            let line = if column {
+                [x, lead(y + l[1] - s[1]), w, d.width]
+            } else {
+                [lead(x + l[0] - s[0]), y, d.width, h]
+            };
+            // Only what is inside the box shows (a scrolled child can be far outside it).
+            let (x0, y0, x1, y1) = (line[0].max(x), line[1].max(y), (line[0] + line[2]).min(x + w), (line[1] + line[3]).min(y + h));
+            if x1 > x0 && y1 > y0 {
+                self.shape(x0, y0, x1 - x0, y1 - y0, 0.0, color);
+            }
         }
     }
 

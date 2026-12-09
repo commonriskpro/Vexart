@@ -525,14 +525,20 @@ pub struct Input {
     disabled: Flag,
     width: Dim,
     on_submit: Option<Rc<dyn Fn(String)>>,
+    handle: Option<h::EditorHandle>,
 }
 
 /// A single-line text input bound to `value`.
 pub fn input(value: impl Into<Model<String>>) -> Input {
-    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), on_submit: None }
+    Input { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), on_submit: None, handle: None }
 }
 
 impl Input {
+    /// Programmatic access to the input (see [`h::EditorHandle`]).
+    pub fn handle(mut self, handle: &h::EditorHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
+    }
     /// Text shown while the field is empty.
     pub fn placeholder(mut self, p: &str) -> Self {
         self.placeholder = p.to_owned();
@@ -561,11 +567,12 @@ impl Input {
 
     /// Builds the element tree.
     pub fn build(self) -> El {
-        let Input { value, placeholder, disabled, width, on_submit } = self;
+        let Input { value, placeholder, disabled, width, on_submit, handle } = self;
         let mut o = EditorOpts::new(value, editor_theme(font::SM));
         o.placeholder = placeholder;
         o.disabled = disabled;
         o.on_submit = on_submit;
+        o.handle = handle;
         // 12 * 1.2 rounded up = 15, plus 2 * 8 padding and the border.
         h::editor(o, move |ctx, content| {
             let (focus, dis) = (ctx.ix.focus, ctx.disabled.clone());
@@ -592,11 +599,12 @@ pub struct Textarea {
     height: Dim,
     on_submit: Option<Rc<dyn Fn(String)>>,
     key_bindings: Vec<crate::headless::editor::KeyBinding>,
+    handle: Option<h::EditorHandle>,
 }
 
 /// A multi-line text input bound to `value`.
 pub fn textarea(value: impl Into<Model<String>>) -> Textarea {
-    Textarea { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), height: px(120.0), on_submit: None, key_bindings: Vec::new() }
+    Textarea { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), height: px(120.0), on_submit: None, key_bindings: Vec::new(), handle: None }
 }
 
 impl Textarea {
@@ -631,10 +639,15 @@ impl Textarea {
         self.value = self.value.on_change(f);
         self
     }
+    /// Programmatic access to the textarea (`TextareaHandle`).
+    pub fn handle(mut self, handle: &h::EditorHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
+    }
 
     /// Builds the element tree.
     pub fn build(self) -> El {
-        let Textarea { value, placeholder, disabled, width, height, on_submit, key_bindings } = self;
+        let Textarea { value, placeholder, disabled, width, height, on_submit, key_bindings, handle } = self;
         // The TypeScript textarea draws 14 px text on 17 px lines whatever the theme says.
         let mut o = EditorOpts::new(value, editor_theme(14.0));
         o.placeholder = placeholder;
@@ -642,6 +655,7 @@ impl Textarea {
         o.multiline = true;
         o.on_submit = on_submit;
         o.key_bindings = key_bindings;
+        o.handle = handle;
         h::editor(o, move |ctx, content| {
             let (focus, dis) = (ctx.ix.focus, ctx.disabled.clone());
             let ts = theme::theme();

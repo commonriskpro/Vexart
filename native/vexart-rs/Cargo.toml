@@ -194,3 +194,7 @@ required-features = ["framework"]
 [[test]]
 name = "image_formats"
 path = "tests/image_formats.rs"
+
+[[test]]
+name = "editor_handle"
+path = "tests/editor_handle.rs"

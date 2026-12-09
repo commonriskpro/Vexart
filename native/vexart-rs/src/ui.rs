@@ -72,6 +72,7 @@ pub struct El {
     pub(crate) image: Option<ImageData>,
     pub(crate) portal: Option<PortalSpec>,
     pub(crate) motion: Option<Box<crate::events::MotionHandlers>>,
+    pub(crate) aux: Option<crate::tree::Aux>,
 }
 
 impl El {
@@ -94,6 +95,7 @@ pub fn boxed() -> El {
         image: None,
         portal: None,
         motion: None,
+        aux: None,
     }
 }
 
@@ -563,6 +565,30 @@ impl El {
         self.prop(v, |e, v| e.style.scrollbar = v, Change::Scrollbar)
     }
 
+    /// A divider line of `width` px and colour `color` between each pair of adjacent children:
+    /// horizontal in a column, vertical in a row, across the whole box. It is painted, not laid
+    /// out: it takes no space, sits in the middle of the `gap` when the gap is at least as wide
+    /// as the line and otherwise over the leading edge of the later child. `width` 0 removes it.
+    pub fn border_between(self, v: impl IntoReactive<crate::style::Border>) -> Self {
+        self.prop(
+            v,
+            |e, v| {
+                let aux = e.aux.get_or_insert_with(Default::default);
+                aux.divider = (v.width > 0.0).then_some(v);
+            },
+            Change::BorderBetween,
+        )
+    }
+
+    /// Lines the wheel scrolls this container per tick (default 1; a line is one terminal row,
+    /// `App::set_cell_size`). Larger scrolls faster, `0.5` half a line. Only the container the
+    /// wheel scrolls is affected, so a nested scroll view keeps its own speed. The app-wide cap
+    /// (`AppConfig::scroll_speed`) still applies on top.
+    pub fn scroll_speed(mut self, lines: f32) -> Self {
+        self.aux.get_or_insert_with(Default::default).scroll_speed = (lines != 1.0).then_some(lines.max(0.0));
+        self
+    }
+
     /// Can take keyboard focus (Tab order is tree order).
     pub fn focusable(mut self) -> Self {
         self.ext().focusable = true;
@@ -960,6 +986,9 @@ impl Tree {
         }
         if let Some(motion) = el.motion {
             self.motion.insert(id, motion);
+        }
+        if let Some(aux) = el.aux {
+            self.aux.insert(id, aux);
         }
         for bind in el.binds {
             bind(id);
