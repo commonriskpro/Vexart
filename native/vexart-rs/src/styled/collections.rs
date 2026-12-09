@@ -142,7 +142,7 @@ impl Table {
             move |cells, ctx| {
                 let sel = ctx.selected.clone();
                 let odd = ctx.index % 2 == 1;
-                boxed().row().border_bottom(1.0, TRANSPARENT).border({
+                boxed().row().width(grow()).border_bottom(1.0, TRANSPARENT).border({
                     move || Border { width: 1.0, color: ts.get().border }
                 }).bg(move || {
                     let t = ts.get();

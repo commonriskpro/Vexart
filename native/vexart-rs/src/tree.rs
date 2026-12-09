@@ -582,6 +582,13 @@ impl Tree {
         let (pt, ct) = (self.nodes[parent.idx as usize].taffy, self.nodes[child.idx as usize].taffy);
         self.taffy.insert_child_at_index(pt, at, ct).expect("taffy insert");
         self.resync_align(child.idx);
+        {
+            // A parent that sizes itself to its content fills its own parent when a child grows.
+            let cs = &self.nodes[child.idx as usize].style;
+            if (cs.width == Dim::Grow || cs.height == Dim::Grow) && self.nodes[parent.idx as usize].parent != NONE {
+                self.resync_align(parent.idx);
+            }
+        }
         let (hidden, abs, z) = {
             let cs = &self.nodes[child.idx as usize].style;
             (cs.hidden, cs.abs.is_some(), cs.z)
@@ -988,15 +995,35 @@ impl Tree {
         // out by the TypeScript engine as if it filled the parent's width: its children sit where
         // that fill would put them. Filling is the faithful reading of that.
         let spreads = node.style.justify != Justify::Start;
+        // ... and so does one whose own children grow along its main axis.
+        let grows = |dim: fn(&Style) -> Dim| node.children.iter().any(|&c| dim(&self.nodes[c as usize].style) == Dim::Grow);
+        let fills_by_child = boxed && node.kind == Kind::Box && grows(if node.style.dir == Dir::Row { |s| s.width } else { |s| s.height });
         let (cross, main) = match parent {
-            Dir::Column => (w == Dim::Grow || (boxed && w == Dim::Auto && (node.style.dir == Dir::Column || spreads)), h == Dim::Grow),
-            Dir::Row => (h == Dim::Grow || (boxed && h == Dim::Auto && node.style.dir == Dir::Column && spreads), w == Dim::Grow),
+            Dir::Column => (w == Dim::Grow || (boxed && w == Dim::Auto && (node.style.dir == Dir::Column || spreads || fills_by_child)), h == Dim::Grow),
+            Dir::Row => (h == Dim::Grow || (boxed && h == Dim::Auto && node.style.dir == Dir::Column && (spreads || fills_by_child)), w == Dim::Grow),
         };
         if cross && style.align_self.is_none() {
             style.align_self = Some(taffy::AlignSelf::STRETCH);
         }
         if main {
             style.flex_grow = style.flex_grow.max(1.0);
+            style.flex_shrink = style.flex_shrink.max(1.0);
+            // `grow` shares the free space like `flex: 1`: from a zero basis, so siblings that
+            // grow end up equal whatever their content.
+            if style.flex_basis == taffy::Dimension::auto() {
+                style.flex_basis = taffy::Dimension::length(0.0);
+            }
+        }
+        // Sized to its content across a column, a box never grows past its parent (the fit-content
+        // clamp of the TypeScript engine: the row of cards wraps its text instead of overflowing).
+        if parent == Dir::Column && w == Dim::Auto && !cross && node.style.abs.is_none() && style.max_size.width == taffy::LengthPercentageAuto::auto() {
+            style.max_size.width = taffy::LengthPercentageAuto::percent(1.0);
+        }
+        // A box that sizes itself to its content (no width / height on the parent's main axis)
+        // gives way when its siblings do not fit, down to its minimum content; one with a size of
+        // its own keeps it. This is what makes two cards in a row share the row.
+        let along = if parent == Dir::Row { w } else { h };
+        if node.kind == Kind::Box && along == Dim::Auto && node.style.shrink.is_none() && node.style.abs.is_none() {
             style.flex_shrink = style.flex_shrink.max(1.0);
         }
     }

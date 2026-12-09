@@ -259,7 +259,7 @@ pub fn table(
     let on_select = Rc::new(on_select);
     let mut out: Vec<El> = Vec::with_capacity(n + 1);
     let head: Vec<El> = columns.iter().map(|c| boxed().width(c.dim()).grow(if c.width.is_none() { 1.0 } else { 0.0 }).shrink(if c.width.is_none() { 1.0 } else { 0.0 }).child(render_header(c))).collect();
-    out.push(boxed().row().children(head));
+    out.push(boxed().row().width(grow()).children(head));
     for (r, row) in rows.iter().enumerate() {
         let sel = selected.reader();
         let ctx = RowCtx { selected: Rc::new(move || sel() == Some(r)), focused: Rc::new(move || focus.get()), index: r };
