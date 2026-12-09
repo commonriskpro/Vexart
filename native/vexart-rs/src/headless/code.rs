@@ -35,6 +35,16 @@ pub struct CodeTheme {
     pub padding: f32,
 }
 
+/// The headless defaults (`CODE_DEFAULTS`): transparent background, light text, no radius or
+/// padding. The TypeScript defaults are all `currentColor`; Rust has no text colour inheritance,
+/// so the foreground is a fixed light grey.
+impl Default for CodeTheme {
+    fn default() -> Self {
+        let fg = crate::headless::inputs::paint(vexart_core::Color::rgba(0xe4, 0xe4, 0xe7, 0xff));
+        CodeTheme { bg: crate::headless::inputs::paint(vexart_core::Color::TRANSPARENT), fg: fg.clone(), line_number_fg: fg, radius: 0.0, padding: 0.0 }
+    }
+}
+
 pub struct CodeOpts {
     pub language: Option<String>,
     pub highlighter: Option<Highlighter>,

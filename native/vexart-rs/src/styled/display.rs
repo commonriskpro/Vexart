@@ -135,6 +135,11 @@ pub fn card_footer(children: impl IntoChildren) -> El {
     boxed().row().align(Align::Center).gap(space::S2).padding_xy(space::S6, 0.0).children(children)
 }
 
+/// An action (button, icon) aligned to the top right of the card header (`VoidCardAction`).
+pub fn card_action(children: impl IntoChildren) -> El {
+    boxed().row().justify(Justify::End).align(Align::Start).children(children)
+}
+
 // ---- avatar ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

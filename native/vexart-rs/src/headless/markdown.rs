@@ -274,6 +274,34 @@ pub struct MarkdownTheme {
     pub del: Paint,
 }
 
+/// The headless defaults (`MD_DEFAULTS`): see [`CodeTheme`](super::code::CodeTheme)'s default
+/// for why `currentColor` becomes a fixed light grey.
+impl Default for MarkdownTheme {
+    fn default() -> Self {
+        use crate::headless::inputs::paint;
+        use vexart_core::Color;
+        let fg = paint(Color::rgba(0xe4, 0xe4, 0xe7, 0xff));
+        let clear = paint(Color::TRANSPARENT);
+        MarkdownTheme {
+            fg: fg.clone(),
+            muted: clear.clone(),
+            heading: fg.clone(),
+            link: fg.clone(),
+            bold: fg.clone(),
+            italic: fg.clone(),
+            code_fg: fg.clone(),
+            code_bg: clear.clone(),
+            code_block_bg: clear.clone(),
+            blockquote_border: fg.clone(),
+            list_bullet: fg.clone(),
+            table_bg: clear,
+            table_header: fg.clone(),
+            hr: fg.clone(),
+            del: fg,
+        }
+    }
+}
+
 struct Span {
     text: String,
     color: Paint,
