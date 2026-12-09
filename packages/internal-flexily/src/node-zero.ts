@@ -196,6 +196,13 @@ export class Node extends NodeStyle {
   _lastCalcW: number = NaN
   _lastCalcH: number = NaN
   _lastCalcDir: number = 0
+  /**
+   * `_calcGen` right after this node's own last top-level pass. A parent's pass
+   * that recomputes the node meanwhile (with the constraints the parent gives
+   * it) bumps `_calcGen`, so the recorded top-level result is no longer in the
+   * node and the top-level skip below must not apply.
+   */
+  _lastCalcGen: number = 0
 
   // ============================================================================
   // Static Factory
@@ -534,7 +541,8 @@ export class Node extends NodeStyle {
       !this._isDirty &&
       Object.is(this._lastCalcW, availableWidth) &&
       Object.is(this._lastCalcH, availableHeight) &&
-      this._lastCalcDir === direction
+      this._lastCalcDir === direction &&
+      this._lastCalcGen === this._calcGen
     ) {
       log.debug?.("layout skip (not dirty, constraints unchanged)")
       if (this._gridMode) {
@@ -564,6 +572,7 @@ export class Node extends NodeStyle {
 
     this._isDirty = false
     this._hasNewLayout = true
+    this._lastCalcGen = this._calcGen
     markSubtreeLayoutSeen(this)
 
     log.debug?.(
