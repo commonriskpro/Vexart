@@ -40,7 +40,7 @@ Partial emission (opt-in, `VEXART_PARTIAL_EMIT`; Rust frontend integrated 2026-1
 | dashboard (about 45 % of pixels change) | 4.10 -> 4.21 | 2.70 -> 3.07 | 8.54 -> 8.69 | 7.24 -> 7.59 |
 | text-heavy (one line of 40 changes) | 3.53 -> 1.56 | 2.47 -> 1.00 | 8.30 -> 1.85 | 7.25 -> 1.53 |
 
-Partial emission helps when little changes and costs 0.1 to 0.4 ms (and 5 to 20 MB on the Rust side) when most of the frame changes. It is not validated on a real terminal.
+Partial emission helps when little changes and costs 0.1 to 0.4 ms (and 11 to 22 MB of footprint, 1 to 6 MB of RSS, on the Rust side) when most of the frame changes. It is not validated on a real terminal.
 
 Later findings (2026-12-09): the TypeScript peak RSS includes a 45 to 50 MB transient from JavaScriptCore's DFG compiling Flexily's `layoutNode`, which the Rust frontend does not have (Rust peak RSS 44 to 46 MB). The Rust frontend idles at 30 to 32 MB and 0% CPU. Of a 1.65 ms producer frame, about 0.12 ms is frontend work and about 1.53 ms is readback plus Kitty encoding, shared by both frontends.
 

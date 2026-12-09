@@ -176,7 +176,7 @@ for the partial column (`dashboard-1080p-animated`, `text-heavy-40`):
 Rust RSS at the end of the run, whole -> partial: dashboard 32 -> 33 MB shm, 37 -> 38 direct; text-heavy
 33 -> 37 shm, 38 -> 44 direct. What this does and does not say: partial emission pays when little of the
 screen changes (1.8 to 4.7 times less end-to-end time on the small-change scenes, and 95 to 98 % fewer bytes on direct),
-costs 0.1 to 0.4 ms when most of it changes each frame (the dashboard), and costs 5 to 20 MB. The stand-in
+costs 0.1 to 0.4 ms when most of it changes each frame (the dashboard), and costs 11 to 22 MB of footprint (1 to 6 MB of RSS). The stand-in
 is not a terminal: no real terminal was measured, and the mode is NOT validated on a real terminal
 (`docs/packages/native-wgpu-boundary.md` has the commands to do so). One machine, one scene family, a
 shared machine.
