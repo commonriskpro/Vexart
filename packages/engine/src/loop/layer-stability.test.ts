@@ -434,7 +434,12 @@ afterEach(cleanGlobals)
 // other 132 frames, and the auto-layer set of every one of the 160 frames, are
 // byte-identical to the previous implementation (digest "6afcb79e" under the
 // legacy always-wake policy, reproducible with setLegacyPointerWake(true)).
-const EXPECTED_DIGEST = "c814bbf2"
+//
+// The scene's per-node damage rectangles are now the node's effect-expanded bounds
+// (loop/damage-bounds.ts) instead of its layout rectangle padded by a fixed 32 px, and the
+// recorded frames include those rectangles: the digest was re-recorded for that change alone
+// (with the old padding restored the previous digest "c814bbf2" is reproduced exactly).
+const EXPECTED_DIGEST = "5e222251"
 const EXPECTED_AUTO_FRAMES = 103
 
 describe("scripted scene: layer assignments and render commands", () => {

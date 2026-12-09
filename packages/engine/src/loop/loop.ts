@@ -1,4 +1,5 @@
 import { releaseSubtreeImages } from "../ffi/native-image-assets"
+import { nodeEffectBounds } from "./damage-bounds"
 /**
  * loop.ts — Render loop coordinator.
  *
@@ -312,9 +313,7 @@ export function createRenderLoop(term: Terminal, opts?: RenderLoopOptions): Rend
     if (scope.kind !== DIRTY_KIND.NODE_VISUAL || scope.nodeId === undefined) return false
     const node = nodeRefById.get(scope.nodeId)
     if (!node) return false
-    const rect = scope.rect ?? (node.layout.width > 0 && node.layout.height > 0
-      ? { x: node.layout.x - 32, y: node.layout.y - 32, width: node.layout.width + 64, height: node.layout.height + 64 }
-      : null)
+    const rect = scope.rect ?? (node.layout.width > 0 && node.layout.height > 0 ? nodeEffectBounds(node) : null)
     if (!rect) return false
     pendingNodeDamageRects.push({ nodeId: scope.nodeId, rect })
     return true

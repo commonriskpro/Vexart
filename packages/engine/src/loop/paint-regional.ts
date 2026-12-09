@@ -15,6 +15,7 @@ import type { RenderCommand, RenderGraphOp } from "../ffi/render-graph"
 import type { RendererBackend } from "../ffi/renderer-backend"
 import { multiply, translate, transformPoint } from "../ffi/matrix"
 import { resolveProps, type TGENode } from "../ffi/node"
+import { effectPadding } from "./damage-bounds"
 import type { FrameProfile } from "./types"
 import type { PreparedLayerSlot } from "./paint-layer"
 
@@ -151,35 +152,11 @@ export function expandCommandBoundsForEffects(
   cmd: RenderCommand | RenderGraphOp,
   node: TGENode,
 ): { minX: number; minY: number; maxX: number; maxY: number } {
-  let minX = cmd.x
-  let minY = cmd.y
-  let maxX = cmd.x + cmd.width
-  let maxY = cmd.y + cmd.height
-  const props = resolveProps(node)
-
-  if (props.shadow) {
-    const shadows = Array.isArray(props.shadow) ? props.shadow : [props.shadow]
-    for (const s of shadows) {
-      if (!s || typeof s !== "object") continue
-      const sx = typeof (s as any).x === "number" ? (s as any).x : (typeof (s as any).offsetX === "number" ? (s as any).offsetX : 0)
-      const sy = typeof (s as any).y === "number" ? (s as any).y : (typeof (s as any).offsetY === "number" ? (s as any).offsetY : 0)
-      const blur = Math.max(0, typeof (s as any).blur === "number" ? (s as any).blur : 0)
-      const pad = Math.ceil(blur) * 2
-      minX = Math.min(minX, cmd.x + sx - pad)
-      minY = Math.min(minY, cmd.y + sy - pad)
-      maxX = Math.max(maxX, cmd.x + cmd.width + sx + pad)
-      maxY = Math.max(maxY, cmd.y + cmd.height + sy + pad)
-    }
+  const padding = effectPadding(resolveProps(node))
+  return {
+    minX: cmd.x - padding.left,
+    minY: cmd.y - padding.top,
+    maxX: cmd.x + cmd.width + padding.right,
+    maxY: cmd.y + cmd.height + padding.bottom,
   }
-
-  if (props.glow && typeof props.glow === "object") {
-    const glow = props.glow as { radius?: number }
-    const pad = Math.ceil((glow.radius ?? 0) * 2)
-    minX = Math.min(minX, cmd.x - pad)
-    minY = Math.min(minY, cmd.y - pad)
-    maxX = Math.max(maxX, cmd.x + cmd.width + pad)
-    maxY = Math.max(maxY, cmd.y + cmd.height + pad)
-  }
-
-  return { minX, minY, maxX, maxY }
 }
