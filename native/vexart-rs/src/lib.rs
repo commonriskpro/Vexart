@@ -37,4 +37,4 @@ pub use tree::{Change, NodeId, Tree};
 pub use media::{Fit, Pixmap};
 pub use portal::{Alignment, Anchor, Placement};
 pub use ui::{boxed, canvas, image, text, El};
-pub use widgets::{button, text_input};
+pub use widgets::{button, text_input, tooltip};

@@ -376,3 +376,32 @@ fn test_synthetic_resize_input_is_reported() {
     assert!(a.take_resize_request());
     assert!(!a.take_resize_request());
 }
+
+#[test]
+fn test_focus_scope_traps_tab_and_clicks_and_restores_on_pop() {
+    let mut a = app(200, 100, || {
+        boxed().row().children((
+            boxed().width(px(40.0)).height(px(40.0)).focusable(),
+            boxed().column().width(px(80.0)).children((boxed().height(px(20.0)).focusable(), boxed().height(px(20.0)).focusable())),
+        ))
+    });
+    a.build_only();
+    let root = scene_root(&a);
+    let outside = kids(&a)[0];
+    let dialog = kids(&a)[1];
+    let inner: Vec<_> = a.tree().children(dialog).collect();
+    a.feed(b"\t");
+    assert_eq!(a.focused(), Some(outside));
+    a.push_focus_scope(dialog);
+    assert_eq!(a.focused(), Some(inner[0]), "focus moves into the scope");
+    a.feed(b"\t");
+    a.feed(b"\t");
+    assert_eq!(a.focused(), Some(inner[0]), "Tab wraps inside the scope");
+    // A click outside the scope does not take focus.
+    a.feed(&sgr(0, 10, 10, true));
+    a.feed(&sgr(0, 10, 10, false));
+    assert_eq!(a.focused(), Some(inner[0]));
+    a.pop_focus_scope();
+    assert_eq!(a.focused(), Some(outside), "the previous focus comes back");
+    let _ = root;
+}

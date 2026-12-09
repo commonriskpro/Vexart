@@ -605,7 +605,9 @@ impl Tree {
         let overlay = self.ensure_overlay();
         self.append(overlay, content);
         self.portals.push((content, spec));
-        let holder = self.create_box(Style { abs: Some([0.0, 0.0]), width: Dim::Px(0.0), height: Dim::Px(0.0), ..Style::default() });
+        // Hidden (display none): no space, never hoisted, and no absolute box whose removal could leave
+        // its parent a childless container.
+        let holder = self.create_box(Style { hidden: true, ..Style::default() });
         if let Some(node) = self.node_mut(holder) {
             node.ext_mut().portal = Some(content);
         }

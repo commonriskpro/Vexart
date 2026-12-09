@@ -1297,11 +1297,21 @@ impl Tree {
 
     /// Focusable, visible nodes in tree order (the Tab order).
     pub fn focus_order(&self, out: &mut Vec<NodeId>) {
+        self.focus_order_in(None, out)
+    }
+
+    /// Focusable nodes in tree order under `scope` (the whole tree when `None`).
+    pub fn focus_order_in(&self, scope: Option<NodeId>, out: &mut Vec<NodeId>) {
         out.clear();
-        if self.root == NONE {
+        let start = match scope {
+            Some(s) if self.live(s) => s.idx,
+            Some(_) => return,
+            None => self.root,
+        };
+        if start == NONE {
             return;
         }
-        let mut stack = vec![self.root];
+        let mut stack = vec![start];
         while let Some(i) = stack.pop() {
             let node = &self.nodes[i as usize];
             if node.style.hidden {
@@ -1312,6 +1322,21 @@ impl Tree {
             }
             stack.extend(node.children.iter().rev().copied());
         }
+    }
+
+    /// Whether `id` is `ancestor` or inside it.
+    pub fn is_within(&self, id: NodeId, ancestor: NodeId) -> bool {
+        if !self.live(id) || !self.live(ancestor) {
+            return false;
+        }
+        let mut cur = id.idx;
+        while cur != NONE {
+            if cur == ancestor.idx {
+                return true;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        false
     }
 
     /// Set or clear interaction `flag` bits on a node; marks it paint-dirty when the state has

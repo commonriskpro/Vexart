@@ -152,3 +152,52 @@ pub fn text_input(value: Signal<String>, placeholder: &str) -> El {
             text(placeholder).color(MUTED).nowrap(true).hidden(move || !value.get_clone().is_empty()),
         ))
 }
+
+
+/// How long the pointer must rest on an element before its tooltip appears (hover intent).
+pub const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// `el` with a tooltip: after the pointer has rested on it for `TOOLTIP_DELAY` a small label is
+/// mounted in the overlay layer below it (flipping above near the frame's bottom edge); it goes
+/// away when the pointer leaves. Built only from portals, `show`, timers and enter/leave
+/// handlers, so applications can make their own variants.
+pub fn tooltip(el: El, label: impl Into<String>) -> El {
+    use crate::dynamic::show;
+    use crate::portal::{Alignment, Anchor, Placement};
+    use crate::timers::{clear_timer, set_timeout, TimerId};
+    let label: String = label.into();
+    let visible = create_signal(false);
+    let pending: Rc<Cell<Option<TimerId>>> = Rc::new(Cell::new(None));
+    let cell = Anchor::cell();
+    let (enter_pending, leave_pending, mount_cell, tip_cell) = (pending.clone(), pending, cell.clone(), cell);
+    el.on_enter(move |_| {
+        if let Some(t) = enter_pending.take() {
+            clear_timer(t);
+        }
+        let done = enter_pending.clone();
+        enter_pending.set(Some(set_timeout(TOOLTIP_DELAY, move || {
+            done.set(None);
+            visible.set(true);
+        })));
+    })
+    .on_leave(move |_| {
+        if let Some(t) = leave_pending.take() {
+            clear_timer(t);
+        }
+        visible.set(false);
+    })
+    .on_mount(move |id| mount_cell.set(Some(id)))
+    .child(show(
+        move || visible.get(),
+        move || {
+            boxed()
+                .padding_xy(8.0, 4.0)
+                .radius(4.0)
+                .bg(rgba(0x171717f2))
+                .border(Border { width: 1.0, color: rgba(0x404040ff) })
+                .passthrough(true)
+                .child(text(label.clone()).size(12.0).color(FG))
+                .portal(Anchor::Ref(tip_cell.clone()), Placement::Below, Alignment::Center, 6.0)
+        },
+    ))
+}

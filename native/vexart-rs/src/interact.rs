@@ -30,6 +30,8 @@ pub struct State {
     /// Nodes under the pressed mouse button, leaf first (empty when no button is down).
     press: Vec<NodeId>,
     pub(crate) focus: Option<NodeId>,
+    /// Focus scopes, innermost last: Tab and clicks only reach nodes inside the innermost.
+    scopes: Vec<Scope>,
     /// The node holding the pointer capture.
     capture: Option<NodeId>,
     /// A scrollbar thumb being dragged.
@@ -49,6 +51,7 @@ impl Default for State {
             next: Vec::new(),
             press: Vec::new(),
             focus: None,
+            scopes: Vec::new(),
             capture: None,
             thumb: None,
             mouse: (-1.0, -1.0),
@@ -58,6 +61,12 @@ impl Default for State {
             window_focused: true,
         }
     }
+}
+
+/// A focus trap: `root` is the subtree focus is confined to; `prev` the focus to give back.
+struct Scope {
+    root: NodeId,
+    prev: Option<NodeId>,
 }
 
 /// A scrollbar thumb under the pointer: `axis` 0 horizontal, 1 vertical; `grab` is the distance
@@ -143,6 +152,11 @@ impl App {
         }
         let tree = &self.tree;
         self.ix.hover.retain(|&n| tree.node(n).is_some());
+        // A scope whose root is gone (its dialog was removed) ends; focus is not restored behind
+        // the application's back.
+        while self.ix.scopes.last().is_some_and(|s| self.tree.node(s.root).is_none()) {
+            self.ix.scopes.pop();
+        }
         if self.ix.capture.is_some_and(|c| self.tree.node(c).is_none()) {
             self.ix.capture = None;
         }
@@ -214,9 +228,46 @@ impl App {
         }
     }
 
+    /// Confine keyboard focus to the subtree of `root` (a dialog, a menu) until the matching
+    /// `pop_focus_scope`: Tab cycles inside it, clicks outside do not take focus, and keys with
+    /// no focused node go to it. Focus moves to the first focusable node inside; the previous
+    /// focus is remembered and restored on pop. Scopes nest (the innermost rules).
+    pub fn push_focus_scope(&mut self, root: NodeId) {
+        let prev = self.ix.focus;
+        self.ix.scopes.push(Scope { root, prev });
+        let mut order = std::mem::take(&mut self.ix.order);
+        self.tree.focus_order_in(Some(root), &mut order);
+        let first = order.first().copied();
+        self.ix.order = order;
+        self.set_focus(first);
+    }
+
+    /// Leave the innermost focus scope and give focus back to what had it (or, if that is gone
+    /// or outside the now-innermost scope, the first focusable node of that scope).
+    pub fn pop_focus_scope(&mut self) {
+        let Some(scope) = self.ix.scopes.pop() else { return };
+        let inside = |tree: &crate::tree::Tree, n: NodeId, scopes: &[Scope]| scopes.last().is_none_or(|s| tree.is_within(n, s.root));
+        match scope.prev.filter(|&p| self.tree.node(p).is_some() && inside(&self.tree, p, &self.ix.scopes)) {
+            Some(p) => self.set_focus(Some(p)),
+            None => {
+                let outer = self.ix.scopes.last().map(|s| s.root);
+                let mut order = std::mem::take(&mut self.ix.order);
+                self.tree.focus_order_in(outer, &mut order);
+                let first = order.first().copied();
+                self.ix.order = order;
+                self.set_focus(if outer.is_some() { first } else { None });
+            }
+        }
+    }
+
+    /// The root of the innermost focus scope.
+    pub fn focus_scope(&self) -> Option<NodeId> {
+        self.ix.scopes.last().map(|s| s.root).filter(|&r| self.tree.node(r).is_some())
+    }
+
     fn move_focus(&mut self, back: bool) {
         let mut order = std::mem::take(&mut self.ix.order);
-        self.tree.focus_order(&mut order);
+        self.tree.focus_order_in(self.focus_scope(), &mut order);
         if !order.is_empty() {
             let len = order.len();
             let cur = self.ix.focus.and_then(|f| order.iter().position(|&n| n == f));
@@ -234,7 +285,7 @@ impl App {
 
     /// Where keys go: the focused node, or the scene root.
     fn key_target(&self) -> Option<NodeId> {
-        self.focused().or_else(|| self.tree.root().and_then(|r| self.tree.children(r).next()))
+        self.focused().or_else(|| self.focus_scope()).or_else(|| self.tree.root().and_then(|r| self.tree.children(r).next()))
     }
 
     fn key(&mut self, ke: KeyEvent) {
@@ -323,8 +374,17 @@ impl App {
                     cur = self.tree.parent(id);
                 }
                 // Focus the nearest focusable node under the pointer; clicking elsewhere blurs.
-                let focusable = self.ix.press.iter().copied().find(|&n| self.tree.node(n).is_some_and(|x| x.focusable()));
-                self.set_focus(focusable);
+                let scope = self.focus_scope();
+                let focusable = self
+                    .ix
+                    .press
+                    .iter()
+                    .copied()
+                    .find(|&n| self.tree.node(n).is_some_and(|x| x.focusable()) && scope.is_none_or(|s| self.tree.is_within(n, s)));
+                // A click outside the scope keeps focus where it is (a modal does not lose it).
+                if focusable.is_some() || scope.is_none() {
+                    self.set_focus(focusable);
+                }
                 let o = self.fire(target, Class::MouseDown, EventKind::MouseDown { x: m.x, y: m.y, button }, true);
                 self.ix.capture = o.capture;
                 self.apply_focus_request(o);

@@ -50,3 +50,24 @@ fn test_focus_ring_follows_focus_and_wraps_the_widget() {
     a.feed(b"\x1b");
     assert!(a.tree().node(b).unwrap().ring().is_none());
 }
+
+#[test]
+fn test_tooltip_appears_after_the_hover_delay_and_leaves_with_the_pointer() {
+    use std::time::{Duration, Instant};
+    use vexart_rs::{timers, tooltip};
+    let mut a = app(300, 100, || boxed().row().child(tooltip(boxed().width(px(40.0)).height(px(20.0)), "Save")));
+    a.update();
+    let count = |a: &App| a.tree().root().and_then(|r| a.tree().children(r).nth(1)).map_or(0, |o| a.tree().children(o).count());
+    assert_eq!(count(&a), 0, "no overlay before any tooltip");
+    a.feed(&common::sgr(35, 10, 10, true));
+    a.update();
+    assert_eq!(count(&a), 0, "not yet: hover intent");
+    std::thread::sleep(Duration::from_millis(450));
+    a.in_root(|| timers::run_due(Instant::now()));
+    a.update();
+    assert_eq!(count(&a), 2, "spacer + tooltip");
+    a.feed(&common::sgr(35, 200, 80, true));
+    a.update();
+    assert_eq!(count(&a), 1, "tooltip gone, overlay stays");
+    assert_eq!(timers::timer_count(), 0);
+}
