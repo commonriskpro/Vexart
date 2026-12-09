@@ -62,8 +62,14 @@ pub enum WhiteSpaceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordBreakMode {
+    /// Break at whitespace; a word wider than the line is broken between characters
+    /// (CSS `overflow-wrap: break-word`).
     Normal,
+    /// Never break inside a word: an overlong word overflows its line.
     KeepAll,
+    /// Break between any two characters once the line is full (CSS `word-break: break-all`);
+    /// whitespace counts at its real width, as in `PreWrap`.
+    BreakAll,
 }
 
 pub(crate) struct Measurer<'a, 'b> {
@@ -301,7 +307,7 @@ pub(crate) fn layout_lines_into(
                 }
                 max_word_w
             }
-            WordBreakMode::Normal => {
+            WordBreakMode::Normal | WordBreakMode::BreakAll => {
                 let mut max_ch_w = 0.0f32;
                 for ch in text.chars() {
                     if !ch.is_whitespace() {
@@ -322,6 +328,14 @@ pub(crate) fn layout_lines_into(
         for paragraph in text.split('\n') {
             let width = measurer.measure_str(paragraph);
             lines.push(make_line_record(text, paragraph, width));
+        }
+    } else if word_break == WordBreakMode::BreakAll {
+        for paragraph in text.split('\n') {
+            if paragraph.is_empty() {
+                lines.push(make_line_record(text, paragraph, 0.0));
+                continue;
+            }
+            layout_breakall_paragraph(&mut measurer, text, paragraph, max_width, lines);
         }
     } else if white_space == WhiteSpaceMode::PreWrap {
         for paragraph in text.split('\n') {
@@ -459,7 +473,7 @@ fn layout_normal_paragraph(
                         let slice = &paragraph[w_start..w_end];
                         lines.push(make_line_record(full_text, slice, word_w));
                     }
-                    WordBreakMode::Normal => {
+                    WordBreakMode::Normal | WordBreakMode::BreakAll => {
                         char_break_word(
                             measurer,
                             full_text,
@@ -500,7 +514,7 @@ fn layout_normal_paragraph(
                         let slice = &paragraph[w_start..w_end];
                         lines.push(make_line_record(full_text, slice, word_w));
                     }
-                    WordBreakMode::Normal => {
+                    WordBreakMode::Normal | WordBreakMode::BreakAll => {
                         char_break_word(
                             measurer,
                             full_text,
@@ -529,6 +543,24 @@ fn layout_normal_paragraph(
         let slice = &paragraph[cur_start..cur_end];
         let w = measurer.measure_str(slice);
         lines.push(make_line_record(full_text, slice, w));
+    }
+}
+
+/// `word-break: break-all`: fill each line with characters until the next one would not fit.
+fn layout_breakall_paragraph(measurer: &mut Measurer<'_, '_>, full_text: &str, paragraph: &str, max_width: f32, lines: &mut Vec<LineRecord>) {
+    let mut start = 0;
+    let mut width = 0.0f32;
+    for (idx, ch) in paragraph.char_indices() {
+        let ch_w = measurer.measure_char(ch);
+        if width > 0.0 && width + ch_w > max_width {
+            lines.push(make_line_record(full_text, &paragraph[start..idx], width));
+            start = idx;
+            width = 0.0;
+        }
+        width += ch_w;
+    }
+    if start < paragraph.len() {
+        lines.push(make_line_record(full_text, &paragraph[start..], width));
     }
 }
 
@@ -641,7 +673,7 @@ fn layout_prewrap_paragraph(
                         let slice = &paragraph[t_start..t_end];
                         lines.push(make_line_record(full_text, slice, token_w));
                     }
-                    WordBreakMode::Normal => {
+                    WordBreakMode::Normal | WordBreakMode::BreakAll => {
                         char_break_word(
                             measurer,
                             full_text,
@@ -679,7 +711,7 @@ fn layout_prewrap_paragraph(
                             let slice = &paragraph[t_start..t_end];
                             lines.push(make_line_record(full_text, slice, token_w));
                         }
-                        WordBreakMode::Normal => {
+                        WordBreakMode::Normal | WordBreakMode::BreakAll => {
                             char_break_word(
                                 measurer,
                                 full_text,
@@ -784,6 +816,25 @@ mod tests {
             "should char-break a long word, got {}",
             layout.lines.len()
         );
+    }
+
+    #[test]
+    fn test_layout_break_all_fills_lines_with_characters_even_when_the_word_fits() {
+        let Some((data, idx)) = get_test_font() else { return };
+        let mut fonts = FontSystem::new();
+        let face = Face::parse(&data, idx).expect("face");
+        let mut lines = Vec::new();
+        // Two words that each fit on a line: normal breaking keeps them whole.
+        let width_of = |fonts: &mut FontSystem, s: &str| Measurer::new(&face, fonts, 14.0, 400, false).measure_str(s);
+        let limit = width_of(&mut fonts, "abcd ef") + 1.0;
+        let m = layout_lines_into(&mut fonts, "abcd efgh", &face, 14.0, 17.0, limit, 400, false, WhiteSpaceMode::Normal, WordBreakMode::BreakAll, &mut lines);
+        assert_eq!(m.line_count, 2, "characters fill the line: {lines:?}");
+        assert_eq!(lines[0].end_byte, 7, "the first line ends inside the second word: {:?}", lines[0]);
+        assert!(lines.iter().all(|l| l.width <= limit + 0.01), "no line is wider than the limit");
+        let mut normal = Vec::new();
+        let m2 = layout_lines_into(&mut fonts, "abcd efgh", &face, 14.0, 17.0, limit, 400, false, WhiteSpaceMode::Normal, WordBreakMode::Normal, &mut normal);
+        assert_eq!(m2.line_count, 2);
+        assert_eq!(normal[0].end_byte, 4, "control: normal breaking keeps the word whole");
     }
 
     #[test]
