@@ -246,3 +246,99 @@ fn test_max_lines_clamps_the_height_and_ends_the_last_line_in_an_ellipsis() {
     assert!(cut.ends_with('\u{2026}') && cut.len() < long.len() && long.starts_with(cut.trim_end_matches('\u{2026}')), "{cut:?}");
     assert!(a.tree().node(free).unwrap().ext().and_then(|e| e.ellipsized.as_ref()).is_none());
 }
+
+#[test]
+fn test_dragging_across_selectable_text_selects_and_copies_via_osc52() {
+    let mut app = app(240, 60, || text("hello selectable world").selectable());
+    app.frame().expect("frame");
+    vexart_rs::host::take();
+    app.feed(&common::sgr(0, 2, 8, true));
+    app.feed(&common::sgr(32, 60, 8, true));
+    app.feed(&common::sgr(0, 60, 8, false));
+    let picked = app.selected_text();
+    assert!(!picked.is_empty() && "hello selectable world".starts_with(&picked) && picked.len() < 22, "selected {picked:?}");
+    let sent = String::from_utf8(vexart_rs::host::take()).expect("ascii");
+    assert!(sent.starts_with("\x1b]52;c;"), "copied through OSC 52: {sent:?}");
+    app.frame().expect("frame");
+}
+
+#[test]
+fn test_scroll_handle_moves_a_container_and_publishes_its_position() {
+    use vexart_rs::scroll::ScrollHandle;
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let s2 = slot.clone();
+    let mut app = app(100, 100, move || {
+        let h = ScrollHandle::new();
+        *s2.borrow_mut() = Some(h.clone());
+        h.attach(boxed().column().scroll_y().height(px(100.0)).width(px(100.0)).children((0..10).map(|_| boxed().height(px(50.0)).width(px(100.0)).shrink(0.0)).collect::<Vec<_>>()))
+    });
+    app.frame().expect("frame");
+    let handle = slot.borrow().clone().expect("built");
+    assert_eq!(handle.max_y().get_clone_untracked(), 400.0);
+    handle.scroll_to(0.0, 120.0);
+    app.frame().expect("frame");
+    assert_eq!(handle.y().get_clone_untracked(), 120.0);
+    handle.scroll_by(0.0, 1000.0);
+    app.frame().expect("frame");
+    assert_eq!(handle.y().get_clone_untracked(), 400.0, "clamped to the content");
+}
+
+#[test]
+fn test_textarea_custom_key_bindings_override_the_defaults() {
+    use vexart_rs::events::Key;
+    use vexart_rs::headless::editor::{KeyAction, KeyBinding};
+    use vexart_rs::styled::inputs::textarea;
+    let value = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let seen = value.clone();
+    let submitted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = submitted.clone();
+    let mut app = app(300, 200, move || {
+        textarea(String::new())
+            .on_change(move |v| *seen.borrow_mut() = v.clone())
+            .key_bindings(vec![
+                KeyBinding::new(Key::Char('k'), KeyAction::NewLine).ctrl(),
+                KeyBinding::new(Key::Enter, KeyAction::Submit),
+            ])
+            .on_submit(move |_| flag.set(true))
+            .build()
+    });
+    app.frame().expect("frame");
+    common::click(&mut app, 20, 20);
+    app.feed(b"ab");
+    app.feed(&[11]); // ctrl+k (built in: kill line)
+    app.feed(b"cd");
+    app.frame().expect("frame");
+    assert_eq!(&*value.borrow(), "ab\ncd", "ctrl+k inserts a line break");
+    app.feed(b"\r");
+    app.frame().expect("frame");
+    assert!(submitted.get(), "Enter was rebound to submit");
+    assert_eq!(&*value.borrow(), "ab\ncd", "and no longer inserts a line break");
+}
+
+#[test]
+fn test_release_pointer_ends_the_capture_before_the_button_goes_up() {
+    let drags = std::rc::Rc::new(std::cell::Cell::new(0));
+    let ups = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (d, u) = (drags.clone(), ups.clone());
+    let mut app = app(100, 100, move || {
+        let (d2, u2) = (d.clone(), u.clone());
+        boxed()
+            .width(px(50.0))
+            .height(px(50.0))
+            .on_mouse_down(|e| e.capture_pointer())
+            .on_drag(move |e| {
+                d2.set(d2.get() + 1);
+                if d2.get() == 2 {
+                    e.release_pointer();
+                }
+            })
+            .on_mouse_up(move |_| u2.set(u2.get() + 1))
+    });
+    app.frame().expect("frame");
+    app.feed(&common::sgr(0, 10, 10, true));
+    for x in [20, 30, 40, 45] {
+        app.feed(&common::sgr(32, x, 10, true));
+    }
+    assert_eq!(drags.get(), 2, "the third move is no longer routed as a drag");
+    app.feed(&common::sgr(0, 45, 10, false));
+}

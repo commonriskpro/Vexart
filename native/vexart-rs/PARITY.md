@@ -29,7 +29,7 @@ API is one call, not a tree of JSX parts.
 | SelectItem | folded into `select` (`OptionCtx`) | done |
 | Slider | `headless::inputs::slider` | done |
 | Switch | `headless::inputs::switch` | done |
-| Textarea | `headless::inputs::editor` (multiline) | partial: no custom key bindings (`KeyBinding`) and no `TextareaHandle` (`visualCursor`, imperative edits) |
+| Textarea | `headless::inputs::editor` (multiline) | partial: custom key bindings are done (`Textarea::key_bindings`, `editor::KeyBinding`); no `TextareaHandle` (`visualCursor`, imperative edits) |
 | createTextEditor | `headless::editor::Doc` + `editor` | done |
 | previousCodePointOffset | `headless::editor::previous_code_point_offset` | done |
 | nextCodePointOffset | `headless::editor::next_code_point_offset` | done |
@@ -145,13 +145,13 @@ API is one call, not a tree of JSX parts.
 | useHover | `El::on_enter` / `on_leave` (`headless::Ix`) | done |
 | useInteractionLayer | none | missing: bindings of a "layer" of interaction state to one node set; no component in this crate needs it, nothing to port against |
 | setPointerCapture | `Event::capture_pointer` | done |
-| releasePointerCapture | released on mouse up (automatic) | partial: no explicit release call |
-| onPostScroll | none | missing: scroll is applied inside the frame; subscribe with `El::on_scroll` per node |
-| getSelection | `hooks::selection` | partial: state only |
-| getSelectedText | `App::selected_text` | partial: state only |
-| setSelection | `hooks::set_selection` | partial: state only |
-| clearSelection | `hooks::clear_selection` | partial: state only |
-| selectionSignal | `hooks::selection` | partial: state only |
+| releasePointerCapture | `Event::release_pointer` (from a `Drag` handler), else released on mouse up | done |
+| onPostScroll | `scroll::ScrollHandle::{x, y, max_x, max_y}` signals (published after every update, so an effect on them runs after the scroll was applied) | done |
+| getSelection | `hooks::selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
+| getSelectedText | `App::selected_text` | done |
+| setSelection | `hooks::set_selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
+| clearSelection | `hooks::clear_selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
+| selectionSignal | `hooks::selection` | done (painted highlight; `El::selectable` drag-selects and copies through OSC 52) |
 | onInput | `hooks::on_input` | done |
 | useKeyboard | `hooks::use_keyboard` | done |
 | useMouse | `hooks::use_mouse` | done |
@@ -161,7 +161,7 @@ API is one call, not a tree of JSX parts.
 | createTransition | `anim::create_transition` | done |
 | createSpring | `anim::create_spring` | done |
 | easing | `anim::Easing` | done |
-| createScrollHandle | `El::scroll_offset` (reactive offset) | partial: no imperative `scrollTo` handle |
+| createScrollHandle | `scroll::ScrollHandle` (`scroll_to`, `scroll_by`, `scroll_into_view`, position signals) | done |
 | releaseScrollHandle | scopes release their bindings | n/a |
 | debugDumpTree | `App::debug_dump_tree` | done |
 | isDebugEnabled | `debug::is_debug_enabled` | done |
@@ -169,7 +169,7 @@ API is one call, not a tree of JSX parts.
 | toggleDebug | `debug::toggle_debug` | done |
 | debugStatsLine | `debug::stats_line` | done |
 | getImageCacheStats | `App::image_cache_stats` | done |
-| CanvasContext | `media::Pixmap` | partial: rect, circle, line, blend; missing bezier, polygon, gradients, glow, nebula, starfield, text, image commands |
+| CanvasContext | `canvas::CanvasContext` + `ui::canvas_ctx` (every TS command; the rasterizer is byte-identical to the TS one, tested against its output) | done |
 | clearFontRegistry | `fonts::clear_font_registry` | done (in TypeScript the registry is a frontend table of descriptors too; the engine only resolves system fonts by family name, so no native API was needed) |
 | clearTextCache | `fonts::clear_text_cache` | done (drops every node's cached text measure; the next frame lays text out again) |
 | getFont | `fonts::get_font` | done |
@@ -177,7 +177,7 @@ API is one call, not a tree of JSX parts.
 | measureTextWidth | `App::measure_text` (`.0`) | done |
 | registerFont | `fonts::register_font` + `El::font_id` | done (`font_id` copies the descriptor when the element is built; pass a closure to follow a signal) |
 | unregisterFont | `fonts::unregister_font` | done |
-| createParticleSystem | none | missing: particles are a TS canvas helper; a particle emitter needs the canvas commands above |
+| createParticleSystem | `particles::ParticleSystem` (seeded, so runs are reproducible) | done |
 | ExtmarkManager | `extmarks::ExtmarkManager` | done |
 | ErrorBoundary | none | missing: Rust has no exceptions; a failing builder panics (the terminal is restored by the panic hook) |
 | For | `each` | done |
@@ -226,15 +226,14 @@ left route is always disposed here; keep state in signals owned by an ancestor),
 `loading` and `error` components (Rust views cannot throw; use `use_query` for loading state).
 Added over the TS router: redirects and guards.
 
-## Open work (not done in the performance and memory wave)
+## Open work
 
-* Canvas command set beyond rect, circle and line (bezier, polygon, gradients, glow, nebula,
-  starfield, text, image) and `createParticleSystem` on top of it.
-* Mouse-driven and painted text selection with copy (selection is state only today).
-* Imperative scroll handle (`scrollTo`), `Textarea` custom key bindings and `TextareaHandle`.
-* `onPostScroll` / `useInteractionLayer`: no component here needs them; `El::on_scroll` covers the
-  scroll case.
-* The visual differences of the showcase against the TypeScript render (button widths, ScrollView
-  width and wrapping, code wrapping, separator and glass widths, `&lt;` in markdown, fixed 148 px
-  select, skew) were not compared again in this wave.
+* `TextareaHandle` (`visualCursor`, imperative edits) and `useInteractionLayer` (nothing in this
+  crate needs a layer of interaction state).
+* Selection is single text node, single line: dragging selects characters of one `selectable`
+  text node, not across nodes or wrapped lines.
+* Remaining layout and paint differences against the TypeScript render are listed with the scene
+  table in the README (overflowing rows shrink text differently: Flexily shrinks to zero, taffy to
+  min-content).
 * A layout tree owned by this crate (taffy's traits on `Tree`), see the README's memory section.
+* One `App` per thread: the hooks and the theme are thread-local signals tied to the first app.

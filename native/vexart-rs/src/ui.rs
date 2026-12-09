@@ -507,6 +507,13 @@ impl El {
         self
     }
 
+    /// Text the pointer can select: press and drag across it highlights the characters, and
+    /// releasing copies them to the clipboard (OSC 52).
+    pub fn selectable(mut self) -> Self {
+        self.ext().selectable = true;
+        self
+    }
+
     /// A glow while the node is hovered.
     pub fn hover_glow(mut self, g: Glow) -> Self {
         self.ext().states[0].glow = Some(g);

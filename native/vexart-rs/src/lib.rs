@@ -48,6 +48,7 @@ pub mod paint;
 pub mod portal;
 pub mod reactive;
 pub mod runtime;
+pub mod scroll;
 pub mod style;
 pub mod tasks;
 pub mod sys;

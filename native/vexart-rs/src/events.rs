@@ -129,13 +129,14 @@ pub struct Event<'a> {
     pub(crate) focus_request: Option<NodeId>,
     pub(crate) reveal: Option<(NodeId, f32)>,
     pub(crate) capture: Option<NodeId>,
+    pub(crate) release: bool,
     pub(crate) rect: [f32; 4],
     pub(crate) probe: Option<&'a mut dyn Probe>,
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn new(kind: EventKind<'a>, target: NodeId) -> Self {
-        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None, rect: [0.0; 4], probe: None }
+        Event { kind, target, current: target, stopped: false, prevented: false, focus_request: None, reveal: None, capture: None, release: false, rect: [0.0; 4], probe: None }
     }
 
     /// The current node's rectangle in frame pixels (`[x, y, w, h]`, scroll and transforms of
@@ -176,6 +177,13 @@ impl<'a> Event<'a> {
     /// release as `MouseUp`, even outside the node.
     pub fn capture_pointer(&mut self) {
         self.capture = Some(self.current);
+    }
+
+    /// From a `Drag` handler: give the pointer back before the button is released
+    /// (`releasePointerCapture`). Moves are hover events again; the release no longer reaches
+    /// the node as a captured `MouseUp`.
+    pub fn release_pointer(&mut self) {
+        self.release = true;
     }
 
     /// Move keyboard focus to the node whose handler is running (once the handler returns).

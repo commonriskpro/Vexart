@@ -283,6 +283,22 @@ impl App {
                         }
                     }
                     crate::reactive::FocusOp::Clear => self.set_focus(None),
+                    crate::reactive::FocusOp::ScrollTo(c, to) => {
+                        if let Some(id) = c.get() {
+                            let cur = self.tree.scroll_offset(id);
+                            self.tree.scroll_by(id, to[0] - cur[0], to[1] - cur[1]);
+                        }
+                    }
+                    crate::reactive::FocusOp::ScrollBy(c, by) => {
+                        if let Some(id) = c.get() {
+                            self.tree.scroll_by(id, by[0], by[1]);
+                        }
+                    }
+                    crate::reactive::FocusOp::IntoView(c, pad) => {
+                        if let Some(id) = c.get() {
+                            self.tree.scroll_into_view_padded(id, pad);
+                        }
+                    }
                     crate::reactive::FocusOp::FirstIn(c) => {
                         if let Some(id) = c.get().filter(|&n| self.tree.node(n).is_some()) {
                             let mut order = Vec::new();
@@ -635,6 +651,8 @@ impl App {
         let t0 = Instant::now();
         let a0 = allocs();
         let (applied, _) = self.update();
+        self.sync_selection();
+        self.in_root(|| crate::scroll::publish(&self.tree));
         if !self.tree.needs_paint() {
             return Ok(None);
         }
@@ -723,6 +741,30 @@ impl App {
         self.cell = (w.max(1.0), h.max(1.0));
         self.wheel_step = self.cell.1;
         self.publish_dimensions();
+    }
+
+    /// Character index in the text node `node` nearest to frame x `x`.
+    pub(crate) fn text_index(&mut self, node: NodeId, x: f32) -> Option<usize> {
+        let core = &mut self.core;
+        self.tree.char_index_in(node, x, &mut |n, families, text, wrap| text_extent(core, n, families, text, wrap))
+    }
+
+    /// Recompute the painted highlight of the selection when it changed.
+    fn sync_selection(&mut self) {
+        let sel = self.in_root(|| crate::hooks::selection().get_clone_untracked());
+        let hl = sel.filter(|s| s.start != s.end).and_then(|s| {
+            let node = self.tree.node(s.node)?;
+            let text: &str = &node.text;
+            let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+            let core = &mut self.core;
+            let mut w = |end: usize| text_extent(core, node, &self.tree.families, &text[..end], None).0;
+            let (x0, x1) = (if s.start == 0 { 0.0 } else { w(byte(s.start)) }, w(byte(s.end)));
+            Some((s.node.idx, x0, x1))
+        });
+        if hl != self.tree.sel_hl {
+            self.tree.sel_hl = hl;
+            self.tree.mark_all_paint();
+        }
     }
 
     /// The text selected through [`hooks::set_selection`](crate::hooks::set_selection).

@@ -328,3 +328,117 @@ pub fn next_code_point_offset(s: &str, pos: usize) -> usize {
     }
     s[p..].chars().next().map_or(s.len(), |c| p + c.len_utf8())
 }
+
+/// What a [`KeyBinding`] makes the editor do (the TypeScript `KEY_BINDING_ACTION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    /// One character left.
+    CursorLeft,
+    /// One character right.
+    CursorRight,
+    /// One line up.
+    CursorUp,
+    /// One line down.
+    CursorDown,
+    /// Start of the line.
+    LineStart,
+    /// End of the line.
+    LineEnd,
+    /// Start of the text.
+    BufferStart,
+    /// End of the text.
+    BufferEnd,
+    /// One page up.
+    PageUp,
+    /// One page down.
+    PageDown,
+    /// Delete before the caret.
+    DeleteBack,
+    /// Delete after the caret.
+    DeleteForward,
+    /// Select everything.
+    SelectAll,
+    /// Insert a line break.
+    NewLine,
+    /// Submit the value (`on_submit`).
+    Submit,
+}
+
+/// A key combination mapped to an editor action. Like the TypeScript bindings it matches when
+/// `ctrl` is the same and every other modifier set here is held (`shift` is also passed on, so a
+/// shifted movement extends the selection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// The key.
+    pub key: Key,
+    /// Modifiers that must be held.
+    pub mods: crate::events::Mods,
+    /// What it does.
+    pub action: KeyAction,
+}
+
+impl KeyBinding {
+    /// A binding of `key` (no modifiers) to `action`.
+    pub fn new(key: Key, action: KeyAction) -> Self {
+        Self { key, mods: crate::events::Mods::NONE, action }
+    }
+
+    /// Require Ctrl.
+    pub fn ctrl(mut self) -> Self {
+        self.mods.ctrl = true;
+        self
+    }
+
+    /// Require Alt.
+    pub fn alt(mut self) -> Self {
+        self.mods.alt = true;
+        self
+    }
+
+    /// Require Shift.
+    pub fn shift(mut self) -> Self {
+        self.mods.shift = true;
+        self
+    }
+
+    /// Require Meta.
+    pub fn meta(mut self) -> Self {
+        self.mods.meta = true;
+        self
+    }
+
+    /// Whether the key event triggers this binding.
+    pub fn matches(&self, k: KeyEvent) -> bool {
+        k.key == self.key
+            && k.mods.ctrl == self.mods.ctrl
+            && (!self.mods.shift || k.mods.shift)
+            && (!self.mods.alt || k.mods.alt)
+            && (!self.mods.meta || k.mods.meta)
+    }
+
+    /// The built-in key the action stands for (`None` for [`KeyAction::Submit`], which the
+    /// editor handles itself); `shift` is kept from the pressed key.
+    pub fn canonical(&self, pressed: KeyEvent) -> Option<KeyEvent> {
+        use crate::events::Mods;
+        let shift = Mods { shift: pressed.mods.shift, ..Mods::NONE };
+        let ctrl = Mods { ctrl: true, shift: pressed.mods.shift, ..Mods::NONE };
+        let (key, mods) = match self.action {
+            KeyAction::CursorLeft => (Key::Left, shift),
+            KeyAction::CursorRight => (Key::Right, shift),
+            KeyAction::CursorUp => (Key::Up, shift),
+            KeyAction::CursorDown => (Key::Down, shift),
+            KeyAction::LineStart => (Key::Home, shift),
+            KeyAction::LineEnd => (Key::End, shift),
+            KeyAction::BufferStart => (Key::Home, ctrl),
+            KeyAction::BufferEnd => (Key::End, ctrl),
+            KeyAction::PageUp => (Key::PageUp, shift),
+            KeyAction::PageDown => (Key::PageDown, shift),
+            KeyAction::DeleteBack => (Key::Backspace, Mods::NONE),
+            KeyAction::DeleteForward => (Key::Delete, Mods::NONE),
+            KeyAction::SelectAll => (Key::Char('a'), Mods { meta: true, ..Mods::NONE }),
+            KeyAction::NewLine => (Key::Enter, Mods::NONE),
+            KeyAction::Submit => return None,
+        };
+        Some(KeyEvent { key, mods })
+    }
+}

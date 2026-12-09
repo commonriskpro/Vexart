@@ -306,11 +306,13 @@ pub struct EditorOpts {
     /// Called with the value on Enter (single-line) or Ctrl+Enter (multi-line).
     pub on_submit: Option<Rc<dyn Fn(String)>>,
     pub theme: EditorTheme,
+    /// Custom key bindings; they take precedence over the built-in keys.
+    pub key_bindings: Vec<crate::headless::editor::KeyBinding>,
 }
 
 impl EditorOpts {
     pub fn new(value: impl Into<Model<String>>, theme: EditorTheme) -> EditorOpts {
-        EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme }
+        EditorOpts { value: value.into(), placeholder: String::new(), disabled: no(), multiline: false, max_length: None, on_submit: None, theme, key_bindings: Vec::new() }
     }
 }
 
@@ -369,7 +371,7 @@ pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(53
 /// kill-line, undo/redo, copy/cut (OSC 52) and paste. `render` receives the editor content
 /// (the line rows) and wraps it in the field's box; the returned element is the focus stop.
 pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El {
-    let EditorOpts { value, placeholder, disabled, multiline, max_length, on_submit, theme } = opts;
+    let EditorOpts { value, placeholder, disabled, multiline, max_length, on_submit, theme, key_bindings } = opts;
     let ix = Ix::new();
     let cursor = create_signal(value.get_untracked_len());
     let anchor: Signal<Option<usize>> = create_signal(None);
@@ -554,6 +556,16 @@ pub fn editor(opts: EditorOpts, render: impl FnOnce(EditorCtx, El) -> El) -> El 
                 return;
             }
             key_blink(true);
+            let bound = key_bindings.iter().find(|b| b.matches(k));
+            if let Some(b) = bound.filter(|b| b.action == crate::headless::editor::KeyAction::Submit) {
+                let _ = b;
+                if let Some(f) = on_submit.as_ref() {
+                    f(key_value.get_untracked_text());
+                }
+                e.stop_propagation();
+                return;
+            }
+            let k = bound.and_then(|b| b.canonical(k)).unwrap_or(k);
             if let (Key::Enter, Some(f)) = (k.key, on_submit.as_ref()) {
                 if !multiline || k.mods.ctrl {
                     f(key_value.get_untracked_text());

@@ -18,7 +18,7 @@ const NONE: u32 = u32::MAX;
 /// Handle of a node. Stale handles (the slot was freed, maybe reused) are rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId {
-    idx: u32,
+    pub(crate) idx: u32,
     gen: u32,
 }
 
@@ -162,6 +162,8 @@ impl TextCache {
 pub struct Ext {
     pub handlers: Handlers,
     pub focusable: bool,
+    /// A text node the pointer can select by dragging.
+    pub selectable: bool,
     /// Scroll offset `[x, y]` (raw; clamped when used).
     pub scroll: [f32; 2],
     /// Paint overrides: hover, focus, active.
@@ -332,6 +334,8 @@ pub struct Tree {
     dirty_nodes: Vec<u32>,
     layout_dirty: bool,
     paint_dirty: bool,
+    /// Painted selection: text node index and the highlighted span `[x0, x1]` inside it.
+    pub(crate) sel_hl: Option<(u32, f32, f32)>,
     /// Font family fallback lists (NUL separated); index 0 is `sans-serif`.
     pub(crate) families: Vec<String>,
     /// Scratch stack for subtree removal.
@@ -376,6 +380,7 @@ impl Tree {
             dirty_nodes: Vec::new(),
             layout_dirty: true,
             paint_dirty: true,
+            sel_hl: None,
             families: vec!["sans-serif".to_owned()],
             stack: Vec::new(),
             round_stack: Vec::new(),

@@ -35,6 +35,12 @@ pub enum FocusOp {
     FirstIn(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
     /// Clear keyboard focus.
     Clear,
+    /// Scroll the node to an absolute offset.
+    ScrollTo(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, [f32; 2]),
+    /// Scroll the node by a distance.
+    ScrollBy(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, [f32; 2]),
+    /// Scroll the containers of the node so it is visible, with a padding.
+    IntoView(std::rc::Rc<std::cell::Cell<Option<NodeId>>>, f32),
 }
 
 /// Queue a focus request.

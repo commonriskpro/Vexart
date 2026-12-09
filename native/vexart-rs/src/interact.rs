@@ -37,6 +37,8 @@ pub struct State {
     /// A scrollbar thumb being dragged.
     thumb: Option<ThumbDrag>,
     mouse: (f32, f32),
+    /// A text selection being dragged: node and the anchor character.
+    sel_drag: Option<(NodeId, usize)>,
     order: Vec<NodeId>,
     quit: bool,
     pub(crate) resize: bool,
@@ -57,6 +59,7 @@ impl Default for State {
             capture: None,
             thumb: None,
             mouse: (-1.0, -1.0),
+            sel_drag: None,
             order: Vec::new(),
             quit: false,
             resize: false,
@@ -87,6 +90,7 @@ const SCROLLBAR_GRAB: f32 = SCROLLBAR_THICK + 2.0 * SCROLLBAR_INSET + 3.0;
 struct Outcome {
     prevented: bool,
     capture: Option<NodeId>,
+    release: bool,
     focus: Option<NodeId>,
     reveal: Option<(NodeId, f32)>,
 }
@@ -202,7 +206,7 @@ impl App {
             Some(root) => root.run_in(&mut run),
             None => run(),
         }
-        Outcome { prevented: ev.prevented, capture: ev.capture, focus: ev.focus_request, reveal: ev.reveal }
+        Outcome { prevented: ev.prevented, capture: ev.capture, release: ev.release, focus: ev.focus_request, reveal: ev.reveal }
     }
 
     fn apply_focus_request(&mut self, out: Outcome) {
@@ -304,7 +308,7 @@ impl App {
         let out = self.fire(target, Class::Key, EventKind::Key(ke), true);
         let prevented = out.prevented;
         self.apply_focus_request(out);
-        let out = Outcome { prevented, capture: None, focus: None, reveal: None };
+        let out = Outcome { prevented, capture: None, release: false, focus: None, reveal: None };
         if out.prevented {
             return;
         }
@@ -357,12 +361,21 @@ impl App {
         self.ix.mouse = (m.x, m.y);
         match m.kind {
             MouseKind::Move => {
+                if let Some((node, anchor)) = self.ix.sel_drag {
+                    if let Some(at) = self.text_index(node, m.x) {
+                        self.in_root(|| crate::hooks::set_selection(node, anchor, at));
+                    }
+                    return;
+                }
                 if let Some(t) = self.ix.thumb {
                     self.drag_thumb(t, m);
                     return;
                 }
                 if let Some(c) = self.ix.capture {
                     let o = self.fire(c, Class::Drag, EventKind::Drag { x: m.x, y: m.y }, false);
+                    if o.release {
+                        self.ix.capture = None;
+                    }
                     self.apply_focus_request(o);
                     return;
                 }
@@ -377,6 +390,14 @@ impl App {
                     self.set_focus(None);
                     return;
                 };
+                if button == Button::Left && self.tree.node(target).is_some_and(|n| n.ext().is_some_and(|e| e.selectable)) {
+                    if let Some(at) = self.text_index(target, m.x) {
+                        self.ix.sel_drag = Some((target, at));
+                        self.in_root(|| crate::hooks::set_selection(target, at, at));
+                    }
+                } else if button == Button::Left {
+                    self.in_root(crate::hooks::clear_selection);
+                }
                 self.ix.press.clear();
                 let mut cur = Some(target);
                 while let Some(id) = cur {
@@ -401,6 +422,12 @@ impl App {
                 self.apply_focus_request(o);
             }
             MouseKind::Up(button) => {
+                if self.ix.sel_drag.take().is_some() {
+                    let text = self.selected_text();
+                    if !text.is_empty() {
+                        crate::host::copy_to_clipboard(&text);
+                    }
+                }
                 if self.ix.thumb.take().is_some() {
                     return;
                 }

@@ -334,6 +334,10 @@ impl PaintScratch {
                     let s = self.surface();
                     let (lx, ly) = (x - s.org[0], y - s.org[1]);
                     let alpha = self.alpha;
+                    if let Some((n, x0, x1)) = tree.sel_hl.filter(|h| h.0 == idx) {
+                        let _ = n;
+                        self.shape(x + x0, y, (x1 - x0).max(0.0), h, 0.0, scale_alpha(Color { r: 99, g: 102, b: 241, a: 110 }, alpha));
+                    }
                     self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
                     self.occ.mark([lx, ly, lx + w, ly + h]);
                 }

@@ -533,10 +533,11 @@ pub struct Textarea {
     width: Dim,
     height: Dim,
     on_submit: Option<Rc<dyn Fn(String)>>,
+    key_bindings: Vec<crate::headless::editor::KeyBinding>,
 }
 
 pub fn textarea(value: impl Into<Model<String>>) -> Textarea {
-    Textarea { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), height: px(120.0), on_submit: None }
+    Textarea { value: value.into(), placeholder: String::new(), disabled: no(), width: pct(100.0), height: px(120.0), on_submit: None, key_bindings: Vec::new() }
 }
 
 impl Textarea {
@@ -558,19 +559,25 @@ impl Textarea {
         self.on_submit = Some(Rc::new(f));
         self
     }
+    /// Custom key bindings, which take precedence over the built-in keys (`keyBindings`).
+    pub fn key_bindings(mut self, bindings: Vec<crate::headless::editor::KeyBinding>) -> Self {
+        self.key_bindings = bindings;
+        self
+    }
     pub fn on_change(mut self, f: impl Fn(&String) + 'static) -> Self {
         self.value = self.value.on_change(f);
         self
     }
 
     pub fn build(self) -> El {
-        let Textarea { value, placeholder, disabled, width, height, on_submit } = self;
+        let Textarea { value, placeholder, disabled, width, height, on_submit, key_bindings } = self;
         // The TypeScript textarea draws 14 px text on 17 px lines whatever the theme says.
         let mut o = EditorOpts::new(value, editor_theme(14.0));
         o.placeholder = placeholder;
         o.disabled = disabled;
         o.multiline = true;
         o.on_submit = on_submit;
+        o.key_bindings = key_bindings;
         h::editor(o, move |ctx, content| {
             let (focus, dis) = (ctx.ix.focus, ctx.disabled.clone());
             let ts = theme::theme();
