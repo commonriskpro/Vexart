@@ -209,7 +209,7 @@ impl ShmLease {
 }
 
 impl Transport {
-    /// A transport writing to stdout (the FFI default).
+    /// A transport writing to stdout (the default).
     pub(crate) fn new() -> Self {
         Self::with_writer(stdout_sink())
     }

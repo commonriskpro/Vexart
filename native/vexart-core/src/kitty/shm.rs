@@ -175,7 +175,7 @@ impl ShmState {
             return Err(Error::invalid("native SHM payload must be non-empty"));
         }
         if len > u32::MAX as usize {
-            return Err(Error::invalid("native SHM payload exceeds the u32 FFI length bound"));
+            return Err(Error::invalid("native SHM payload exceeds the u32 length bound"));
         }
 
         let name = CString::new(generate_shm_name())
@@ -273,7 +273,7 @@ impl Drop for ShmState {
 
 /// A context's SHM state, shared with the emergency registry below.
 ///
-/// Lock order: the FFI context lock, then this mutex. Nothing holding this mutex
+/// Lock order: the owning context, then this mutex. Nothing holding this mutex
 /// ever takes the context lock or another `SharedShm`.
 pub(crate) type SharedShm = Arc<Mutex<ShmState>>;
 

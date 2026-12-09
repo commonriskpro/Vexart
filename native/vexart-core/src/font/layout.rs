@@ -75,7 +75,7 @@ pub enum WordBreakMode {
 pub(crate) struct Measurer<'a, 'b> {
     face: &'a Face<'b>,
     /// Fallback-face resolver. Borrowed from the caller that already owns the
-    /// font-system lock for this FFI call; the measurer never locks globals.
+    /// font-system lock for this call; the measurer never locks globals.
     fonts: &'a mut FontSystem,
     scale: f32,
     font_size: f32,

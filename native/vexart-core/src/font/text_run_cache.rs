@@ -37,8 +37,8 @@
 // (same rule as `FontSystem::fallback_cache`).
 //
 // ── Ownership / eviction ────────────────────────────────────────────────────
-// The cache is a field of `FontSystem`, i.e. owned by the same lock the FFI
-// entry point already holds: no new lock, no new ordering. It is bounded by a
+// The cache is a field of `FontSystem`, i.e. owned by the same lock the caller
+// already holds: no new lock, no new ordering. It is bounded by a
 // byte budget with least-recently-used eviction. Rationale: a UI's text working
 // set (a few thousand lines) fits easily, while streaming text that changes
 // every frame inserts a fresh entry per frame and would otherwise grow without

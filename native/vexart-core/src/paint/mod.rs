@@ -460,7 +460,7 @@ impl PaintContext {
         // SAFETY: We extract raw pointers to fields inside `self` to work around Rust's
         // split-borrow limitation. All raw pointers remain valid for the duration of this
         // function — the pointed-to values are owned by `self` which outlives the block.
-        // Bun FFI is single-threaded; no concurrent mutation occurs.
+        // `PaintContext` is used from one thread at a time (`&mut self`); no concurrent mutation occurs.
         let (render_view_ptr, use_active_encoder, target_dims, target_scissor): (
             *const wgpu::TextureView,
             bool,
