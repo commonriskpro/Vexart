@@ -209,5 +209,6 @@ export function vexartCompositeRecompose(
     })
     rc = symbols.vexart_composite_recompose(context, target, ptr(items), count, ptr(words), damage.length, ptr(kind)) as number
   }
+  if (process.env.VEXART_PARTIAL_DEBUG) console.log(`recompose rc=${rc} kind=${kind[0]} damage=${JSON.stringify(damage)} layers=${count}`)
   return rc === 0 ? kind[0]! : -1
 }

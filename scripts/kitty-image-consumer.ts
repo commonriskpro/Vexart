@@ -80,7 +80,8 @@ export function createImageHandler(summary: ImageConsumerSummary, hooks: ImageHa
   const handle = (control: string, payload: Buffer) => {
     const action = key(control, "a")
     const more = key(control, "m")
-    const continuation = pending !== null && action === undefined
+    // Later chunks carry only m (and q); chunks of an animation frame also repeat a=f, per the spec.
+    const continuation = pending !== null && key(control, "i") === undefined && (action === undefined || action === "f")
     if (!continuation) {
       if (key(control, "t") === "s" || (action !== "T" && action !== "f" && action !== "t")) return false
       if (pending) fail(`image ${pending.control} was not terminated (m=0) before the next command`)

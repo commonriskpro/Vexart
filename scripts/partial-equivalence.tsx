@@ -37,6 +37,7 @@ const transport = (arg("transport") ?? "direct") as "direct" | "shm"
 const sceneFilter = arg("scene")
 const probeMode = (arg("probe") ?? "answer") as "answer" | "silent" | "refuse"
 const animatedFrames = Number(arg("frames") ?? 40)
+const timeoutSeconds = Number(arg("timeout") ?? 1500)
 
 // ── Producer ────────────────────────────────────────────────────────────────
 
@@ -45,6 +46,7 @@ async function producer() {
   const { getRendererBackend } = await import("../packages/engine/src/ffi/renderer-backend")
   const { waitForTmuxPresentationForTest } = await import("../packages/engine/src/ffi/gpu-renderer-backend")
   const { openKittyShmSymbols } = await import("../packages/engine/src/ffi/vexart-bridge")
+  const { partialEmitStatus } = await import("../packages/engine/src/ffi/partial-emit")
   type Helpers = Parameters<Parameters<typeof renderToBufferAfterInteractions>[3]>[0]
 
   const channel = openDsrChannel()
@@ -69,6 +71,7 @@ async function producer() {
     const pixels = backend.readbackForTest?.(width, height)
     if (!pixels) throw new Error(`${label}: no readback`)
     appendFileSync(process.env[LOG_ENV]!, `${++steps} ${label} ${width}x${height} ${Bun.hash.xxHash3(pixels).toString(16)}\n`)
+    if (process.env.VEXART_PARTIAL_EQUIVALENCE_TRACE) console.log(`  [${label}] partial status: ${partialEmitStatus(1n)}`)
   }
 
   const options = { presentation: transport === "shm" ? "shm" as const : "direct" as const, forceLayerRepaint: false, keepLayerStrategy: true, onData }
@@ -85,11 +88,11 @@ async function producer() {
     await renderToBufferAfterInteractions(() => mod.Scene!(), mod.width, mod.height, async (helpers: Helpers) => {
       const { width, height } = mod
       await verify(`${name}:first`, width, height)
-      await helpers.frame()
+      await helpers.settleFrame!()
       await verify(`${name}:repeat`, width, height)
       const points = [[0.2, 0.2], [0.5, 0.4], [0.8, 0.7], [0.3, 0.9]]
       for (const [fx, fy] of points) {
-        await helpers.pointerMove(Math.floor(width * fx!), Math.floor(height * fy!))
+        await helpers.pointerMoveTracked!(Math.floor(width * fx!), Math.floor(height * fy!))
         await verify(`${name}:hover@${fx},${fy}`, width, height)
       }
       await helpers.keyPress("tab")
@@ -104,13 +107,14 @@ async function producer() {
   // Animated scenarios: one change per frame (small damage) and a full swap (large damage).
   const W = 960
   const H = 540
-  const scenario = async (name: string, build: () => { view: () => unknown; step: (n: number) => void | Promise<void> }) => {
+  const scenario = async (name: string, build: () => { view: () => unknown; step: (n: number) => void | Promise<void>; moves?: boolean }) => {
     const driver = build()
     await renderToBufferAfterInteractions(() => driver.view(), W, H, async (helpers: Helpers) => {
       await verify(`${name}:first`, W, H)
       for (let n = 1; n <= animatedFrames; n++) {
         await driver.step(n)
-        await helpers.frame()
+        if (driver.moves) await helpers.pointerMoveTracked!(n % 2 === 0 ? 100 : 380, 90)
+        else await helpers.settleFrame!()
         await verify(`${name}:${n}`, W, H)
       }
     }, 2, options)
@@ -177,14 +181,16 @@ async function producer() {
   await scenario("hover-small-change", () => ({
     view: () => (
       <box width={W} height={H} backgroundColor={0x101014ff} padding={48} direction="row" gap={24}>
-        {[0, 1, 2].map(() => (
-          <box width={220} height={80} focusable backgroundColor={0x262626ff} hoverStyle={{ backgroundColor: 0x3a3a4aff, borderWidth: 2, borderColor: 0x4eaed0ff }} cornerRadius={12} padding={18}>
-            <text color={0xfafafaff} fontSize={18}>Hover target</text>
-          </box>
-        ))}
+        <box width={220} height={80} focusable backgroundColor={0x262626ff} hoverStyle={{ backgroundColor: 0x3a3a4aff, borderWidth: 2, borderColor: 0x4eaed0ff }} cornerRadius={12} padding={18}>
+          <text color={0xfafafaff} fontSize={18}>Hover A</text>
+        </box>
+        <box width={220} height={80} focusable backgroundColor={0x262626ff} hoverStyle={{ backgroundColor: 0x3a3a4aff, borderWidth: 2, borderColor: 0x4eaed0ff }} cornerRadius={12} padding={18}>
+          <text color={0xfafafaff} fontSize={18}>Hover B</text>
+        </box>
       </box>
     ),
     step: () => {},
+    moves: true,
   }))
   return finish()
 
@@ -235,7 +241,12 @@ async function main() {
       VEXART_GPU_FORCE_LAYER_STRATEGY: "",
     },
   })
+  const limit = setTimeout(() => {
+    console.error(`producer still running after ${timeoutSeconds}s: killing it (the steps verified so far are still judged)`)
+    child.kill()
+  }, timeoutSeconds * 1000)
   const code = await child.exited
+  clearTimeout(limit)
   await drained
   child.terminal?.close()
   const summary = standin.finish()

@@ -73,6 +73,14 @@ export type RenderLoopInteractionHelpers = {
   pointerMove: (x: number, y: number) => Promise<void>
   keyPress: (key: string, char?: string) => Promise<void>
   frame: () => Promise<void>
+  /**
+   * A frame of whatever changed, without marking the whole tree dirty first (`frame` does, which
+   * makes every frame a full repaint). What a running app does: reactive updates and pointer
+   * moves only. Presenting harnesses use it to exercise the engine's real damage tracking.
+   */
+  settleFrame?: () => Promise<void>
+  /** `pointerMove` without the whole-tree dirty mark. */
+  pointerMoveTracked?: (x: number, y: number) => Promise<void>
   /** Copy of the composited target after the frames rendered so far. */
   readPixels?: () => Uint8Array | null
 }
@@ -254,6 +262,17 @@ export async function renderToBufferAfterInteractions(
           await nextFrame()
         },
         frame: nextFrame,
+        async settleFrame() {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          loop.frame()
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        },
+        async pointerMoveTracked(x, y) {
+          loop.feedPointer(x, y, false)
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          loop.frame()
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        },
       }
       await interact(helpers)
     },
