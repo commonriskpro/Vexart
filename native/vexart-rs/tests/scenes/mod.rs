@@ -988,6 +988,58 @@ pub fn reference(name: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((img.width(), img.height(), img.into_raw()))
 }
 
+/// Where the Rust-rendered snapshot of a scene lives (checked in, owned by this crate).
+pub fn snapshot_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots").join(format!("{name}.png"))
+}
+
+/// Every scene the snapshots cover.
+pub fn snapshot_names() -> Vec<&'static str> {
+    NAMES.to_vec()
+}
+
+/// The checked-in snapshot of a scene, as RGBA.
+pub fn snapshot(name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::open(snapshot_path(name)).ok()?.to_rgba8();
+    Some((img.width(), img.height(), img.into_raw()))
+}
+
+/// Write `pixels` as the snapshot of `name` (the bless path).
+pub fn write_snapshot(name: &str, w: u32, h: u32, pixels: &[u8]) {
+    use image::ImageEncoder;
+    let path = snapshot_path(name);
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("create tests/snapshots");
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(&mut bytes, image::codecs::png::CompressionType::Best, image::codecs::png::FilterType::Adaptive)
+        .write_image(pixels, w, h, image::ExtendedColorType::Rgba8)
+        .expect("encode the snapshot");
+    std::fs::write(path, bytes).expect("write the snapshot");
+}
+
+/// Write `expected | actual | difference` side by side for a failing scene to `dir/<name>.png`
+/// (the difference panel is black where the two agree and brighter the more they differ).
+pub fn write_diff_image(dir: &std::path::Path, name: &str, w: u32, h: u32, expected: &[u8], actual: &[u8]) -> std::path::PathBuf {
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![255u8; w * 3 * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let (e, a) = (expected.get(i..i + 4), actual.get(i..i + 4));
+            let (Some(e), Some(a)) = (e, a) else { continue };
+            let d = (0..3).map(|c| e[c].abs_diff(a[c]) as u32).max().unwrap_or(0);
+            let boost = (d * 4).min(255) as u8;
+            for (panel, px) in [(0, [e[0], e[1], e[2], 255]), (1, [a[0], a[1], a[2], 255]), (2, [boost, 0, 0, 255])] {
+                let o = (y * w * 3 + panel * w + x) * 4;
+                out[o..o + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    std::fs::create_dir_all(dir).expect("create the diff directory");
+    let path = dir.join(format!("{name}.png"));
+    image::save_buffer(&path, &out, (w * 3) as u32, h as u32, image::ColorType::Rgba8).expect("write the diff image");
+    path
+}
+
 /// Mean absolute channel difference (0..255) and the share of pixels that differ by more than
 /// `tol` in some channel.
 pub fn diff(a: &[u8], b: &[u8], tol: u8) -> (f64, f64) {
