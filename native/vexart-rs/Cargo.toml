@@ -10,17 +10,27 @@ description = "PROTOTYPE pure-Rust frontend over vexart-core: arena node tree, t
 
 [dependencies]
 vexart-core = { path = "../vexart-core" }
-# Layout. Flexbox only: no grid/block/float, which drops `smallvec` and a lot of code.
-taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "content_size"] }
+# Layout. Flexbox and grid; no block/float.
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
 # Fine-grained signals/memos/effects, single-threaded and synchronous (see PROTOTYPE.md notes in the report).
 sycamore-reactive = "0.9"
 # ioctl(TIOCGWINSZ), termios raw mode, getrusage, mach task_info. Already in the workspace graph (via nix/wgpu).
 libc = "0.2"
+# Image decoding (PNG, JPEG, GIF first frame) on a worker thread; pixels go to the GPU and the CPU copy is dropped.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+
+# Markdown parsing for the `markdown` feature (CommonMark + GFM tables/strikethrough); no default features.
+pulldown-cmark = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
 flate2 = "1.1" # the example's PNG writer only; already a vexart-core dependency
 
 [features]
+default = ["styled", "framework"]
+framework = ["headless"]
+headless = []
+markdown = ["dep:pulldown-cmark"]
+styled = ["headless", "markdown"]
 gpu-tests = [] # run the GPU render test (needs a real adapter)
 count-alloc = [] # a counting global allocator for the benchmark example
 
@@ -29,5 +39,117 @@ name = "dashboard"
 path = "examples/dashboard.rs"
 
 [[example]]
+name = "hello"
+path = "examples/hello.rs"
+
+[[example]]
+name = "showcase"
+path = "examples/showcase.rs"
+required-features = ["styled"]
+
+[[example]]
+name = "app"
+path = "examples/app.rs"
+required-features = ["styled", "framework"]
+
+[[example]]
+name = "counter"
+path = "examples/counter.rs"
+required-features = ["styled", "framework"]
+
+[[example]]
 name = "interactive"
 path = "examples/interactive.rs"
+
+[[test]]
+name = "components_inputs"
+path = "tests/components_inputs.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "components_more"
+path = "tests/components_more.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "components_docs"
+path = "tests/components_docs.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "framework_router"
+path = "tests/framework_router.rs"
+required-features = ["framework"]
+
+[[test]]
+name = "framework_mount"
+path = "tests/framework_mount.rs"
+required-features = ["framework"]
+
+[[test]]
+name = "example_app"
+path = "tests/example_app.rs"
+required-features = ["styled", "framework"]
+
+[[test]]
+name = "editor_mouse"
+path = "tests/editor_mouse.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "tasks_data"
+path = "tests/tasks_data.rs"
+required-features = ["headless"]
+
+[[test]]
+name = "hooks"
+path = "tests/hooks.rs"
+required-features = ["headless"]
+
+[[test]]
+name = "theme_switch"
+path = "tests/theme_switch.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "example_counter"
+path = "tests/example_counter.rs"
+required-features = ["styled", "framework"]
+
+[[test]]
+name = "robustness"
+path = "tests/robustness.rs"
+
+[[example]]
+name = "scale"
+path = "examples/scale.rs"
+
+[[test]]
+name = "pty_lifecycle"
+path = "tests/pty_lifecycle.rs"
+required-features = ["styled", "framework"]
+
+[[example]]
+name = "classbench"
+path = "examples/classbench.rs"
+required-features = ["framework"]
+
+[[test]]
+name = "fonts"
+path = "tests/fonts.rs"
+required-features = ["headless"]
+
+[[example]]
+name = "visual_parity"
+path = "examples/visual_parity.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "scene_parity"
+path = "tests/scene_parity.rs"
+required-features = ["styled"]
+
+[[test]]
+name = "partial_emit"
+path = "tests/partial_emit.rs"
+required-features = ["styled"]

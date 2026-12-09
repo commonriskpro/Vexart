@@ -1,6 +1,7 @@
 // Typed parameters of the compositing operations. Plain Rust values: the C ABI packs the
 // same fields into float/word arrays and the shim converts at its boundary.
 
+use crate::composite::damage::PixelRect;
 use crate::context::TargetId;
 use crate::paint::{Radii, Rect};
 use bytemuck::{Pod, Zeroable};
@@ -105,7 +106,9 @@ pub struct ClippedRegion {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct ImageQuad {
-    /// Destination corners in pixels: top-left, top-right, bottom-right, bottom-left.
+    /// Destination corners in the target's clip space (x right and y up, both in -1..1), ordered
+    /// top-left, top-right, bottom-left, bottom-right (the vertex order of the two triangles, not a
+    /// perimeter walk). `LayerQuad::rect` builds them for a pixel rectangle.
     pub corners: [[f32; 2]; 4],
     pub opacity: f32,
     /// Positive values crop centred source UVs (cover); negative values inset destination
@@ -123,6 +126,24 @@ pub struct ImageQuad {
 pub struct LayerQuad {
     pub source: TargetId,
     pub quad: ImageQuad,
+}
+
+impl LayerQuad {
+    /// The unrotated layer: `source` drawn at `rect` (in the final target's pixels) of a
+    /// `target_width` x `target_height` target, at `opacity`. Builds the corners in the
+    /// order and clip-space coordinates the compositor expects.
+    pub fn rect(source: TargetId, rect: PixelRect, target_width: u32, target_height: u32, opacity: f32) -> Self {
+        let ndc = |x: u32, y: u32| [x as f32 / target_width as f32 * 2.0 - 1.0, 1.0 - y as f32 / target_height as f32 * 2.0];
+        Self {
+            source,
+            quad: ImageQuad {
+                corners: [ndc(rect.x, rect.y), ndc(rect.right(), rect.y), ndc(rect.x, rect.bottom()), ndc(rect.right(), rect.bottom())],
+                opacity,
+                fit: [0.0, 0.0],
+                radius: 0.0,
+            },
+        }
+    }
 }
 
 const _: () = {

@@ -285,3 +285,68 @@ pub extern "C" fn vexart_kitty_shm_cleanup_all() -> i32 {
         OK
     })
 }
+
+/// Configure partial (dirty-region) emission. EXPERIMENTAL; off unless called (or
+/// `VEXART_PARTIAL_EMIT` is set when the context is created).
+///
+/// `flags`: bit 0 enables the mode (0 disables it), bit 1 skips the functional probe (only
+/// for terminals known to take frame edits). `max_rects` and `max_area_percent` set the
+/// damage policy (0 keeps the default).
+#[no_mangle]
+pub extern "C" fn vexart_kitty_set_partial_emit(_ctx: u64, flags: u32, max_rects: u32, max_area_percent: u32) -> i32 {
+    ffi_guard!({
+        status(with_context(|ctx| {
+            if flags & 1 == 0 {
+                ctx.set_partial_emit(None);
+                return Ok(());
+            }
+            let mut config = vexart_core::PartialEmit { probe: flags & 2 == 0, ..Default::default() };
+            if max_rects > 0 {
+                config.policy.max_rects = max_rects.min(255) as u8;
+            }
+            if max_area_percent > 0 {
+                config.policy.max_area_percent = max_area_percent.min(100) as u8;
+            }
+            ctx.set_partial_emit(Some(config));
+            Ok(())
+        }))
+    })
+}
+
+/// Hand terminal input bytes to partial emission: the answer to its probe arms it, an error
+/// reply to a patch rejects it for the session. Observes only; the caller still handles the
+/// bytes. Cheap and non-blocking.
+///
+/// # Safety
+/// `bytes` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vexart_kitty_partial_observe_input(_ctx: u64, bytes: *const u8, len: u32) -> i32 {
+    ffi_guard!({
+        if len == 0 {
+            return OK;
+        }
+        if bytes.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let input = std::slice::from_raw_parts(bytes, len as usize);
+        status(with_context(|ctx| {
+            ctx.observe_terminal_input(input);
+            Ok(())
+        }))
+    })
+}
+
+/// Partial emission status: 0 off, 1 unprobed, 2 probing, 3 armed, 4 rejected; negative on error.
+#[no_mangle]
+pub extern "C" fn vexart_kitty_partial_status(_ctx: u64) -> i32 {
+    ffi_guard!({
+        match with_context(|ctx| Ok(ctx.partial_emit_status())) {
+            Ok(vexart_core::PartialStatus::Off) => 0,
+            Ok(vexart_core::PartialStatus::Unprobed) => 1,
+            Ok(vexart_core::PartialStatus::Probing) => 2,
+            Ok(vexart_core::PartialStatus::Armed) => 3,
+            Ok(vexart_core::PartialStatus::Rejected) => 4,
+            Err(error) => fail(error),
+        }
+    })
+}

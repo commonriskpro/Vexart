@@ -36,6 +36,8 @@ pub(crate) struct TargetRecord {
     /// Some(encoder) when a layer is active; None when rested.
     pub(crate) active_layer: Option<ActiveLayerRecord>,
     pub(crate) scissor: Option<[u32; 4]>,
+    /// What changed since the terminal last showed this target (partial emission).
+    pub(crate) ledger: crate::composite::damage::DamageLedger,
 }
 
 /// State held while a layer is open (between begin_layer and end_layer).
@@ -80,6 +82,7 @@ impl TargetRecord {
             height,
             active_layer: None,
             scissor: None,
+            ledger: Default::default(),
         }
     }
 
@@ -143,6 +146,29 @@ impl TargetRecord {
     pub(crate) fn unmap_all_staging(&mut self) {
         self.unmap_staging(0);
         self.unmap_staging(1);
+    }
+
+    /// Free the readback buffers and the bind group that points at them. They are created
+    /// again by `ensure_readback_buffers` at the next full readback, so a target that is not
+    /// read back for a while stops costing a frame of memory. Returns the bytes released.
+    /// A target with an open layer is left alone.
+    pub(crate) fn release_readback_buffers(&mut self) -> u64 {
+        if self.active_layer.is_some() {
+            return 0;
+        }
+        self.unmap_all_staging();
+        let released = [self.storage_buffer.as_ref(), self.staging_buffers[0].as_ref(), self.staging_buffers[1].as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|buffer| buffer.size())
+            .sum();
+        self.storage_buffer = None;
+        self.staging_buffers = [None, None];
+        self.staging_rx = [None, None];
+        self.uniform_buffer = None;
+        self.compute_bind_group = None;
+        self.readback_path = None;
+        released
     }
 
     /// Advance the ping-pong staging slot (alternating 0 and 1).
@@ -399,6 +425,11 @@ impl TargetRegistry {
         (count, bytes)
     }
 
+    /// Release the readback buffers of every target at rest; returns the bytes freed.
+    pub(crate) fn release_readback_buffers(&mut self) -> u64 {
+        self.targets.values_mut().map(TargetRecord::release_readback_buffers).sum()
+    }
+
     pub(crate) fn has_active_layers(&self) -> bool {
         self.targets
             .values()
@@ -504,8 +535,23 @@ impl TargetRegistry {
         handle: u64,
         load: LoadMode,
     ) -> crate::error::Result<()> {
+        self.begin_layer_tracked(device, handle, load, true)
+    }
+
+    /// `begin_layer`; `invalidate` says whether the caller may write anything the retained
+    /// partial-emission ledger does not know about (every caller but `recompose` does).
+    pub(crate) fn begin_layer_tracked(
+        &mut self,
+        device: &wgpu::Device,
+        handle: u64,
+        load: LoadMode,
+        invalidate: bool,
+    ) -> crate::error::Result<()> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
+        if invalidate {
+            rec.ledger.invalidate();
+        }
         if rec.active_layer.is_some() {
             return Err(Error::invalid("target already has an active layer"));
         }

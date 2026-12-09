@@ -18,7 +18,7 @@
 import { inflateSync } from "node:zlib"
 
 export interface ImageConsumerSummary {
-  /** Completed images (`a=T` or `a=f` ending with `m=0`). */
+  /** Completed images (`a=T`, `a=t` or `a=f` ending with `m=0`). */
   images: number
   /** Decoded pixel bytes, summed over completed images. */
   imageBytes: number
@@ -49,7 +49,12 @@ export function createImageSummary(): ImageConsumerSummary {
  * (anything with `t=s`, which belongs to the shm handler, and commands that
  * are not image transmissions) so the caller can count them elsewhere.
  */
-export function createImageHandler(summary: ImageConsumerSummary) {
+export interface ImageHandlerHooks {
+  /** A complete image command's pixels (inflated when `o=z`), with the control keys of its first chunk. */
+  onImage?: (control: string, pixels: Uint8Array) => void
+}
+
+export function createImageHandler(summary: ImageConsumerSummary, hooks: ImageHandlerHooks = {}) {
   let pending: Pending | null = null
 
   const fail = (message: string) => {
@@ -69,14 +74,16 @@ export function createImageHandler(summary: ImageConsumerSummary) {
     summary.imageBytes += pixels.length
     if (image.compressed) summary.compressedImages++
     pending = null
+    hooks.onImage?.(image.control, pixels)
   }
 
   const handle = (control: string, payload: Buffer) => {
     const action = key(control, "a")
     const more = key(control, "m")
-    const continuation = pending !== null && action === undefined
+    // Later chunks carry only m (and q); chunks of an animation frame also repeat a=f, per the spec.
+    const continuation = pending !== null && key(control, "i") === undefined && (action === undefined || action === "f")
     if (!continuation) {
-      if (key(control, "t") === "s" || (action !== "T" && action !== "f")) return false
+      if (key(control, "t") === "s" || (action !== "T" && action !== "f" && action !== "t")) return false
       if (pending) fail(`image ${pending.control} was not terminated (m=0) before the next command`)
       const width = Number(key(control, "s"))
       const height = Number(key(control, "v"))

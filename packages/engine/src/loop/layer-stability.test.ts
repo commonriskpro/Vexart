@@ -434,8 +434,14 @@ afterEach(cleanGlobals)
 // other 132 frames, and the auto-layer set of every one of the 160 frames, are
 // byte-identical to the previous implementation (digest "6afcb79e" under the
 // legacy always-wake policy, reproducible with setLegacyPointerWake(true)).
+//
+// The recorded frames include the per-node damage rectangles. In the default path they are the
+// historical ones (layout box, plus 32 px for pointer/state changes); only while partial emission
+// is requested are they the node's effect-expanded bounds (loop/damage-bounds.ts), which has its
+// own digest below (it also records the extra repaints partial emission makes). The default digest therefore must not move with partial-emission work.
 const EXPECTED_DIGEST = "c814bbf2"
 const EXPECTED_AUTO_FRAMES = 103
+const EXPECTED_PARTIAL_DIGEST = "e7eec775"
 
 describe("scripted scene: layer assignments and render commands", () => {
   test("deterministic across runs", () => {
@@ -451,5 +457,18 @@ describe("scripted scene: layer assignments and render commands", () => {
     if (process.env.RECORD_LAYER_DIGEST) console.log(`RECORDED digest=${a.digest} autoFrames=${a.autoFrames} auto=${[...new Set(a.layerFrames)].join("|")}`)
     expect(a.autoFrames).toBe(EXPECTED_AUTO_FRAMES)
     expect(a.digest).toBe(EXPECTED_DIGEST)
+  })
+
+  test("with partial emission requested, damage rectangles are the effect-expanded bounds", () => {
+    const previous = process.env.VEXART_PARTIAL_EMIT
+    process.env.VEXART_PARTIAL_EMIT = "1"
+    try {
+      const a = recordScene()
+      expect(a.autoFrames).toBe(EXPECTED_AUTO_FRAMES)
+      expect(a.digest).toBe(EXPECTED_PARTIAL_DIGEST)
+    } finally {
+      if (previous === undefined) delete process.env.VEXART_PARTIAL_EMIT
+      else process.env.VEXART_PARTIAL_EMIT = previous
+    }
   })
 })

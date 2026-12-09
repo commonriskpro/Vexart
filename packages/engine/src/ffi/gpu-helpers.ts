@@ -8,7 +8,7 @@
 
 import { transformBounds } from "./matrix"
 import type { EffectRenderOp, RectangleRenderOp, RenderGraphOp } from "./render-graph"
-import type { TransformQuad } from "./damage"
+import type { DamageRect, TransformQuad } from "./damage"
 import type { VexartTargetHandle, VexartImageHandle, GpuRasterImage } from "./gpu-composite-ops"
 
 // ── Record types (used by cache Maps inside createGpuRendererBackend) ─────
@@ -31,6 +31,11 @@ export type RenderedLayerRecord = {
   isBackground: boolean
   subtreeTransform: TransformQuad | null
   opacity: number
+  /**
+   * Screen region whose pixels changed since the previous frame (partial emission).
+   * `null`: the layer was reused untouched. `undefined`: unknown, so the whole layer.
+   */
+  dirty?: DamageRect | readonly DamageRect[] | null
 }
 
 export type ImageRecord = {

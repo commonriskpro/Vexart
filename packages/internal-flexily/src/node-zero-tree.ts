@@ -263,6 +263,7 @@ export function resetNode(node: Node): void {
   node._hasNewLayout = false
   node._calcGen = 0
   node._lastCalcW = NaN
+  node._lastCalcGen = 0
   node._lastCalcH = NaN
   node._lastCalcDir = 0
 }

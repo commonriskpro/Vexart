@@ -8,6 +8,9 @@
 //! `--script` is the headless mode: it feeds synthetic input bytes (wheel, click, typing, hover),
 //! prints the resulting state and writes small PNGs (initial, scrolled, typed, hover) to OUTDIR.
 
+#[path = "common/png.rs"]
+mod png_out;
+use png_out::png;
 use std::time::Duration;
 use vexart_core::TransportMode;
 use vexart_rs::reactive::{create_signal, Signal};
@@ -19,11 +22,11 @@ const BG: u32 = 0x0a0a0aff;
 const PANEL: u32 = 0x141414ff;
 const LINE: u32 = 0x2a2a2aff;
 
-struct Model {
-    count: Signal<i32>,
-    selected: Signal<usize>,
-    input: Signal<String>,
-    clock: Signal<u32>,
+pub(crate) struct Model {
+    pub(crate) count: Signal<i32>,
+    pub(crate) selected: Signal<usize>,
+    pub(crate) input: Signal<String>,
+    pub(crate) clock: Signal<u32>,
 }
 
 fn item(i: usize, selected: Signal<usize>) -> El {
@@ -66,15 +69,7 @@ fn view(m: &Model) -> El {
                 .child(button("reset", move || count.set(0))),
         )
         .child(text("name").size(12.0).color(rgba(0x737373ff)))
-        .child(
-            boxed()
-                .width(px(280.0))
-                .padding_xy(10.0, 7.0)
-                .radius(6.0)
-                .bg(rgba(PANEL))
-                .border(Border { width: 1.0, color: rgba(0x404040ff) })
-                .child(text_input(input, "type here")),
-        )
+        .child(text_input(input, "type here").width(px(280.0)))
         .child(text(move || format!("hello, {}", input.get_clone())).color(rgba(0xa3a3a3ff)))
         .child(text(move || format!("selected: item {:03}", selected.get())).color(rgba(0xa3a3a3ff)))
         .child(text(move || format!("clock: {} s", clock.get())).color(rgba(0x737373ff)));
@@ -89,7 +84,7 @@ fn view(m: &Model) -> El {
         .child(boxed().row().gap(16.0).height(Dim::Pct(100.0)).child(list).child(side))
 }
 
-fn build(config: AppConfig) -> (App, Model) {
+pub(crate) fn build(config: AppConfig) -> (App, Model) {
     let mut slot = None;
     let app = App::new(config, || {
         let m = Model { count: create_signal(0), selected: create_signal(0), input: create_signal(String::new()), clock: create_signal(0) };
@@ -101,7 +96,7 @@ fn build(config: AppConfig) -> (App, Model) {
     (app, slot.unwrap())
 }
 
-fn sgr(button: u32, x: u32, y: u32, press: bool) -> Vec<u8> {
+pub(crate) fn sgr(button: u32, x: u32, y: u32, press: bool) -> Vec<u8> {
     format!("\x1b[<{};{};{}{}", button, x + 1, y + 1, if press { 'M' } else { 'm' }).into_bytes()
 }
 
@@ -137,14 +132,18 @@ fn script(dir: &str) {
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut tick = false;
+    let mut panic_after = None::<u64>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--tick" => tick = true,
+            // Test hook (tests/pty_lifecycle.rs): panic inside the run loop after N milliseconds,
+            // to check that the terminal is restored on a panic.
+            "--panic-after" => panic_after = Some(args.next().and_then(|v| v.parse().ok()).expect("--panic-after MILLIS")),
             "--script" => return script(&args.next().expect("--script OUTDIR")),
             other => panic!("unknown flag {other}"),
         }
     }
-    let (mut app, m) = build(AppConfig::default());
+    let (mut app, m) = build(AppConfig::from_env());
     // No timer unless asked: an idle app must not wake up.
     if tick {
         app.in_root(|| {
@@ -152,54 +151,10 @@ fn main() {
             timers::set_interval(Duration::from_secs(1), move || clock.set(clock.get_clone_untracked() + 1));
         });
     }
+    if let Some(ms) = panic_after {
+        app.in_root(|| {
+            timers::set_timeout(Duration::from_millis(ms), || panic!("--panic-after: deliberate panic for the terminal-restore test"));
+        });
+    }
     runtime::run(&mut app, TermOptions::interactive()).expect("run");
-}
-
-fn png(path: &str, rgba: &[u8], w: usize, h: usize, scale: usize) {
-    use std::io::Write;
-    let (ow, oh) = (w / scale, h / scale);
-    let mut raw = Vec::with_capacity((ow * 4 + 1) * oh);
-    for y in 0..oh {
-        raw.push(0);
-        for x in 0..ow {
-            let mut acc = [0u32; 4];
-            for dy in 0..scale {
-                for dx in 0..scale {
-                    let o = ((y * scale + dy) * w + x * scale + dx) * 4;
-                    for c in 0..4 {
-                        acc[c] += rgba[o + c] as u32;
-                    }
-                }
-            }
-            raw.extend(acc.iter().map(|&a| (a / (scale * scale) as u32) as u8));
-        }
-    }
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    z.write_all(&raw).unwrap();
-    let data = z.finish().unwrap();
-    let mut crc_table = [0u32; 256];
-    for (n, slot) in crc_table.iter_mut().enumerate() {
-        let mut c = n as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
-        }
-        *slot = c;
-    }
-    let crc = |bytes: &[u8]| !bytes.iter().fold(!0u32, |c, &b| crc_table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8));
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |kind: &[u8; 4], body: &[u8]| {
-        out.extend((body.len() as u32).to_be_bytes());
-        let mut b = kind.to_vec();
-        b.extend(body);
-        out.extend(&b);
-        out.extend(crc(&b).to_be_bytes());
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend((ow as u32).to_be_bytes());
-    ihdr.extend((oh as u32).to_be_bytes());
-    ihdr.extend([8, 6, 0, 0, 0]);
-    chunk(b"IHDR", &ihdr);
-    chunk(b"IDAT", &data);
-    chunk(b"IEND", &[]);
-    std::fs::write(path, out).unwrap();
 }

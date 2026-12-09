@@ -121,6 +121,16 @@ impl CommandBuffer {
         })
     }
 
+    /// The kind and wire bytes of the most recently appended instance, `None` when the buffer
+    /// is empty. A frontend that tracks what each draw call changes (for damage regions) hashes
+    /// exactly what it just pushed instead of re-listing the fields it set.
+    pub fn last_instance(&self) -> Option<(u16, &[u8])> {
+        let batch = self.batches.last()?;
+        let stride = batch.len / batch.count.max(1) as usize;
+        let end = batch.offset + batch.len;
+        Some((batch.kind, &self.staging[end - stride..end]))
+    }
+
     /// Write the packed paint graph (`wire` format) for this buffer into `out`, replacing
     /// its contents: the 16-byte header, then each batch as an 8-byte prefix and its
     /// instances. This is the single Rust definition of the format that `decode` reads

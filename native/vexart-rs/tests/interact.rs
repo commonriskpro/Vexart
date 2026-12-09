@@ -148,22 +148,22 @@ fn test_ctrl_c_requests_quit_unless_handled() {
 fn test_wheel_scrolls_the_container_under_the_pointer_and_bubbles_out() {
     let mut a = app(300, 300, || {
         boxed().column().width(px(300.0)).height(px(300.0)).scroll_y().children((
-            boxed().height(100.0).bg(rgba(0x222222ff)),
-            boxed().column().height(100.0).scroll_y().children((0..10).map(|_| boxed().height(30.0)).collect::<Vec<_>>()),
-            boxed().height(400.0).bg(rgba(0x333333ff)),
+            boxed().height(100.0).stretch().bg(rgba(0x222222ff)),
+            boxed().column().height(100.0).scroll_y().children((0..10).map(|_| boxed().height(30.0).stretch()).collect::<Vec<_>>()),
+            boxed().height(400.0).stretch().bg(rgba(0x333333ff)),
         ))
     });
     a.build_only();
     let outer = scene_root(&a);
     let inner = kids(&a)[1];
-    // Wheel over the inner list scrolls it (3 ticks * 48px = 144, max 200).
+    // Wheel over the inner list scrolls it (3 ticks * 16px = 48, max 200).
     a.feed(&sgr(65, 10, 150, true));
     a.feed(&sgr(65, 10, 150, true));
     a.feed(&sgr(65, 10, 150, true));
-    assert_eq!(a.tree().scroll_offset(inner), [0.0, 144.0]);
+    assert_eq!(a.tree().scroll_offset(inner), [0.0, 48.0]);
     assert_eq!(a.tree().scroll_offset(outer), [0.0, 0.0]);
     // At its end the inner list passes the wheel to the outer container.
-    for _ in 0..3 {
+    for _ in 0..14 {
         a.feed(&sgr(65, 10, 150, true));
     }
     assert_eq!(a.tree().scroll_offset(inner), [0.0, 200.0]);
@@ -193,7 +193,7 @@ fn test_wheel_handler_can_prevent_the_default_scroll() {
     });
     a.build_only();
     a.feed(&sgr(65, 10, 10, true));
-    assert_eq!(*seen.borrow(), vec![(0.0, 48.0)]);
+    assert_eq!(*seen.borrow(), vec![(0.0, 16.0)]);
     assert_eq!(a.tree().scroll_offset(scene_root(&a)), [0.0, 0.0]);
 }
 
@@ -201,8 +201,8 @@ fn test_wheel_handler_can_prevent_the_default_scroll() {
 fn test_arrow_and_page_keys_scroll_the_focused_lists_container() {
     let mut a = app(200, 100, || {
         boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((
-            boxed().height(30.0).focusable(),
-            boxed().height(500.0),
+            boxed().height(30.0).stretch().focusable(),
+            boxed().height(500.0).stretch(),
         ))
     });
     a.build_only();
@@ -221,7 +221,7 @@ fn test_arrow_and_page_keys_scroll_the_focused_lists_container() {
 #[test]
 fn test_focusing_an_offscreen_node_scrolls_it_into_view() {
     let mut a = app(200, 100, || {
-        boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..10).map(|_| boxed().height(40.0).focusable()).collect::<Vec<_>>())
+        boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..10).map(|_| boxed().height(40.0).stretch().focusable()).collect::<Vec<_>>())
     });
     a.build_only();
     let list = scene_root(&a);
@@ -375,4 +375,52 @@ fn test_synthetic_resize_input_is_reported() {
     a.dispatch_input(vexart_rs::Input::Resize);
     assert!(a.take_resize_request());
     assert!(!a.take_resize_request());
+}
+
+#[test]
+fn test_focus_scope_traps_tab_and_clicks_and_restores_on_pop() {
+    let mut a = app(200, 100, || {
+        boxed().row().children((
+            boxed().width(px(40.0)).height(px(40.0)).focusable(),
+            boxed().column().width(px(80.0)).children((boxed().height(px(20.0)).focusable(), boxed().height(px(20.0)).focusable())),
+        ))
+    });
+    a.build_only();
+    let root = scene_root(&a);
+    let outside = kids(&a)[0];
+    let dialog = kids(&a)[1];
+    let inner: Vec<_> = a.tree().children(dialog).collect();
+    a.feed(b"\t");
+    assert_eq!(a.focused(), Some(outside));
+    a.push_focus_scope(dialog);
+    assert_eq!(a.focused(), Some(inner[0]), "focus moves into the scope");
+    a.feed(b"\t");
+    a.feed(b"\t");
+    assert_eq!(a.focused(), Some(inner[0]), "Tab wraps inside the scope");
+    // A click outside the scope does not take focus.
+    a.feed(&sgr(0, 10, 10, true));
+    a.feed(&sgr(0, 10, 10, false));
+    assert_eq!(a.focused(), Some(inner[0]));
+    a.pop_focus_scope();
+    assert_eq!(a.focused(), Some(outside), "the previous focus comes back");
+    let _ = root;
+}
+
+#[test]
+fn test_wheel_tick_is_one_cell_and_the_per_frame_cap_limits_a_burst() {
+    use vexart_core::{Gpu, TransportMode};
+    use vexart_rs::{App, AppConfig, Presentation};
+    let mut a = App::new(
+        AppConfig { width: 200, height: 100, gpu: Gpu::Lazy, transport: TransportMode::Direct, presentation: Presentation::Discard, scroll_speed: Some(2.0), ..AppConfig::default() },
+        || boxed().column().width(px(200.0)).height(px(100.0)).scroll_y().children((0..20).map(|_| boxed().height(30.0).shrink(0.0).stretch()).collect::<Vec<_>>()),
+    )
+    .expect("lazy");
+    a.update();
+    for _ in 0..14 {
+        a.feed(&sgr(65, 10, 10, true));
+    }
+    assert_eq!(a.tree().scroll_offset(scene_root(&a))[1], 32.0, "two lines of 16 px in one frame");
+    a.update();
+    a.feed(&sgr(65, 10, 10, true));
+    assert_eq!(a.tree().scroll_offset(scene_root(&a))[1], 48.0, "the next frame moves again");
 }

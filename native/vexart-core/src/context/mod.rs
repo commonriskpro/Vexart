@@ -47,6 +47,7 @@
 // waiting for another thread, and the lock is held across a GPU readback exactly as
 // the paint lock always was.
 
+mod partial;
 mod present;
 mod text;
 
@@ -54,11 +55,13 @@ use crate::composite::{
     self, BackdropFilter, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
 };
 use crate::error::{Error, Result};
+use crate::kitty::partial::PartialEmit;
 use crate::kitty::transport::{Transport, TransportMode};
 use crate::kitty::writer::Sink;
 use crate::paint::{Color, CommandBuffer, Dispatch, LoadMode, PaintContext};
 use crate::types::FrameStats;
 
+pub use partial::Recomposed;
 pub use present::*;
 pub use text::*;
 
@@ -180,17 +183,34 @@ pub struct ContextConfig {
     pub transport: TransportMode,
     pub output: Output,
     pub gpu: Gpu,
+    /// EXPERIMENTAL dirty-region emission (see `PartialEmit`). `None` (the default) keeps
+    /// today's full-frame emission byte for byte. An embedder that wants the mode sets
+    /// `Some(PartialEmit::default())`, or starts from `ContextConfig::from_env()` to honour
+    /// the `VEXART_PARTIAL_EMIT` environment variable the way the C shim does.
+    pub partial_emit: Option<PartialEmit>,
 }
 
 impl Default for ContextConfig {
-    /// The default budget, direct transport to stdout, GPU created up front.
+    /// The default budget, direct transport to stdout, GPU created up front. Pure: it reads
+    /// nothing from the environment (see `from_env`).
     fn default() -> Self {
         Self {
             budget_bytes: DEFAULT_BUDGET_BYTES,
             transport: TransportMode::Direct,
             output: Output::Stdout,
             gpu: Gpu::Eager,
+            partial_emit: None,
         }
+    }
+}
+
+impl ContextConfig {
+    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (see
+    /// `PartialEmit::from_env`). What the C ABI shim builds its contexts from, so the
+    /// TypeScript engine's `VEXART_PARTIAL_EMIT=1` keeps working; a Rust embedder calls it
+    /// explicitly, or sets the fields itself.
+    pub fn from_env() -> Self {
+        Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
     }
 }
 
@@ -220,6 +240,7 @@ impl Context {
             Output::Discard => Transport::with_writer(Box::new(crate::kitty::writer::DiscardSink)),
         };
         transport.set_mode(config.transport);
+        transport.partial.configure(config.partial_emit);
         let mut context = Self {
             paint: None,
             transport,
@@ -332,6 +353,30 @@ impl Context {
         Ok(())
     }
 
+    /// Give back the memory that only exists to make the next frame cheaper: pooled textures,
+    /// the full-frame readback buffers, the regional readback pool, the text-run cache and the
+    /// compression workers and caches. Freed heap goes back to the allocator, which keeps the
+    /// pages it shares with live blocks (measured: `malloc_zone_pressure_relief` returned
+    /// nothing after a trim), so the GPU buffers are what a trim gives back to the system. Nothing the terminal or the caller can observe changes;
+    /// each of these is rebuilt on demand, so the first frame after a trim costs a little more.
+    /// Call it when the application has been idle, never between `begin_layer` and `end_layer`
+    /// (a target with an open layer keeps its buffers). Returns the GPU bytes released.
+    pub fn trim(&mut self) -> u64 {
+        self.text.trim();
+        self.transport.trim();
+        let released = match self.paint.as_mut() {
+            None => 0,
+            Some(paint) => {
+                let pooled = paint.texture_pool.total_bytes as u64;
+                paint.texture_pool.clear();
+                let regional = paint.regional_pool.take().map_or(0, |pool| pool.capacity_bytes * 3);
+                let readback = paint.targets.release_readback_buffers();
+                pooled + regional + readback
+            }
+        };
+        released
+    }
+
     /// Begin a render layer on `target`; its first pass clears or loads per `load`.
     pub fn begin_layer(&mut self, target: TargetId, load: LoadMode) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
@@ -363,6 +408,7 @@ impl Context {
     /// by `submit`, without a buffer of your own.
     pub fn dispatch(&mut self, target: TargetId, graph: &[u8]) -> Result<Dispatch> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         paint.dispatch(target.0, graph)
     }
 
@@ -370,6 +416,7 @@ impl Context {
     /// one render pass (or the target's active layer pass).
     pub fn submit(&mut self, target: TargetId, commands: &CommandBuffer) -> Result<FrameStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         paint.submit(target.0, commands)
     }
 
@@ -503,6 +550,7 @@ impl Context {
         clear: Color,
     ) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_render_image_layer(paint, target.0, image.0, x, y, w, h, z, clear)
     }
 
@@ -516,6 +564,7 @@ impl Context {
     ) -> Result<()> {
         let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_render_image_transform_layer(paint, target.0, image.0, &instance, clear)
     }
 
@@ -529,6 +578,7 @@ impl Context {
     ) -> Result<()> {
         let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_update_uniform(paint, target.0, source.0, &instance, clear)
     }
 
@@ -540,6 +590,7 @@ impl Context {
         // `LayerQuad` and the batch item share one layout, so this is a view, not a copy.
         let items: &[BridgeLayerBatchItem] = bytemuck::cast_slice(items);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_layers_batch(paint, target.0, items)
     }
 
@@ -575,6 +626,7 @@ impl Context {
     /// Fused clipped-region composite. Consumes `src` on success.
     pub fn render_clipped_region(&mut self, dest: TargetId, src: TargetId, region: ClippedRegion) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, dest);
         composite::composite_render_clipped_region(paint, dest.0, src.0, region)
     }
 
@@ -585,11 +637,12 @@ impl Context {
     }
 
     /// Blocking GPU→CPU readback of a whole target as RGBA8 into `dst`
-    /// (needs `width*height*4` bytes).
+    /// (needs `width*height*4` bytes). The stats describe the readback itself: `draw_calls`
+    /// is the one pack dispatch, `primitives` the pixels read, `gpu_time_us` the time until the
+    /// GPU's result was mapped and `cpu_time_us` the whole call.
     pub fn readback_rgba(&mut self, target: TargetId, dst: &mut [u8]) -> Result<FrameStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
-        composite::readback_rgba(paint, target.0, dst)?;
-        Ok(FrameStats::default())
+        composite::readback_rgba(paint, target.0, dst)
     }
 
     /// Render `commands` onto a fresh `width` x `height` target whose first pass is `load`,
@@ -656,6 +709,14 @@ impl Context {
     }
 }
 
+/// Something other than `Context::recompose` may write `target`: the partial-emission ledger
+/// can no longer vouch for its pixels.
+fn invalidate(paint: &mut PaintContext, target: TargetId) {
+    if let Some(record) = paint.targets.get_mut(target.0) {
+        record.ledger.invalidate();
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         self.reset();
@@ -669,3 +730,7 @@ mod tests;
 #[cfg(test)]
 #[path = "font_tests.rs"]
 mod font_tests;
+
+#[cfg(test)]
+#[path = "partial_tests.rs"]
+mod partial_tests;

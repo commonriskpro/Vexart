@@ -5,6 +5,8 @@
 boundary after DEC-014 restored TypeScript ownership of scene, layout, render
 graph, and event dispatch. Target and migration descriptions are historical
 context unless current code and focused checks confirm them.
+A second, experimental pure-Rust frontend (`native/vexart-rs`) shares the engine;
+see [DEC-016](./decisions/DEC-016-pure-rust-frontend.md) (proposed).
 **Owner**: Founder (solo developer)
 **Companion to**: [API-POLICY](./API-POLICY.md), [packages](./packages/README.md)
 
@@ -155,6 +157,23 @@ stop.
                  └──────────┘
 ```
 
+The diagram above is the TypeScript frontend, the supported product path. A
+second, experimental frontend, `native/vexart-rs`, is written in pure Rust and
+replaces everything above `libvexart` with in-process Rust:
+
+```
+Rust app → vexart-rs (arena tree, taffy layout, sycamore-reactive signals, builders)
+         → vexart-core (Rust API, direct calls: no FFI, no snapshot/writeback)
+         → paint / composite / Kitty encoding / SHM-direct transport → Terminal
+```
+
+Both frontends sit on the same `vexart-core`; `libvexart` is only the C ABI shim
+the TypeScript engine loads. They share no scene graph, and their output is not
+guaranteed to be pixel-identical. Status, rationale and exit criteria are in
+[DEC-016](./decisions/DEC-016-pure-rust-frontend.md), which is a proposal
+awaiting owner confirmation; the Rust frontend is experimental and has been
+validated on a real terminal only manually in Ghostty.
+
 The retained `TGENode` scene/layout tree is internal to the TypeScript engine.
 The approved public node boundary is being narrowed to expose only the cached
 `NodeHandle` through refs; there is no public raw-node alternative.
@@ -203,6 +222,8 @@ Vexart ships exactly **two runtime artifacts**:
 
 No other binaries exist. No other languages. If a task proposes adding a third runtime artifact, it requires a PRD amendment.
 
+This rule describes the npm-distributed TypeScript product. The experimental Rust frontend (`native/vexart-rs`, `publish = false`) is built from the workspace as a native binary and is not part of that distribution (DEC-016, proposed).
+
 ### 2.4 Language-to-layer mapping
 
 | Layer | Language | Why |
@@ -231,8 +252,12 @@ Allowed Rust hot-path responsibilities:
 
 Forbidden target-state responsibilities:
 
-- Rust must not own scene graph state, layout writeback, render graph
-  generation, or event dispatch without a new PRD decision superseding DEC-014.
+- For the TypeScript frontend, Rust must not own scene graph state, layout
+  writeback, render graph generation, or event dispatch without a new PRD
+  decision superseding DEC-014. This forbids the Rust-retained hybrid (a
+  TypeScript reconciler over a Rust-owned scene, with snapshot/writeback across
+  the FFI). It does not forbid the pure-Rust frontend, where reactivity, tree
+  and layout are all Rust and call `vexart-core` in-process (DEC-016, proposed).
 - TypeScript must not receive full-frame or layer RGBA buffers for normal terminal presentation.
 
 ---
@@ -1016,7 +1041,7 @@ export function getRendererResourceStats(): {
 - Terminal UIs have small node counts (50-500 typical). Parallelism overhead > gain.
 - Input latency is already below perception threshold with the adaptive loop + boost windows.
 
-If profiling in v1.x shows the JS thread saturated, the solution is to optimize TS scene/layout/event work or split JS user-visible tasks across frames. Moving scene/layout/render/event ownership back to Rust requires new benchmark evidence and a new PRD decision superseding DEC-014.
+If profiling in v1.x shows the JS thread saturated, the solution is to optimize TS scene/layout/event work or split JS user-visible tasks across frames. Moving scene/layout/render/event ownership of the TypeScript frontend back to Rust requires new benchmark evidence and a new PRD decision superseding DEC-014. The separate pure-Rust frontend is a different path and does not do that (DEC-016, proposed).
 
 ---
 
@@ -1483,6 +1508,7 @@ This section documents deviations between the current v0.1 codebase and the targ
 | Runtime font atlases limited to 15 ids | Unlimited (governed by `ResourceManager` budget) | Phase 2b |
 | TS owns layer GPU target handles and terminal image IDs | Rust `LayerRegistry` owns target/image lifecycle and resource accounting | Native layer registry |
 | Native ownership plan for scene graph / layout / render graph / event dispatch | Reverted; TS owns scene graph, reactivity, Flexily layout, render graph, and event dispatch | DEC-014 / Phase 14 |
+| Rust-retained hybrid (the rejected design) versus a pure-Rust frontend | Hybrid stays rejected. A separate pure-Rust frontend, `native/vexart-rs`, exists as experimental over `vexart-core` with no FFI or writeback | DEC-014 / DEC-016 (proposed) |
 | Native scene/layout/render/event experimental flags | Removed from public `mount()` API | DEC-014 / Phase 14 |
 | Paint/composite/transport in TS hot path | Rust owns WGPU paint, composite, Kitty encoding, SHM/direct transport, and image assets (canvas is rasterized in TS and uploaded as RGBA) | DEC-014 / Phase 14 |
 

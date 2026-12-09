@@ -4,6 +4,17 @@ fn fp(label: &str) {
     eprintln!("{label:<34} rss {:>6.1} MB  footprint {:>6.1} MB", rss as f64 / 1048576.0, foot as f64 / 1048576.0);
 }
 fn main() {
+    if std::env::args().any(|a| a == "--sizes") {
+        use std::mem::size_of;
+        eprintln!("vexart_rs::tree::Node      {}", size_of::<vexart_rs::tree::Node>());
+        eprintln!("vexart_rs::style::Style    {}", size_of::<vexart_rs::style::Style>());
+        eprintln!("vexart_rs::style::TextStyle {}", size_of::<vexart_rs::style::TextStyle>());
+        eprintln!("vexart_rs::tree::Ext       {}", size_of::<vexart_rs::tree::Ext>());
+        eprintln!("taffy::Style               {}", size_of::<taffy::Style>());
+        eprintln!("taffy::Layout              {}", size_of::<taffy::Layout>());
+        eprintln!("taffy::Cache               {}", size_of::<taffy::Cache>());
+        return;
+    }
     fp("process start");
     let mut core = Context::new(ContextConfig { transport: TransportMode::Direct, output: Output::Discard, ..ContextConfig::default() }).unwrap();
     fp("Context::new (device, eager)");
@@ -31,5 +42,9 @@ fn main() {
     core.set_transport_mode(TransportMode::Shm);
     for _ in 0..5 { let (h, _) = core.emit_frame_shm_owned(t, 1).unwrap(); core.shm_release(h, true).unwrap(); }
     fp("5 shm emits");
+    if let Some(secs) = std::env::var("MEMPROBE_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+        eprintln!("holding {secs}s (pid {}) for vmmap/footprint", std::process::id());
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
     eprintln!("peak rss {:.1} MB", vexart_rs::sys::peak_rss() as f64 / 1048576.0);
 }

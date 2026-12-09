@@ -5,7 +5,7 @@
 
 use crate::events::Input;
 use crate::input::{MouseCoords, Parser};
-use crate::paint::PaintScratch;
+use crate::paint::{Op, PaintScratch};
 use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
 use crate::tree::{Change, Node, NodeId, Tree};
@@ -13,9 +13,39 @@ use crate::ui::El;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
-    Color, Context, ContextConfig, Gpu, LayoutOptions, LoadMode, Output, Result, ShmHandle, Sink, TargetId,
-    TransportMode, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LayoutOptions, LoadMode, Output, PartialEmit,
+    PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode, WhiteSpaceMode, WordBreakMode,
 };
+
+/// What `draw` returns to when a surface closes.
+struct Parent {
+    target: TargetId,
+    scissor: Option<[u32; 4]>,
+    size: (u32, u32),
+}
+
+/// Where `draw` is: the target being drawn on, its scissor, and the enclosing surfaces.
+struct DrawRun {
+    target: TargetId,
+    scissor: Option<[u32; 4]>,
+    size: (u32, u32),
+    /// The parents of the open surfaces: target, its scissor and size.
+    stack: Vec<Parent>,
+    /// Surfaces already composited, kept alive until their parent's pass is submitted.
+    deferred: Vec<TargetId>,
+    /// Processed (filtered / masked) images the parent's open pass still samples; they go back
+    /// to the pool once that pass is submitted, or a later copy would overwrite them first.
+    images: Vec<vexart_core::ImageId>,
+    glyphs: u32,
+}
+
+/// The vectors of a `DrawRun`, kept by the app between frames.
+#[derive(Default)]
+struct DrawSpare {
+    stack: Vec<Parent>,
+    deferred: Vec<TargetId>,
+    images: Vec<vexart_core::ImageId>,
+}
 
 /// Where Kitty bytes go.
 pub enum Presentation {
@@ -23,23 +53,57 @@ pub enum Presentation {
     Stdout,
     /// Nowhere (frames are still read back and encoded).
     Discard,
+    /// Kitty bytes go to this sink.
     Writer(Sink),
 }
 
+/// Construction options of an `App`.
 pub struct AppConfig {
     /// Target size in pixels.
     pub width: u32,
+    /// Target height in pixels.
     pub height: u32,
+    /// How frames reach the terminal (SHM ring or direct payload).
     pub transport: TransportMode,
+    /// Where the encoded frames are written.
     pub presentation: Presentation,
+    /// GPU memory budget in bytes for retained resources.
     pub budget_bytes: u64,
+    /// Color the frame is cleared to before drawing.
     pub clear: Color,
+    /// Kitty graphics image id the frame is transmitted under.
     pub kitty_image_id: u32,
     /// `Gpu::Lazy` builds no device until something is drawn: input, focus, layout and tree
     /// logic run without an adapter (headless tests).
     pub gpu: Gpu,
-    /// Pixels one wheel tick scrolls.
+    /// Pixels one wheel tick scrolls: the terminal's cell height, like the TypeScript engine
+    /// (the run loop sets the real one; 16 until then).
     pub wheel_step: f32,
+    /// Most lines (of `wheel_step` pixels) the wheel may scroll between two frames, like the
+    /// TypeScript engine's `scrollSpeed`; `None` accumulates every tick.
+    pub scroll_speed: Option<f32>,
+    /// Opt in to partial emission: the frontend works out which pixels changed, recomposes only
+    /// those and sends them to the terminal as Kitty animation-frame patches; a frame where
+    /// nothing changed sends nothing. `None` (the default) presents every frame whole, exactly
+    /// as before. The terminal must confirm support first (see [`PartialEmit`]), and until it
+    /// does, frames stay whole. [`AppConfig::from_env`] reads `VEXART_PARTIAL_EMIT`.
+    pub partial_emit: Option<PartialEmit>,
+    /// Present every frame whole, whatever `partial_emit` says (the TypeScript compositor's
+    /// `fullFramesOnly`): inside tmux the frame goes out through the placeholder path and no
+    /// image the terminal holds is patched in place. [`AppConfig::from_env`] sets it from the
+    /// environment; the framework sets it from the terminal capabilities. `false` by default.
+    pub full_frames_only: bool,
+}
+
+impl AppConfig {
+    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (`1`,
+    /// `true` or `on` enable partial emission with the capability probe, `force` without it),
+    /// read the way the TypeScript engine's native shim reads it. `AppConfig::default()` never
+    /// reads the environment.
+    pub fn from_env() -> Self {
+        let full_frames_only = crate::term::in_tmux(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+        Self { partial_emit: PartialEmit::from_env(), full_frames_only, ..Self::default() }
+    }
 }
 
 impl Default for AppConfig {
@@ -53,7 +117,10 @@ impl Default for AppConfig {
             clear: Color::rgba(0, 0, 0, 255),
             kitty_image_id: 1,
             gpu: Gpu::Eager,
-            wheel_step: 48.0,
+            wheel_step: 16.0,
+            scroll_speed: None,
+            partial_emit: None,
+            full_frames_only: false,
         }
     }
 }
@@ -69,12 +136,22 @@ pub struct FrameTimes {
     pub submit_ns: u64,
     /// Readback (waits for the GPU) + Kitty encode + write.
     pub present_ns: u64,
+    /// Dirty commands applied this frame.
     pub applied: u32,
+    /// Draw batches submitted this frame.
     pub batches: u32,
     /// Draw segments (scissor/z-order boundaries): 1 in the common case.
     pub segments: u32,
+    /// Glyphs drawn this frame.
     pub glyphs: u32,
+    /// Bytes of the encoded frame payload.
     pub payload_bytes: u64,
+    /// How the frame was recomposed when partial emission is on (`None`: it is off, and the
+    /// frame was drawn straight onto the presented target).
+    pub recomposed: Option<Recomposed>,
+    /// Pixels in the damage rectangles handed to the engine (`0` when partial emission is off
+    /// or the damage was not known and the whole target was redone).
+    pub damaged_px: u64,
     /// Allocation calls per phase (layout, build, submit, present); all zero without the
     /// `count-alloc` feature.
     pub allocs: [u32; 4],
@@ -89,13 +166,24 @@ fn allocs() -> u64 {
     0
 }
 
+/// The application: reactive UI tree, layout, input state, GPU context and presentation.
 pub struct App {
     pub(crate) core: Context,
     pub(crate) tree: Tree,
     pub(crate) root: Option<RootHandle>,
     scratch: PaintScratch,
+    draw_spare: DrawSpare,
     pending: Vec<Pending>,
     target: Option<TargetId>,
+    /// With partial emission: the target the scene is painted on each frame (`target` is then
+    /// the retained final target that `Context::recompose` updates and that is emitted).
+    scene: Option<TargetId>,
+    /// Partial emission is on: frames are painted on `scene`, their damage is tracked and
+    /// `target` is recomposed from it.
+    partial: bool,
+    /// Something outside the tree changed what every node paints (fonts): the next frame's
+    /// damage is not known.
+    damage_unknown: bool,
     clear: Color,
     width: u32,
     height: u32,
@@ -108,6 +196,9 @@ pub struct App {
     pub(crate) inbuf: Vec<Input>,
     pub(crate) ix: crate::interact::State,
     pub(crate) wheel_step: f32,
+    pub(crate) scroll_speed: Option<f32>,
+    loader: crate::media::Loader,
+    pub(crate) cell: (f32, f32),
 }
 
 impl App {
@@ -120,12 +211,19 @@ impl App {
             Presentation::Discard => Output::Discard,
             Presentation::Writer(w) => Output::Writer(w),
         };
+        // The last word on the mode, after the environment, the options and `force`: a terminal
+        // that cannot take patches never arms them.
+        let partial_emit = config.partial_emit.filter(|_| !config.full_frames_only);
         let core = Context::new(ContextConfig {
             budget_bytes: config.budget_bytes,
             transport: config.transport,
             output,
             gpu: config.gpu,
+            partial_emit,
         })?;
+        let partial = partial_emit.is_some();
+        let mut scratch = PaintScratch::default();
+        scratch.set_tracking(partial);
         let mut tree = Tree::new();
         let mut scene = None;
         let root = create_root(|| {
@@ -142,13 +240,18 @@ impl App {
             tree.append(frame_root, id);
         }
         tree.set_root(frame_root);
+        tree.sync_overlay();
         Ok(App {
             core,
             tree,
             root: Some(root),
-            scratch: PaintScratch::default(),
+            scratch,
+            draw_spare: DrawSpare::default(),
             pending: Vec::new(),
             target: None,
+            scene: None,
+            partial,
+            damage_unknown: true,
             clear: config.clear,
             width: config.width,
             height: config.height,
@@ -160,6 +263,9 @@ impl App {
             inbuf: Vec::new(),
             ix: Default::default(),
             wheel_step: config.wheel_step,
+            scroll_speed: config.scroll_speed,
+            loader: Default::default(),
+            cell: (9.0, 18.0),
         })
     }
 
@@ -172,6 +278,7 @@ impl App {
         }
     }
 
+    /// The UI tree (read only).
     pub fn tree(&self) -> &Tree {
         &self.tree
     }
@@ -182,10 +289,12 @@ impl App {
         &mut self.tree
     }
 
+    /// The native engine context.
     pub fn core(&mut self) -> &mut Context {
         &mut self.core
     }
 
+    /// Frame size in pixels `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -195,6 +304,7 @@ impl App {
         self.transport == TransportMode::Shm && !self.discard
     }
 
+    /// Whether every SHM ring slot has been released by the terminal.
     pub fn shm_ring_drained(&self) -> bool {
         self.core.shm_ring_is_drained()
     }
@@ -203,7 +313,9 @@ impl App {
     /// own initial values, so this runs until quiet) and lay it out. Returns
     /// `(applied, layout_ran)`.
     pub fn update(&mut self) -> (u32, bool) {
+        self.ix.wheel_acc = [0.0; 2];
         let mut applied = 0;
+        let mut focus_ops: Vec<crate::reactive::FocusOp> = Vec::new();
         loop {
             reactive::take_pending(&mut self.pending);
             if self.pending.is_empty() {
@@ -216,15 +328,180 @@ impl App {
                         self.tree.apply(id, change);
                     }
                     Pending::Op(op) => self.tree.apply_op(op),
+                    Pending::Focus(op) => focus_ops.push(op),
                 }
             }
         }
+        if !focus_ops.is_empty() {
+            // Focus moves run layout (scroll into view) and fire handlers, so they wait until the
+            // queue is drained; handlers may queue more changes, which the next update applies.
+            for op in focus_ops {
+                match op {
+                    crate::reactive::FocusOp::Scope(c) => {
+                        if let Some(id) = c.get() {
+                            self.push_focus_scope(id);
+                        }
+                    }
+                    crate::reactive::FocusOp::Release => self.pop_focus_scope(),
+                    crate::reactive::FocusOp::Focus(c) => {
+                        if let Some(id) = c.get() {
+                            self.set_focus(Some(id));
+                        }
+                    }
+                    crate::reactive::FocusOp::Clear => self.set_focus(None),
+                    crate::reactive::FocusOp::ScrollTo(c, to) => {
+                        if let Some(id) = c.get() {
+                            let cur = self.tree.scroll_offset(id);
+                            self.tree.scroll_by(id, to[0] - cur[0], to[1] - cur[1]);
+                        }
+                    }
+                    crate::reactive::FocusOp::ScrollBy(c, by) => {
+                        if let Some(id) = c.get() {
+                            self.tree.scroll_by(id, by[0], by[1]);
+                        }
+                    }
+                    crate::reactive::FocusOp::IntoView(c, pad) => {
+                        if let Some(id) = c.get() {
+                            self.tree.scroll_into_view_padded(id, pad);
+                        }
+                    }
+                    crate::reactive::FocusOp::FirstIn(c) => {
+                        if let Some(id) = c.get().filter(|&n| self.tree.node(n).is_some()) {
+                            let mut order = Vec::new();
+                            self.tree.focus_order_in(Some(id), &mut order);
+                            self.set_focus(order.first().copied());
+                        }
+                    }
+                }
+            }
+            let (n, ran) = self.update();
+            return (applied + n, ran);
+        }
+        if crate::fonts::take_clear() {
+            self.tree.reset_text_measures();
+            self.damage_unknown = true;
+        }
         self.fix_stale_interaction();
+        self.pump_media();
         let core = &mut self.core;
         let ran = self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
             measure_text(core, node, families, known, avail)
         });
+        let mut ran = ran;
+        // Portals: place against anchors; a move needs one more layout (twice at most).
+        for _ in 0..2 {
+            if !self.tree.place_portals([self.width as f32, self.height as f32]) {
+                break;
+            }
+            ran |= self.tree.compute_layout(self.width as f32, self.height as f32, &mut |node, families, known, avail| {
+                measure_text(core, node, families, known, avail)
+            });
+        }
+        if ran {
+            self.tree.update_reach();
+            self.tree.resolve_ellipsis(&mut |node, families, text, wrap| text_extent(core, node, families, text, wrap));
+        }
         (applied, ran)
+    }
+
+    /// The read end of the image decoder's wake pipe (`-1` before any image was requested): the
+    /// run loop polls it so a finished decode wakes it up.
+    pub fn media_fd(&self) -> i32 {
+        self.loader.wake_fd()
+    }
+
+    /// Whether an image decode is outstanding.
+    pub fn media_busy(&self) -> bool {
+        self.loader.busy()
+    }
+
+    /// Block up to `ms` milliseconds until every requested decode has landed (tests, headless
+    /// renders); returns whether nothing is outstanding.
+    pub fn wait_media(&mut self, ms: u64) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+        self.pump_media();
+        while self.loader.busy() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match self.loader.wait(left.as_millis() as u64) {
+                Some(done) => self.finish_decode(done),
+                None => return false,
+            }
+        }
+        self.update();
+        true
+    }
+
+    /// Start requested loads, land finished decodes, upload canvas pixels, free textures.
+    fn pump_media(&mut self) {
+        self.loader.drain_wake();
+        for idx in std::mem::take(&mut self.tree.image_requests) {
+            let Some(id) = self.tree.live_slot(idx) else { continue };
+            let Some(src) = self.tree.image_src(id) else { continue };
+            if let Some(e) = self.loader.cache.get(&src) {
+                let (size, tex) = (e.size, e.id);
+                self.tree.image_loaded(id, Some(size), tex);
+                continue;
+            }
+            let list = self.loader.waiting.entry(src.clone()).or_default();
+            list.push(id);
+            if list.len() == 1 {
+                self.loader.request(&src);
+            }
+        }
+        while let Some(done) = self.loader.poll() {
+            self.finish_decode(done);
+        }
+        for idx in std::mem::take(&mut self.tree.canvas_dirty) {
+            let Some(id) = self.tree.live_slot(idx) else { continue };
+            let Some((pixels, size, old)) = self.tree.canvas_take(id) else { continue };
+            if let Some(old) = old {
+                let _ = self.core.release_image(old);
+            }
+            let tex = self.core.register_image(&pixels, size[0], size[1]).ok();
+            self.tree.canvas_uploaded(id, tex);
+        }
+        for r in std::mem::take(&mut self.tree.image_releases) {
+            match r {
+                crate::media::Release::Src(src) => {
+                    if let Some(e) = self.loader.cache.remove(&src) {
+                        if let Some(t) = e.id {
+                            let _ = self.core.release_image(t);
+                        }
+                    }
+                }
+                crate::media::Release::Id(t) => {
+                    let _ = self.core.release_image(t);
+                }
+            }
+        }
+    }
+
+    fn finish_decode(&mut self, (src, result): crate::media::Done) {
+        let nodes = self.loader.waiting.remove(&src).unwrap_or_default();
+        // Nodes may have left or changed `src` while it decoded; the cache entry is kept only
+        // while somebody uses the file.
+        let size_tex = match result {
+            Ok((rgba, w, h)) => Some(([w, h], self.core.register_image(&rgba, w, h).ok())),
+            Err(_) => None,
+        };
+        let used = nodes.iter().any(|&n| self.tree.image_src(n).as_deref() == Some(src.as_str()));
+        if let (Some((size, tex)), true) = (size_tex, used) {
+            self.loader.cache.insert(src.clone(), crate::media::Entry { id: tex, size, users: 0 });
+        } else if let Some((_, Some(t))) = size_tex {
+            let _ = self.core.release_image(t);
+        }
+        for n in nodes {
+            if self.tree.image_src(n).as_deref() != Some(src.as_str()) {
+                continue;
+            }
+            match size_tex {
+                Some((size, tex)) => self.tree.image_loaded(n, Some(size), tex),
+                None => self.tree.image_loaded(n, None, None),
+            }
+        }
     }
 
     fn ensure_target(&mut self) -> Result<TargetId> {
@@ -236,56 +513,218 @@ impl App {
         Ok(t)
     }
 
-    /// Draw the built segments onto the target (no presentation).
+    /// The target the scene is painted on: the presented target itself, or with partial
+    /// emission the separate scene target.
+    fn paint_target(&mut self) -> Result<TargetId> {
+        if !self.partial {
+            return self.ensure_target();
+        }
+        if let Some(t) = self.scene {
+            return Ok(t);
+        }
+        let t = self.core.create_target(self.width, self.height)?;
+        self.scene = Some(t);
+        Ok(t)
+    }
+
+    /// Draw the built segments onto the paint target (no presentation).
     fn draw(&mut self) -> Result<u32> {
-        let target = self.ensure_target()?;
-        self.core.begin_layer(target, LoadMode::Clear(self.clear))?;
-        let mut glyphs = 0;
-        let mut scissored = false;
+        let main = self.paint_target()?;
+        self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
+        // The bookkeeping vectors live in the app between frames: a frame without surfaces
+        // allocates none of them.
+        let mut spare = std::mem::take(&mut self.draw_spare);
+        let mut run = DrawRun {
+            target: main,
+            scissor: None,
+            size: (self.width, self.height),
+            stack: std::mem::take(&mut spare.stack),
+            deferred: std::mem::take(&mut spare.deferred),
+            images: std::mem::take(&mut spare.images),
+            glyphs: 0,
+        };
         let mut result = Ok(());
         for i in 0..self.scratch.segments().len() {
-            let seg = &self.scratch.segments()[i];
-            if seg.commands.is_empty() && seg.texts.is_empty() {
-                continue;
-            }
-            match seg.scissor {
-                Some([x, y, w, h]) => {
-                    if let Err(e) = self.core.set_scissor(target, x, y, w, h) {
-                        result = Err(e);
-                        break;
-                    }
-                    scissored = true;
-                }
-                None if scissored => {
-                    if let Err(e) = self.core.reset_scissor(target) {
-                        result = Err(e);
-                        break;
-                    }
-                    scissored = false;
-                }
-                None => {}
-            }
-            if let Err(e) = self.core.submit(target, &self.scratch.segments()[i].commands) {
+            if let Err(e) = self.draw_segment(i, &mut run) {
                 result = Err(e);
                 break;
             }
-            let runs = self.scratch.runs(i, &self.tree, &mut self.core);
-            let drawn = self.core.render_text_batch(target, &runs);
-            self.scratch.finish_runs(runs);
-            match drawn {
-                Ok(n) => glyphs += n,
-                Err(e) => {
-                    result = Err(e);
-                    break;
+        }
+        // Unwind on an error: close every open surface and reset the scissors.
+        while let Some(Parent { target: parent, scissor, size }) = run.stack.pop() {
+            let _ = self.core.end_layer(run.target);
+            run.deferred.push(run.target);
+            run.target = parent;
+            run.scissor = scissor;
+            run.size = size;
+        }
+        if run.scissor.is_some() {
+            let _ = self.core.reset_scissor(run.target);
+        }
+        let ended = if result.is_ok() { self.core.end_layer(main) } else { Ok(()) };
+        // A surface's texture goes back to the pool only now: the encoder of its parent, which
+        // samples it, is submitted by the `end_layer` above.
+        for t in run.deferred.drain(..) {
+            let _ = self.core.destroy_target(t);
+        }
+        for i in run.images.drain(..) {
+            let _ = self.core.remove_image(i);
+        }
+        let glyphs = run.glyphs;
+        run.stack.clear();
+        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images };
+        result?;
+        ended?;
+        Ok(glyphs)
+    }
+
+    fn set_scissor_to(&mut self, run: &mut DrawRun, want: Option<[u32; 4]>) -> Result<()> {
+        if run.scissor == want {
+            return Ok(());
+        }
+        match want {
+            Some([x, y, w, h]) => self.core.set_scissor(run.target, x, y, w, h)?,
+            None => self.core.reset_scissor(run.target)?,
+        }
+        run.scissor = want;
+        Ok(())
+    }
+
+    fn draw_segment(&mut self, i: usize, run: &mut DrawRun) -> Result<()> {
+        let seg = &self.scratch.segments()[i];
+        let (op, scissor) = (seg.op, seg.scissor);
+        match op {
+            Op::Draw => {
+                if seg.commands.is_empty() && seg.texts.is_empty() {
+                    return Ok(());
+                }
+                self.set_scissor_to(run, scissor)?;
+                self.core.submit(run.target, &self.scratch.segments()[i].commands)?;
+                let runs = self.scratch.runs(i, &self.tree, &mut self.core);
+                let drawn = self.core.render_text_batch(run.target, &runs);
+                self.scratch.finish_runs(runs);
+                run.glyphs += drawn?;
+            }
+            Op::Push { w, h } => {
+                let child = self.core.create_target(w, h)?;
+                self.core.begin_layer(child, LoadMode::Clear(Color::TRANSPARENT))?;
+                run.stack.push(Parent { target: run.target, scissor: run.scissor, size: run.size });
+                run.target = child;
+                run.scissor = None;
+                run.size = (w, h);
+            }
+            Op::Pop { corners, radii, filter, opacity } => {
+                let child = run.target;
+                self.core.end_layer(child)?;
+                let size = run.size;
+                let Parent { target: parent, scissor: parent_scissor, size: parent_size } = run.stack.pop().expect("balanced surfaces");
+                run.size = parent_size;
+                run.target = parent;
+                run.scissor = parent_scissor;
+                self.set_scissor_to(run, scissor)?;
+                // The quad is in clip space of the parent, vertices ordered TL, TR, BL, BR.
+                let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
+                let ndc = |p: [f32; 2]| [p[0] / pw * 2.0 - 1.0, 1.0 - p[1] / ph * 2.0];
+                let uniform = radii.iter().all(|&r| r == radii[0]);
+                let quad = ImageQuad {
+                    corners: [ndc(corners[0]), ndc(corners[1]), ndc(corners[3]), ndc(corners[2])],
+                    opacity,
+                    fit: [0.0; 2],
+                    radius: if uniform { radii[0] } else { 0.0 },
+                };
+                let mask = (!uniform).then_some(radii);
+                let composited = match (filter, mask) {
+                    (None, None) => self.core.update_uniform(parent, child, &quad, Color::TRANSPARENT),
+                    (f, m) => self.composite_processed(parent, child, size, &quad, f, m, &mut run.images),
+                };
+                run.deferred.push(child);
+                composited?;
+                // Many surfaces in one frame: submit the main pass so their textures can be reused.
+                if run.stack.is_empty() && run.deferred.len() >= 8 {
+                    self.core.end_layer(parent)?;
+                    for t in run.deferred.drain(..) {
+                        self.core.destroy_target(t)?;
+                    }
+                    for i in run.images.drain(..) {
+                        self.core.remove_image(i)?;
+                    }
+                    self.core.begin_layer(parent, LoadMode::Load)?;
+                    let scissor = run.scissor.take();
+                    self.set_scissor_to(run, scissor)?;
                 }
             }
+            Op::Backdrop { x, y, w, h, radii, filter } => {
+                self.set_scissor_to(run, scissor)?;
+                self.draw_backdrop(run, x, y, w, h, radii, filter)?;
+            }
+            Op::Image { rect, image, fit, radius, opacity } => {
+                self.set_scissor_to(run, scissor)?;
+                let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
+                let ndc = |px: f32, py: f32| [px / pw * 2.0 - 1.0, 1.0 - py / ph * 2.0];
+                let [x, y, w, h] = rect;
+                let quad = ImageQuad {
+                    corners: [ndc(x, y), ndc(x + w, y), ndc(x, y + h), ndc(x + w, y + h)],
+                    opacity,
+                    fit,
+                    radius,
+                };
+                self.core.render_image_transform_layer(run.target, image, &quad, Color::TRANSPARENT)?;
+            }
         }
-        if scissored {
-            let _ = self.core.reset_scissor(target);
+        Ok(())
+    }
+
+    /// Composite `child` onto `parent` after running `filter` on its pixels and rounding it with
+    /// per-corner `mask` radii (the pipeline's own radius is a single value).
+    #[allow(clippy::too_many_arguments)]
+    fn composite_processed(&mut self, parent: TargetId, child: TargetId, size: (u32, u32), quad: &ImageQuad, filter: Option<BackdropFilter>, mask: Option<[f32; 4]>, keep: &mut Vec<vexart_core::ImageId>) -> Result<()> {
+        let image = self.core.copy_region_to_image(child, 0, 0, size.0, size.1)?;
+        let mut current = image;
+        if let Some(f) = filter {
+            // A filter with nothing to apply leaves the image as it is.
+            if let Ok(filtered) = self.core.filter_backdrop(current, f) {
+                let _ = self.core.remove_image(current);
+                current = filtered;
+            }
         }
-        result?;
+        if let Some(r) = mask {
+            let corner = CornerRadii { tl: r[0], tr: r[1], br: r[2], bl: r[3] };
+            let masked = self.core.mask_rounded_rect(current, &RoundedMask { radii: Radii::PerCorner(corner), region: None });
+            let _ = self.core.remove_image(current);
+            current = masked?;
+        }
+        let drawn = self.core.render_image_transform_layer(parent, current, quad, Color::TRANSPARENT);
+        // The parent's pass is still open and samples `current`.
+        keep.push(current);
+        drawn
+    }
+
+    /// Filter the pixels behind a rectangle of the current surface and draw them back (rounded
+    /// to `radii`). The surface's pending draws are submitted first, so the copy sees them.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_backdrop(&mut self, run: &mut DrawRun, x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter) -> Result<()> {
+        let target = run.target;
         self.core.end_layer(target)?;
-        Ok(glyphs)
+        let scissor = run.scissor;
+        let copied = self.core.copy_region_to_image(target, x, y, w, h);
+        // The pass is reopened whatever happened, to keep the layer balanced.
+        self.core.begin_layer(target, LoadMode::Load)?;
+        run.scissor = None;
+        self.set_scissor_to(run, scissor)?;
+        let image = copied?;
+        let filtered = self.core.filter_backdrop(image, filter);
+        let _ = self.core.remove_image(image);
+        let Ok(mut f) = filtered else { return Ok(()) };
+        if radii.iter().any(|&r| r > 0.0) {
+            let corner = CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] };
+            let mask = RoundedMask { radii: Radii::PerCorner(corner), region: None };
+            let masked = self.core.mask_rounded_rect(f, &mask);
+            let _ = self.core.remove_image(f);
+            f = masked?;
+        }
+        let drawn = self.core.render_image_layer(target, f, x as f32, y as f32, w as f32, h as f32, 0, Color::TRANSPARENT);
+        let _ = self.core.remove_image(f);
+        drawn
     }
 
     /// Run one frame. `None` when nothing was dirty (no GPU or terminal work happened).
@@ -293,6 +732,8 @@ impl App {
         let t0 = Instant::now();
         let a0 = allocs();
         let (applied, _) = self.update();
+        self.sync_selection();
+        self.in_root(|| crate::scroll::publish(&self.tree));
         if !self.tree.needs_paint() {
             return Ok(None);
         }
@@ -302,10 +743,17 @@ impl App {
         self.tree.finish_frame();
         let t2 = Instant::now();
         let a2 = allocs();
-        let glyphs = self.draw()?;
+        let (glyphs, recomposed, damaged_px) = self.paint_frame()?;
         let t3 = Instant::now();
         let a3 = allocs();
-        let payload = self.present()?;
+        let payload = match self.present() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // The target is ahead of the terminal, and the baseline says they agree.
+                self.forget_damage();
+                return Err(e);
+            }
+        };
         let t4 = Instant::now();
         let a4 = allocs();
         Ok(Some(FrameTimes {
@@ -318,8 +766,69 @@ impl App {
             segments: self.scratch.segments().len() as u32,
             glyphs,
             payload_bytes: payload,
+            recomposed,
+            damaged_px,
             allocs: [(a1 - a0) as u32, (a2 - a1) as u32, (a3 - a2) as u32, (a4 - a3) as u32],
         }))
+    }
+
+    /// Paint the built frame. Without partial emission that is `draw` onto the presented
+    /// target. With it, the frame's damage decides: nothing changed (nothing is drawn or sent),
+    /// the damage is known (the scene is painted whole, and only the damaged rectangles of the
+    /// final target are recomposed from it, which is all the terminal is sent), or it is not
+    /// known (the final target is recomposed whole).
+    ///
+    /// Returns `(glyphs, how it was recomposed, pixels of damage handed to the engine)`.
+    ///
+    /// The footprints of the frame become the baseline the next frame is compared with as soon as
+    /// `damage` is asked, before anything is drawn. A frame that fails after that never reached the
+    /// terminal, so a baseline describing it would leave the tiles that differ stale: any error
+    /// forgets the baseline and the next frame is whole.
+    fn paint_frame(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
+        if !self.partial {
+            return Ok((self.draw()?, None, 0));
+        }
+        let result = self.paint_partial();
+        if result.is_err() {
+            self.forget_damage();
+        }
+        result
+    }
+
+    /// The footprint baseline no longer describes what the terminal shows: the next frame is whole.
+    fn forget_damage(&mut self) {
+        self.scratch.invalidate_damage();
+        self.damage_unknown = true;
+    }
+
+    fn paint_partial(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
+        let mut damage = self.scratch.damage();
+        if std::mem::take(&mut self.damage_unknown) {
+            damage = crate::damage::Damage::Full;
+        }
+        if damage == crate::damage::Damage::Nothing {
+            // Every pixel of the target is what the frame would draw: skip the GPU entirely. The
+            // final target must already exist, it was recomposed by the frame the damage is
+            // relative to.
+            if self.target.is_some() {
+                return Ok((0, Some(Recomposed::Unchanged), 0));
+            }
+            damage = crate::damage::Damage::Full;
+        }
+        let glyphs = self.draw()?;
+        let scene = self.paint_target()?;
+        let target = self.ensure_target()?;
+        let (w, h) = (self.width, self.height);
+        let layers = [LayerQuad::rect(scene, PixelRect::whole(w, h), w, h, 1.0)];
+        let (recomposed, px) = match damage {
+            crate::damage::Damage::Rects => {
+                let rects = self.scratch.damage_rects();
+                let px = rects.iter().map(|r| r.area()).sum();
+                (self.core.recompose(target, &layers, Some(rects))?, px)
+            }
+            _ => (self.core.recompose(target, &layers, None)?, 0),
+        };
+        Ok((glyphs, Some(recomposed), px))
     }
 
     fn present(&mut self) -> Result<u64> {
@@ -347,25 +856,103 @@ impl App {
         if let Some(t) = self.target.take() {
             self.core.destroy_target(t)?;
         }
+        if let Some(t) = self.scene.take() {
+            self.core.destroy_target(t)?;
+        }
+        self.scratch.invalidate_damage();
         self.width = width;
         self.height = height;
         self.tree.apply(self.frame_root, Change::Width(Dim::Px(width as f32)));
         self.tree.apply(self.frame_root, Change::Height(Dim::Px(height as f32)));
+        self.tree.sync_overlay();
         // Repaint even if the scene's own layout does not depend on the size.
         self.tree.mark_all_paint();
+        self.publish_dimensions();
         Ok(())
+    }
+
+    /// `(decoded images, pending decodes)` for [`crate::debug::ImageCacheStats`].
+    pub(crate) fn image_counts(&self) -> (usize, usize) {
+        (self.loader.cache.len(), self.loader.waiting.len())
+    }
+
+    /// Width and height of `text` in the given font families, on one line (`measureText`).
+    pub fn measure_text(&mut self, text: &str, families: &[&str], size: f32, weight: u16, italic: bool) -> (f32, f32) {
+        self.core.measure_text(text, families, size, weight, italic)
+    }
+
+    /// Tell the `use_terminal_dimensions` signal the frame size in cells and pixels.
+    fn publish_dimensions(&self) {
+        let (cw, ch) = self.cell;
+        let size = crate::hooks::TerminalSize { cols: (self.width as f32 / cw).floor() as u16, rows: (self.height as f32 / ch).floor() as u16, width: self.width, height: self.height };
+        self.in_root(|| crate::hooks::set_dimensions(size));
+    }
+
+    /// Set the size of a terminal cell in pixels (`cols` and `rows` of the dimensions signal, the
+    /// wheel step): the run loop calls it with the real cell size.
+    pub fn set_cell_size(&mut self, w: f32, h: f32) {
+        self.cell = (w.max(1.0), h.max(1.0));
+        self.wheel_step = self.cell.1;
+        self.publish_dimensions();
+    }
+
+    /// Character index in the text node `node` nearest to frame x `x`.
+    pub(crate) fn text_index(&mut self, node: NodeId, x: f32) -> Option<usize> {
+        let core = &mut self.core;
+        self.tree.char_index_in(node, x, &mut |n, families, text, wrap| text_extent(core, n, families, text, wrap))
+    }
+
+    /// Recompute the painted highlight of the selection when it changed.
+    fn sync_selection(&mut self) {
+        let sel = self.in_root(|| crate::hooks::selection().get_clone_untracked());
+        let hl = sel.filter(|s| s.start != s.end).and_then(|s| {
+            let node = self.tree.node(s.node)?;
+            let text: &str = &node.text;
+            let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+            let core = &mut self.core;
+            let mut w = |end: usize| text_extent(core, node, &self.tree.families, &text[..end], None).0;
+            let (x0, x1) = (if s.start == 0 { 0.0 } else { w(byte(s.start)) }, w(byte(s.end)));
+            Some((s.node.idx, x0, x1))
+        });
+        if hl != self.tree.sel_hl {
+            self.tree.sel_hl = hl;
+            self.tree.mark_all_paint();
+        }
+    }
+
+    /// The text selected through [`hooks::set_selection`](crate::hooks::set_selection).
+    pub fn selected_text(&self) -> String {
+        let Some(sel) = self.in_root(|| crate::hooks::selection().get_clone_untracked()) else { return String::new() };
+        self.tree.node(sel.node).map(|n| n.text.chars().skip(sel.start).take(sel.end - sel.start).collect()).unwrap_or_default()
     }
 
     /// Lay out, paint and read the frame back as RGBA8 without presenting it.
     pub fn render_rgba(&mut self) -> Result<Vec<u8>> {
         self.build_only();
         self.draw()?;
+        let target = self.paint_target()?;
+        let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
+        self.core.readback_rgba(target, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// The pixels of the target frames are presented from (the retained final target when
+    /// partial emission is on), as RGBA8, without drawing anything: what the terminal is
+    /// meant to show after the last frame.
+    pub fn presented_rgba(&mut self) -> Result<Vec<u8>> {
         let target = self.ensure_target()?;
         let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
         self.core.readback_rgba(target, &mut pixels)?;
         Ok(pixels)
     }
 
+    /// Partial emission is on: frames are recomposed and sent by damage (see
+    /// [`AppConfig::partial_emit`]), not whole.
+    pub fn partial_emission(&self) -> bool {
+        self.partial
+    }
+
+    /// The draw plan built by the last frame (segments and text items).
     pub fn paint(&self) -> &PaintScratch {
         &self.scratch
     }
@@ -377,6 +964,12 @@ impl App {
         self.tree.finish_frame();
     }
 
+    /// Pixels one wheel tick (and one arrow key) scrolls; the run loop sets the terminal's cell height.
+    pub fn set_wheel_step(&mut self, px: f32) {
+        self.wheel_step = px.max(1.0);
+    }
+
+    /// The node the frame is laid out from (parent of the root element and of portals).
     pub fn frame_root(&self) -> NodeId {
         self.frame_root
     }
@@ -401,9 +994,10 @@ pub fn measure_text(
         names[count] = f;
         count += 1;
     }
+    let nowrap = ts.no_wrap();
     let options = LayoutOptions {
         italic: ts.italic,
-        white_space: if ts.nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
+        white_space: if nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
         word_break: WordBreakMode::Normal,
     };
     if node.tcache.nat_w.is_nan() {
@@ -412,7 +1006,13 @@ pub fn measure_text(
             .unwrap_or_default();
         node.tcache.nat_w = m.total_width.ceil();
         node.tcache.nat_h = m.total_height;
-        node.tcache.min_w = if ts.nowrap { node.tcache.nat_w } else { m.min_content_width.ceil().min(node.tcache.nat_w) };
+        node.tcache.min_w = if ts.ellipsis {
+            0.0
+        } else if nowrap {
+            node.tcache.nat_w
+        } else {
+            m.min_content_width.ceil().min(node.tcache.nat_w)
+        };
         node.tcache.lim = f32::NAN;
     }
     let (nat_w, nat_h, min_w) = (node.tcache.nat_w, node.tcache.nat_h, node.tcache.min_w);
@@ -421,7 +1021,17 @@ pub fn measure_text(
         AvailableSpace::MinContent => Some(min_w),
         AvailableSpace::MaxContent => None,
     });
-    let (w, h) = match limit.filter(|&l| !ts.nowrap && l >= 0.0 && nat_w > l + 0.5) {
+    if ts.ellipsis {
+        // Single line that may shrink: as wide as it wants but never wider than what it is given.
+        let w = match avail.width {
+            AvailableSpace::Definite(a) => nat_w.min(a.max(0.0)),
+            AvailableSpace::MinContent => 0.0,
+            AvailableSpace::MaxContent => nat_w,
+        };
+        return taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(nat_h) };
+    }
+    let cap = if ts.max_lines > 0 { f32::from(ts.max_lines) * lh } else { f32::INFINITY };
+    let (w, h) = match limit.filter(|&l| !nowrap && l >= 0.0 && nat_w > l + 0.5) {
         Some(limit) => {
             if node.tcache.lim != limit {
                 let m = core
@@ -431,11 +1041,46 @@ pub fn measure_text(
                 node.tcache.lim_w = m.total_width.ceil().min(limit);
                 node.tcache.lim_h = m.total_height;
             }
-            (node.tcache.lim_w, node.tcache.lim_h)
+            (node.tcache.lim_w, node.tcache.lim_h.min(cap))
         }
-        None => (nat_w, nat_h),
+        None => (nat_w, nat_h.min(cap)),
     };
     taffy::Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
+}
+
+/// The layout and text queries handlers get through `Event` (see `events::Probe`).
+pub(crate) struct TreeProbe<'t, 'c> {
+    pub(crate) tree: &'t Tree,
+    pub(crate) core: &'c mut Context,
+}
+
+impl crate::events::Probe for TreeProbe<'_, '_> {
+    fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        self.tree.abs_rect(node)
+    }
+    fn char_index(&mut self, row: NodeId, x: f32) -> Option<usize> {
+        let core = &mut *self.core;
+        self.tree.char_index_in(row, x, &mut |node, families, text, wrap| text_extent(core, node, families, text, wrap))
+    }
+}
+
+/// `(width, height)` of `text` in the node's font: on one line when `wrap` is `None`, else
+/// wrapped at `wrap` pixels.
+fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str, wrap: Option<f32>) -> (f32, f32) {
+    let ts = &node.tstyle;
+    let mut names = [""; 8];
+    let mut count = 0;
+    for f in families[ts.family as usize].split('\0').take(8) {
+        names[count] = f;
+        count += 1;
+    }
+    let options = LayoutOptions {
+        italic: ts.italic,
+        white_space: if wrap.is_some() { WhiteSpaceMode::Normal } else { WhiteSpaceMode::NoWrap },
+        word_break: WordBreakMode::Normal,
+    };
+    core.layout_measure(text, &names[..count], ts.size, ts.line_px(), wrap.unwrap_or(1.0e6), ts.weight, options, None)
+        .map_or((0.0, 0.0), |m| (m.total_width.ceil(), m.total_height))
 }
 
 impl Drop for App {
@@ -443,5 +1088,62 @@ impl Drop for App {
         if let Some(root) = self.root.take() {
             root.dispose();
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
+mod tests {
+    use super::*;
+    use crate::reactive::create_signal;
+    use crate::{boxed, px, rgba};
+    use std::cell::RefCell;
+
+    /// A frame that fails after its footprints became the baseline must not leave that baseline
+    /// behind: the next frame repaints whole and the target ends up as a full repaint.
+    #[test]
+    fn test_failed_frame_does_not_commit_its_damage_baseline() {
+        std::thread::spawn(|| {
+            let cell = RefCell::new(None);
+            let config = AppConfig {
+                width: 160,
+                height: 96,
+                transport: TransportMode::Direct,
+                presentation: Presentation::Discard,
+                partial_emit: Some(PartialEmit { probe: false, ..PartialEmit::default() }),
+                ..AppConfig::default()
+            };
+            let mut app = App::new(config, || {
+                let n = create_signal(0u32);
+                *cell.borrow_mut() = Some(n);
+                boxed().width(px(160.0)).height(px(96.0)).bg(rgba(0x101820ff)).child(
+                    boxed().width(px(64.0)).height(px(64.0)).bg(move || if n.get() == 0 { rgba(0xff0000ff) } else { rgba(0x0000ffff) }),
+                )
+            })
+            .expect("adapter");
+            let n = cell.borrow().expect("signal");
+            app.frame().expect("first frame");
+            let before = app.presented_rgba().expect("pixels");
+
+            // The scene target vanishes under the app: the frame fails inside `draw`.
+            let scene = app.scene.take().expect("scene target");
+            app.core.destroy_target(scene).expect("destroy");
+            app.scene = Some(scene);
+            app.in_root(|| n.set(1));
+            assert!(app.frame().is_err(), "the injected failure surfaces");
+            assert_eq!(app.presented_rgba().expect("pixels"), before, "nothing was presented");
+
+            // Repair the target; the next frame must show the change although the footprints of
+            // the failed frame were the last ones recorded.
+            app.scene = None;
+            app.tree.mark_all_paint();
+            let times = app.frame().expect("recovered frame").expect("painted");
+            assert_eq!(times.recomposed, Some(Recomposed::Full), "damage is unknown after a failure");
+            let after = app.presented_rgba().expect("pixels");
+            assert_ne!(after, before, "the changed tile is repainted");
+            let o = (20 * 160 + 20) * 4;
+            assert_eq!(&after[o..o + 4], &[0, 0, 0xff, 0xff]);
+        })
+        .join()
+        .expect("scenario thread");
     }
 }

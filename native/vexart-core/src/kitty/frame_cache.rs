@@ -36,6 +36,10 @@ pub(crate) struct FrameCache {
     // therefore requires a fresh image transmit rather than an animation
     // update with a different `s`/`v` pair.
     geometries: HashMap<u32, (u32, u32)>,
+    // The target whose pixels the terminal's copy of each image was last transmitted from
+    // (partial emission only). A patch is a delta over exactly that image, so it is valid
+    // only for this target at this size.
+    patch_bases: HashMap<u32, (u64, u32, u32)>,
 }
 
 impl FrameCache {
@@ -61,12 +65,29 @@ impl FrameCache {
         self.frames.remove(&image_id);
         self.hashes.remove(&image_id);
         self.geometries.remove(&image_id);
+        self.patch_bases.remove(&image_id);
     }
 
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.hashes.clear();
         self.geometries.clear();
+        self.patch_bases.clear();
+    }
+
+    /// The terminal's copy of `image_id` now equals `target` (`width` x `height`).
+    pub(crate) fn record_patch_base(&mut self, image_id: u32, target: u64, width: u32, height: u32) {
+        self.patch_bases.insert(image_id, (target, width, height));
+    }
+
+    /// Whether the terminal's copy of `image_id` was transmitted from `target` at this size.
+    pub(crate) fn has_patch_base(&self, image_id: u32, target: u64, width: u32, height: u32) -> bool {
+        self.patch_bases.get(&image_id) == Some(&(target, width, height)) && self.image_frame(image_id).is_some()
+    }
+
+    /// The terminal's copy no longer corresponds to any target (a patch may be half-written).
+    pub(crate) fn forget_patch_base(&mut self, image_id: u32) {
+        self.patch_bases.remove(&image_id);
     }
 
     pub(crate) fn image_geometry(&self, image_id: u32) -> Option<(u32, u32)> {

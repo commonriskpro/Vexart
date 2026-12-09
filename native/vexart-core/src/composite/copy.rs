@@ -153,8 +153,12 @@ pub(crate) fn copy_region_to_image(
     Ok(handle)
 }
 
-/// Real full-target GPU→CPU readback.
-pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]) -> Result<()> {
+/// Real full-target GPU→CPU readback. The stats describe the call: one compute dispatch
+/// (`draw_calls`), the pixels read (`primitives`), the time until the GPU's result was
+/// mapped (`gpu_time_us`, which includes waiting on work queued before it) and the whole
+/// call including the copy into `dst` (`cpu_time_us`).
+pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]) -> Result<crate::types::FrameStats> {
+    let started = std::time::Instant::now();
     if target == 0 {
         return Err(Error::invalid("readback needs a non-zero target"));
     }
@@ -189,7 +193,9 @@ pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]
     // SAFETY: storage_ptr, readback_ptr, bg_ptr point into the TargetRecord in pctx.targets,
     // which is a stable heap allocation. pipeline_ptr points into pctx.wgpu.pipelines.
     // pctx.wgpu (device/queue) is a disjoint field.
-    let written = readback::readback_full(
+    let mut gpu_us = 0u64;
+    let dst_slice: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(dst, dst_cap as usize) };
+    let copied = readback::readback_full_with(
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
         unsafe { &*pipeline_ptr },
@@ -199,15 +205,20 @@ pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]
         path,
         w,
         h,
-        dst,
-        dst_cap,
+        |mapped| {
+            gpu_us = started.elapsed().as_micros() as u64;
+            dst_slice[..needed as usize].copy_from_slice(&mapped[..needed as usize]);
+        },
     );
-
-    if written == 0 {
-        Err(Error::invalid("readback produced no pixels"))
-    } else {
-        Ok(())
+    if copied.is_none() {
+        return Err(Error::invalid("readback produced no pixels"));
     }
+    Ok(crate::types::FrameStats {
+        draw_calls: 1,
+        primitives: w.saturating_mul(h),
+        gpu_time_us: gpu_us,
+        cpu_time_us: started.elapsed().as_micros() as u64,
+    })
 }
 
 /// Real region GPU→CPU readback. No C export reaches it any more; the unit tests

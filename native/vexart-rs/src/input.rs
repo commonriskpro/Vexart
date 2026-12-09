@@ -16,12 +16,19 @@ pub enum MouseCoords {
     /// SGR-Pixel (mode 1016): 1-based pixels.
     Pixels,
     /// SGR cells (mode 1006): 1-based cells of the given pixel size.
-    Cells { cell_w: f32, cell_h: f32 },
+    Cells {
+        /// Cell width in pixels.
+        cell_w: f32,
+        /// Cell height in pixels.
+        cell_h: f32,
+    },
 }
 
+/// Incremental parser of the terminal input stream (keys, mouse, paste, focus, resize).
 pub struct Parser {
     buf: Vec<u8>,
     paste: Option<Vec<u8>>,
+    /// How mouse coordinates in the stream are interpreted.
     pub coords: MouseCoords,
 }
 
@@ -39,6 +46,7 @@ enum Step {
 }
 
 impl Parser {
+    /// An empty parser reading mouse coordinates as `coords`.
     pub fn new(coords: MouseCoords) -> Parser {
         Parser { buf: Vec::new(), paste: None, coords }
     }

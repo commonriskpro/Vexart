@@ -233,10 +233,41 @@ pub(crate) fn layout_lines(
     white_space: WhiteSpaceMode,
     word_break: WordBreakMode,
 ) -> (LayoutMetrics, Vec<LineRecord>) {
+    let mut lines = Vec::new();
+    let metrics = layout_lines_into(
+        fonts, text, face, font_size, line_height, max_width, weight, italic, white_space,
+        word_break, &mut lines,
+    );
+    (metrics, lines)
+}
+
+/// `layout_lines` writing the line records into `lines` (cleared first), so a caller that
+/// only needs the metrics can reuse one buffer across calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_lines_into(
+    fonts: &mut FontSystem,
+    text: &str,
+    face: &Face<'_>,
+    font_size: f32,
+    line_height: f32,
+    max_width: f32,
+    weight: u16,
+    italic: bool,
+    white_space: WhiteSpaceMode,
+    word_break: WordBreakMode,
+    lines: &mut Vec<LineRecord>,
+) -> LayoutMetrics {
+    lines.clear();
     let eff_line_height = if line_height > 0.0 { line_height } else { font_size * 1.2 };
 
     if text.is_empty() {
-        let metrics = LayoutMetrics {
+        lines.push(LineRecord {
+            start_byte: 0,
+            end_byte: 0,
+            width: 0.0,
+            glyph_count: 0,
+        });
+        return LayoutMetrics {
             total_width: 0.0,
             total_height: eff_line_height,
             max_content_width: 0.0,
@@ -244,13 +275,6 @@ pub(crate) fn layout_lines(
             line_count: 1,
             glyph_count: 0,
         };
-        let lines = vec![LineRecord {
-            start_byte: 0,
-            end_byte: 0,
-            width: 0.0,
-            glyph_count: 0,
-        }];
-        return (metrics, lines);
     }
 
     let mut measurer = Measurer::new(face, fonts, font_size, weight, italic);
@@ -292,7 +316,6 @@ pub(crate) fn layout_lines(
         },
     };
 
-    let mut lines: Vec<LineRecord> = Vec::new();
     let no_wrap = max_width <= 0.0 || max_width.is_infinite() || white_space == WhiteSpaceMode::NoWrap;
 
     if no_wrap {
@@ -312,7 +335,7 @@ pub(crate) fn layout_lines(
                 paragraph,
                 max_width,
                 word_break,
-                &mut lines,
+                lines,
             );
         }
     } else {
@@ -328,7 +351,7 @@ pub(crate) fn layout_lines(
                 paragraph,
                 max_width,
                 word_break,
-                &mut lines,
+                lines,
             );
         }
     }
@@ -356,7 +379,7 @@ pub(crate) fn layout_lines(
         glyph_count,
     };
 
-    (metrics, lines)
+    metrics
 }
 
 /// Compute layout metrics and optionally write line records to a buffer.
@@ -374,7 +397,10 @@ pub(crate) fn layout_measure(
     word_break: WordBreakMode,
     mut lines_out: Option<&mut [LineRecord]>,
 ) -> (LayoutMetrics, usize) {
-    let (metrics, lines) = layout_lines(
+    // The line records go through a buffer the font system keeps between calls (taken out for
+    // the duration: the layout borrows the font system mutably).
+    let mut lines = std::mem::take(&mut fonts.line_scratch);
+    let metrics = layout_lines_into(
         fonts,
         text,
         face,
@@ -385,6 +411,7 @@ pub(crate) fn layout_measure(
         italic,
         white_space,
         word_break,
+        &mut lines,
     );
 
     let mut written = 0;
@@ -394,6 +421,7 @@ pub(crate) fn layout_measure(
         written = to_write;
     }
 
+    fonts.line_scratch = lines;
     (metrics, written)
 }
 
@@ -405,15 +433,12 @@ fn layout_normal_paragraph(
     word_break: WordBreakMode,
     lines: &mut Vec<LineRecord>,
 ) {
-    let words: Vec<(&str, usize, usize)> = paragraph
-        .split_whitespace()
-        .map(|w| {
-            let offset = w.as_ptr() as usize - paragraph.as_ptr() as usize;
-            (w, offset, offset + w.len())
-        })
-        .collect();
+    let words = paragraph.split_whitespace().map(|w| {
+        let offset = w.as_ptr() as usize - paragraph.as_ptr() as usize;
+        (w, offset, offset + w.len())
+    });
 
-    if words.is_empty() {
+    if paragraph.split_whitespace().next().is_none() {
         lines.push(make_line_record(full_text, &paragraph[0..0], 0.0));
         return;
     }

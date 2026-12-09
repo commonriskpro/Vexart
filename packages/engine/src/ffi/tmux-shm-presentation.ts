@@ -9,6 +9,7 @@ import {
   type PlaceholderSymbols,
 } from "./tmux-shm-lease"
 import { subscribeApcResponses } from "./tmux-shm-apc"
+import { partialEmitRequested } from "./partial-emit"
 import {
   discoverTmuxClientState,
   validateClientRecovery,
@@ -451,6 +452,10 @@ function createShmPresentation(options: TmuxShmPresentationOptions): TmuxShmPres
       && responsePlacement === lastUpload.placement
     if (!matchesActive && !matchesLast) return
     if (response.status !== "OK") {
+      // An error reply to a partial-emission patch carries no placement. The native mode
+      // observes the same input and falls back to whole frames for the session; the next
+      // frame repairs the terminal, so it is not a presentation failure.
+      if (responsePlacement === null && partialEmitRequested()) return
       fail(actionable(`terminal rejected image i=${response.imageId} p=${responsePlacement ?? "?"} with status ${response.status}`))
     }
     // An OK response is intentionally ignored. tmux routes it to the active

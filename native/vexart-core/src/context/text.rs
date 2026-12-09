@@ -54,6 +54,16 @@ impl TextState {
         (self.fonts.get_or_insert_with(FontSystem::new), &mut self.atlas)
     }
 
+    /// Drop what text rendering can rebuild: the memoised runs and the glyph instance scratch.
+    /// The font database, the faces and the MSDF atlas stay (the atlas is append-only and
+    /// every run baked against it must stay valid).
+    pub(crate) fn trim(&mut self) {
+        if let Some(fonts) = self.fonts.as_mut() {
+            fonts.text_runs.clear();
+        }
+        self.glyph_scratch = Vec::new();
+    }
+
     /// Replace the atlas with a fresh one. Text-run cache entries built against the old
     /// atlas are dropped the next time they are looked up (`bind_atlas`).
     pub(crate) fn reset_atlas(&mut self) {
@@ -518,8 +528,8 @@ impl Context {
         // Entries built against a replaced atlas hold stale slots: drop them.
         fonts.text_runs.bind_atlas(atlas.id());
 
-        struct CachedFace {
-            family: String,
+        struct CachedFace<'r> {
+            family: &'r str,
             weight: u16,
             italic: bool,
             data: Arc<Vec<u8>>,
@@ -528,7 +538,7 @@ impl Context {
             ascender: f32,
         }
 
-        let mut cached_face: Option<CachedFace> = None;
+        let mut cached_face: Option<CachedFace<'_>> = None;
 
         for run in runs {
             let TextRun { x, y, font_size, line_height, max_width, weight, italic, text, .. } = *run;
@@ -544,11 +554,18 @@ impl Context {
             };
 
             if !is_match {
-                let families: Vec<&str> = family_norm.split('\0').collect();
-                cached_face = fonts.query_face(&families, weight, italic).and_then(|rf| {
+                // Up to eight families on the stack; a longer list is truncated like the
+                // measure path in the frontends.
+                let mut names = [""; 8];
+                let mut count = 0;
+                for f in family_norm.split('\0').take(8) {
+                    names[count] = f;
+                    count += 1;
+                }
+                cached_face = fonts.query_face(&names[..count], weight, italic).and_then(|rf| {
                     let parsed = rf.parse()?;
                     Some(CachedFace {
-                        family: family_norm.to_string(),
+                        family: family_norm,
                         weight,
                         italic,
                         data: rf.data.clone(),

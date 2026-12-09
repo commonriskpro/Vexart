@@ -31,6 +31,13 @@ JSX (SolidJS createRenderer)
           → Terminal (Kitty, Ghostty, Herdr, WezTerm, tmux)
 ```
 
+Experimental second frontend (`native/vexart-rs`, pure Rust, no JS runtime):
+
+```
+Rust app → vexart-rs (tree, taffy layout, signals) → vexart-core (in-process, no FFI)
+  → paint/composite/Kitty/transport → Terminal
+```
+
 Current ownership boundary (DEC-014): TypeScript owns scene graph, reactivity,
 walk-tree, layout (Flexily), render graph construction, event dispatch, interaction,
 focus, hit-testing, and canvas rasterization (canvas commands are rasterized in JS
@@ -38,8 +45,20 @@ and uploaded as RGBA textures). Rust owns WGPU paint pipelines, compositing, Kit
 encoding, SHM/direct transport, image assets, GPU resources, and native
 readback/presentation.
 
-The Rust-retained/native scene graph path is historical only. The active model is a
-TypeScript-owned scene graph with a Rust/WGPU native rendering boundary.
+The Rust-retained hybrid (TypeScript reconciler over a Rust-owned scene with
+snapshot/writeback across FFI) is historical only and stays rejected. The active
+model for the TypeScript frontend is a TypeScript-owned scene graph with a
+Rust/WGPU native rendering boundary.
+
+DEC-016 (proposed, awaiting owner confirmation; see
+[docs/decisions/DEC-016-pure-rust-frontend.md](docs/decisions/DEC-016-pure-rust-frontend.md))
+records `native/vexart-rs` as an experimental second frontend over the same
+`vexart-core`. It does not reverse DEC-014, shares no scene graph with the
+TypeScript frontend, and does not guarantee pixel-identical output. Do not change
+TypeScript-path output for its sake. Rust-frontend references:
+[native/vexart-rs/README.md](native/vexart-rs/README.md) (usage, status, measurements),
+[native/vexart-rs/PARITY.md](native/vexart-rs/PARITY.md) (export-by-export comparison with the
+TypeScript packages) and [docs/RUST-FRONTEND.md](docs/RUST-FRONTEND.md) (overview).
 
 ## Critical runtime invariant
 
@@ -62,7 +81,7 @@ for details.
   - Standard types: `feat(scope):`, `fix(scope):`, `perf(scope):`, `refactor(scope):`, `chore(scope):`, `docs(scope):`, `style(scope):`, `test(scope):`, `build(scope):`, `ci(scope):`, `revert(scope):`.
   - Breaking changes are designated with `!` before the colon (e.g. `feat(engine)!: break API`) or `BREAKING CHANGE:` in the commit footer.
   - Interactive/manual changeset creation (`bun run changeset`) is no longer required; release notes and semver version increments are generated automatically from Conventional Commits.
-- **Native Rust Mapping**: The native crates `native/vexart-core/` (engine) and `native/libvexart/` (C ABI shim, the only loadable artifact) are consumed by `@vexart/engine` via FFI and are not published independently to npm. Changes to either must use scope `(engine)` or `(native)` (e.g. `fix(native): resolve shm buffer leak on macos` or `feat(engine): support wgpu multi-texture`).
+- **Native Rust Mapping**: The native crates `native/vexart-core/` (engine) and `native/libvexart/` (C ABI shim, the only loadable artifact) are consumed by `@vexart/engine` via FFI and are not published independently to npm. Changes to either must use scope `(engine)` or `(native)` (e.g. `fix(native): resolve shm buffer leak on macos` or `feat(engine): support wgpu multi-texture`). Changes to the Rust frontend `native/vexart-rs` use scope `(rs)`.
 - **Release Orchestration & Tagging**:
   - Merging PRs into `main` causes Google Release Please to update or create an automated release PR (`chore: release main`).
   - Merging the Release Please PR automatically tags `vX.Y.Z` on GitHub and publishes releases.
@@ -75,6 +94,7 @@ for details.
 - `bun run test` — TypeScript tests with the required browser condition and Solid preload.
 - `cargo test --workspace` — run all Rust tests (engine in `native/vexart-core` and C ABI in `native/libvexart`). Inside one crate directory `cargo test` runs only that crate.
 - `cd native/libvexart && cargo build --release` (or `cargo build --release` at the root) — build the Rust native library; the artifact is `target/release/libvexart.{dylib,so}` at the workspace root.
+- `cargo run --release -p vexart-rs --example <dashboard|interactive|memprobe>` — experimental Rust frontend examples (needs a Kitty-graphics terminal and a GPU adapter).
 - `bun run showcase` — run Void component showcase (6 tabs: Inputs, Display, Collections, Code & Docs, Overlays, Typography).
 - `bun run build:dist` — build npm distribution.
 
@@ -88,6 +108,7 @@ for details.
 | `@vexart/app` | App framework: router, route manifest helpers, className mapper, app mounting, CLI helpers | ✅ Active |
 | `@vexart/internal-atlas-gen` | Internal font atlas generator | ✅ Internal |
 | `@vexart/internal-devtools` | Internal MCP devtools server | ✅ Internal |
+| `native/vexart-rs` (crate `vexart-rs`) | Pure-Rust frontend over `vexart-core`; not published | 🧪 Experimental |
 
 ## Key Dependencies
 

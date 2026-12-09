@@ -4,10 +4,12 @@
 // region extraction, and visual effect chains.
 
 pub(crate) mod copy;
+pub(crate) mod damage;
 pub(crate) mod effects;
 pub(crate) mod image_layer;
 pub(crate) mod ops;
 pub(crate) mod pool;
+pub(crate) mod region;
 pub(crate) mod readback;
 pub(crate) mod target;
 pub(crate) mod target_ops;
@@ -24,6 +26,7 @@ pub(crate) use image_layer::{
     composite_render_image_transform_layer, composite_update_uniform,
 };
 pub(crate) use image_layer::BridgeLayerBatchItem;
+pub use damage::{DamagePolicy, PixelRect};
 pub use ops::{BackdropFilter, ClippedRegion, ImageQuad, LayerQuad, RoundedMask};
 
 // Re-export region copy and GPU readback

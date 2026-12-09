@@ -157,12 +157,12 @@ fn list(n: usize) -> El {
         .width(px(200.0))
         .height(px(100.0))
         .scroll_y()
-        .children((0..n).map(|i| boxed().height(20.0).bg(rgba(0x333333ff)).child(text(format!("item {i}")))).collect::<Vec<_>>())
+        .children((0..n).map(|i| boxed().height(20.0).stretch().bg(rgba(0x333333ff)).child(text(format!("item {i}")))).collect::<Vec<_>>())
 }
 
 #[test]
 fn test_overflow_boxes_open_scissored_segments() {
-    let mut a = app(300, 300, || boxed().column().width(px(300.0)).height(px(300.0)).children((boxed().height(10.0).bg(rgba(0x111111ff)), list(20), boxed().height(10.0).bg(rgba(0x222222ff)))));
+    let mut a = app(300, 300, || boxed().column().width(px(300.0)).height(px(300.0)).children((boxed().height(10.0).stretch().bg(rgba(0x111111ff)), list(20), boxed().height(10.0).stretch().bg(rgba(0x222222ff)))));
     a.build_only();
     let segs = a.paint().segments();
     let scissors: Vec<_> = segs.iter().map(|s| s.scissor).collect();

@@ -17,6 +17,8 @@ All native state belongs to one `vexart_core::Context` (`native/vexart-core/src/
 
 **Compositing and text.** Typed parameters replace float/word arrays: `LoadMode::{Load, Clear(Color)}`, `BackdropFilter` (NaN means absent, as TypeScript sends it), `RoundedMask { radii: Radii, region: Option<Rect> }`, `ClippedRegion`, `ImageQuad` and `LayerQuad` (same `repr(C)` layout as the 48- and 56-byte wire records, so `composite_layers` views the caller's bytes without copying; the shim copies only when they are misaligned), `TextRun` with `render_text_batch(&[TextRun])` (the VXTX bytes decode into the same runs via `decode_text_batch`), `TransportMode`, `ShmMode`. Presentation methods return `NativePresentationStats` by value.
 
+`Context` has two consumers: the C ABI below (for the TypeScript engine) and, in-process with no FFI, the experimental pure-Rust frontend `native/vexart-rs` (DEC-016, proposed; see [decision](../decisions/DEC-016-pure-rust-frontend.md)).
+
 The C ABI is a thin layer over it: each `vexart_*` export parses its arguments, locks the single global `Mutex<Option<Context>>` in `ffi/mod.rs`, calls one `Context` method, and maps `Error` to the existing `i32` code and last-error message (`ffi/status.rs`, with tests pinning every code). The shim also owns the word-to-type conversions: layout flag words, transport mode words, the `load_mode == 0` clear rule, mask mode words and the packed float arrays. Create/destroy keep the `CONTEXT_REF_COUNT` semantics; destroying the last reference calls `Context::reset`, which keeps the context object but releases the GPU, SHM segments and zlib workers.
 
 Still process-wide, by nature: the FFI last-error thread-local, `CONTEXT_REF_COUNT` and the global `Context`, the SHM name counters and orphan reaper, the text-run atlas id counter, and the weak registry that lets the `atexit`/panic hook unlink SHM segments without taking the context lock.
@@ -255,6 +257,15 @@ pub extern "C" fn vexart_get_last_error_length() -> u32
 pub extern "C" fn vexart_copy_last_error(dst: *mut u8, cap: u32) -> u32
 ```
 
+### 5.10 Partial Emission (4 Functions, experimental)
+```rust
+pub unsafe extern "C" fn vexart_composite_recompose(ctx: u64, target: u64, items: *const u8, count: u32, rects: *const u32, rect_count: u32, out_kind: *mut u32) -> i32
+pub extern "C" fn vexart_kitty_set_partial_emit(ctx: u64, flags: u32, max_rects: u32, max_area_percent: u32) -> i32
+pub unsafe extern "C" fn vexart_kitty_partial_observe_input(ctx: u64, bytes: *const u8, len: u32) -> i32
+pub extern "C" fn vexart_kitty_partial_status(ctx: u64) -> i32
+```
+See section 6.5. These are additive: the 51 exports above are unchanged.
+
 ---
 
 ## 6. Kitty Protocol Transports
@@ -282,6 +293,71 @@ Enables full-resolution graphics inside tmux 3.4+:
 2. **Double-Buffering (`a=f` / `a=a`)**: Frame image buffers are preloaded with `a=f` (frame upload) and committed synchronously via placement actions (`a=a`), eliminating display flicker during redraws.
 3. **Placeholder Grid**: The visible viewport is emitted as a grid of Unicode private-use characters (`U+10EEEE`), each tagged with combining diacritics encoding image ID, cell row, and cell column.
 4. **Retention**: Tmux natively stores and scrolls the Unicode text grid while the outer Kitty terminal overlays the GPU graphic at the exact placeholder coordinates.
+
+### 6.5 Partial (dirty-region) emission — EXPERIMENTAL, unvalidated on a real terminal
+
+**Status.** Opt-in and off by default; with it off, emission is byte-identical to the full-frame path above.
+It has been validated against a protocol stand-in (`scripts/terminal-standin.ts`), not against Kitty or
+Ghostty. Do not enable it by default until the validation commands at the end of this section have been run on a real terminal.
+
+> **WARNING: the capability probe is NOT an end-to-end check.** The probe edits a scratch image that is
+> never displayed. A terminal can answer `OK` and still fail to repaint a *displayed* image after an
+> in-place edit, and the mode would then be armed with a frozen or stale screen. No program can see what
+> the terminal draws; only a person can. Before relying on the mode in any terminal, run
+> `bun --conditions=browser scripts/partial-visual-check.tsx` there and compare it with `--mode=full`.
+> The mode stays strictly opt-in.
+
+**What it does.** Instead of reading back and transmitting the whole final frame, the engine keeps the final
+target between frames, recomposes only the damaged rectangles (scissored, after resetting them to transparent),
+reads back only that region and sends it as Kitty animation-frame edits (`a=f,r=1,x,y,s,v,X=1,q=1`) of the
+root frame of the already-displayed image. The terminal-side image after every frame must equal what a full
+frame would have shown, byte for byte.
+
+**Design choice: edit in place, not ping-pong.** The spec's `a=f` with `r=1` edits the root frame in place, and
+Ghostty applies it as a rectangle copy into the stored image. A ping-pong scheme (two frames, edit the hidden
+one, switch with `a=a`) needs a second full-size frame in the terminal and must re-send the previous frame's damage to keep
+both in step; the edited rectangles already are the minimum data. In-place edits are tear-free enough because
+every edit batch is bracketed by synchronized updates (`CSI ? 2026 h/l`) where the terminal supports them; a terminal
+without 2026 shows the rectangles in order, each internally consistent.
+
+**Enabling.**
+- Environment: `VEXART_PARTIAL_EMIT=1` (probe first), `force` (skip the probe: only where edits are known to work). Read by `ContextConfig::from_env()`,
+  which the C shim (`libvexart`) uses; `ContextConfig::default()` is pure and never reads the environment.
+- Rust: `ContextConfig { partial_emit: Some(PartialEmit::default()), .. }` or `Context::set_partial_emit`.
+- TypeScript: `setPartialEmit(ctx, { enabled: true })` from `packages/engine/src/ffi/partial-emit.ts` (internal).
+
+**Rust frontend contract.** Compose the final target with `Context::recompose(target, layers, Some(damage))`
+instead of begin_layer + `composite_layers` + end_layer, then `emit_frame` / `emit_frame_shm_ring` as usual.
+`damage` must cover every pixel whose composite differs from the previous `recompose` of that target, in the
+target's pixel coordinates; pass `None` when unknown. Forward everything read from the terminal to
+`Context::observe_terminal_input` (observation only; handle the bytes as before). Anything else that writes the
+target (`begin_layer`, `dispatch`, ...) invalidates the retained state, and the next frame is whole.
+
+The Rust frontend (`native/vexart-rs`) is such a frontend: with `AppConfig::partial_emit` (or `VEXART_PARTIAL_EMIT` through
+`AppConfig::from_env()`, or `AppOptions::partial_emission`) it paints each frame on a scene target, derives the damage from the
+footprints of what it drew (see `native/vexart-rs/src/damage.rs`), recomposes the retained final target with
+`Context::recompose` and forwards terminal input to `observe_terminal_input`. A frame whose footprints did not change draws
+and sends nothing. `native/vexart-rs/tests/partial_emit.rs` checks the retained target against a full repaint.
+
+**Automatic fallbacks (a full frame is sent, never a wrong image):** first frame; resize or a new target; image id
+change; no patch base after a failed or partial write; the terminal has not answered the capability probe;
+total damage over `max_area_percent` (default 50%); damage that does not merge into `max_rects` (default 3)
+rectangles without exceeding that area; tmux / Unicode-placeholder presentation (never patched); and, for the rest of the
+session, after an error reply to a patch (the reply is parsed from terminal input without blocking the frame loop;
+the next full transmit repairs the terminal). Frame dedup still applies: an unchanged frame emits nothing.
+Pending damage accumulates per target until an emit succeeds, so frames the SHM ring defers or the presenter coalesces
+are not lost.
+
+**Validation commands for a real terminal (Ghostty):**
+```bash
+VEXART_PARTIAL_EMIT=1 bun --conditions=browser scripts/kitty-animation-probe.ts   # protocol probe
+VEXART_PARTIAL_EMIT=1 bun --conditions=browser run scripts/frame-breakdown.tsx --consumer=auto --transport=shm --scenarios=dirty-region,text-heavy,dashboard-animated   # auto = the real terminal you run it in
+bun --conditions=browser scripts/partial-equivalence.tsx --transport=shm   # stand-in equivalence (no terminal needed)
+bun --conditions=browser scripts/partial-visual-check.tsx --mode=partial   # LOOK at it: moving box, counter, hover; legend says what correct/frozen/stale look like
+bun --conditions=browser scripts/partial-visual-check.tsx --mode=full      # the reference
+```
+Look for tearing, frozen output or stale rectangles while the scene animates, and compare against the mode off.
+The script prints the mode's status on exit. Run it directly in the terminal (not through tmux, which is never patched).
 
 ---
 

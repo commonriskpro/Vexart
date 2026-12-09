@@ -391,3 +391,35 @@ fn test_typed_command_buffers_render_pixel_identical_to_the_wire_bytes() {
         assert!(by_bytes == by_typed, "mix {name}: typed path differs from the wire bytes path");
     }
 }
+
+/// `trim` frees the readback buffers and caches; the next readback and frame rebuild them and
+/// show exactly what they showed before.
+#[test]
+fn trim_releases_buffers_and_the_next_frame_is_identical() {
+    let _guard = serial();
+    let Some(mut context) = gpu_context() else { return };
+    let target = context.create_target(256, 128).unwrap();
+    context.dispatch(target, &solid_graph(0.2, 0.4, 0.6)).unwrap();
+    let mut before = vec![0u8; 256 * 128 * 4];
+    context.readback_rgba(target, &mut before).unwrap();
+
+    let released = context.trim();
+    assert!(released >= 256 * 128 * 4, "the target's readback buffer is released, got {released}");
+    assert_eq!(context.trim(), 0, "a second trim finds nothing to free");
+
+    let mut after = vec![0u8; 256 * 128 * 4];
+    context.readback_rgba(target, &mut after).unwrap();
+    assert_eq!(before, after);
+    context.dispatch(target, &solid_graph(0.9, 0.1, 0.1)).unwrap();
+    let mut changed = vec![0u8; 256 * 128 * 4];
+    context.readback_rgba(target, &mut changed).unwrap();
+    assert_ne!(before, changed);
+}
+
+/// A context with no GPU yet has nothing to free and trimming it must not create one.
+#[test]
+fn trim_without_gpu_does_not_create_one() {
+    let mut context = Context::without_gpu();
+    assert_eq!(context.trim(), 0);
+    assert!(!context.has_gpu());
+}

@@ -36,7 +36,7 @@ pub(crate) fn with_context<R>(f: impl FnOnce(&mut Context) -> R) -> R {
 /// is reported by that call, not by whichever export happened to run first), stdout output,
 /// direct transport and the default budget.
 fn new_context() -> Context {
-    let config = ContextConfig { gpu: Gpu::Lazy, ..ContextConfig::default() };
+    let config = ContextConfig { gpu: Gpu::Lazy, ..ContextConfig::from_env() };
     Context::new(config).expect("a context with a lazy GPU cannot fail to build")
 }
 

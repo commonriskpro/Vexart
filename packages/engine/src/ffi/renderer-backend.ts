@@ -42,6 +42,12 @@ export type RendererBackendLayerContext = {
   isBackground: boolean
   bounds: DamageRect
   dirtyRect: DamageRect | null
+  /**
+   * What the layer's drawing changed since its previous frame (partial emission only): rectangles,
+   * `null` when nothing visible changed, `undefined` when unknown. Unlike `dirtyRect`, which
+   * tells how much of the layer is repainted, this is what the final frame may differ by.
+   */
+  contentDamage?: DamageRect[] | null
   repaintRect: DamageRect | null
   allowRegionalRepaint: boolean
   retainedDuringInteraction: boolean
@@ -155,6 +161,8 @@ export type RendererBackend = {
   compositeRetainedFrame?: (ctx: { frame: RendererBackendFrameContext; layers: RendererBackendRetainedLayer[] }) => RendererBackendFrameResult | null | void
   endFrame?: (ctx: RendererBackendFrameContext) => RendererBackendFrameResult | null | void
   drainProfile?: () => RendererBackendProfile
+  /** Called when the loop has been idle: release memory that only makes the next frame cheaper. */
+  trim?: () => void
   destroy?: () => void
 }
 

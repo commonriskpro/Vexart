@@ -8,7 +8,7 @@ use vexart_rs::{boxed, pct, rgba, text, App, AppConfig, Presentation};
 fn make(w: u32, h: u32) -> App {
     App::new(
         AppConfig { width: w, height: h, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() },
-        || boxed().column().width(pct(100.0)).height(pct(100.0)).bg(rgba(0x204060ff)).padding(4.0).child(boxed().height(10.0).bg(rgba(0xff0000ff))).child(text("resize me")),
+        || boxed().column().width(pct(100.0)).height(pct(100.0)).bg(rgba(0x204060ff)).padding(4.0).child(boxed().height(10.0).stretch().bg(rgba(0xff0000ff))).child(text("resize me")),
     )
     .expect("adapter")
 }

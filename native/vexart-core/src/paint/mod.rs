@@ -94,7 +94,6 @@ pub(crate) struct PaintContext {
     /// Grouping and draw-list buffers of `text::dispatch_glyph_instances`, kept across calls.
     pub(crate) glyph_scratch: crate::text::GlyphDispatchScratch,
     /// Pooled GPU buffers for regional readback, eliminating per-frame buffer allocations.
-    #[cfg(test)]
     pub(crate) regional_pool: Option<crate::composite::readback::RegionalReadbackPool>,
     /// Presentation frame counter: the clock of the texture pool's TTL. Starts at 1 and
     /// advances once per presented frame (`advance_presentation_frame`).
@@ -325,12 +324,6 @@ impl PaintContext {
             mapped_at_creation: false,
         });
 
-        #[cfg(test)]
-        let regional_pool = Some(crate::composite::readback::RegionalReadbackPool::new(
-            &wgpu.device,
-            crate::composite::readback::RegionalReadbackPool::DEFAULT_CAPACITY_BYTES,
-        ));
-
         Self {
             wgpu,
             images: HashMap::new(),
@@ -347,15 +340,13 @@ impl PaintContext {
             vertex_buffer_peak_frame_bytes: 0,
             scratch: CommandBuffer::new(),
             glyph_scratch: Default::default(),
-            #[cfg(test)]
-            regional_pool,
+            regional_pool: None,
             frame: 1,
             next_image_handle: 1,
         }
     }
 
     /// Ensure regional readback pool is allocated and return a mutable reference.
-    #[cfg(test)]
     pub(crate) fn ensure_regional_pool(&mut self) -> &mut crate::composite::readback::RegionalReadbackPool {
         if self.regional_pool.is_none() {
             self.regional_pool = Some(crate::composite::readback::RegionalReadbackPool::new(

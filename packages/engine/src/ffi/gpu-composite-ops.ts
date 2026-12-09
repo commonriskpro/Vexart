@@ -107,6 +107,11 @@ export function vexartCompositePoolClear(vctx: bigint): void {
   getSymbols().vexart_composite_pool_clear(vctx)
 }
 
+/** Gives back the memory that only makes the next frame cheaper (idle application); rebuilt on demand. */
+export function vexartContextTrim(vctx: bigint): void {
+  getSymbols().vexart_context_trim(vctx)
+}
+
 export function vexartCompositeTargetBeginLayer(vctx: bigint, target: bigint, loadMode: 0 | 1, clearRgba: number): void {
   const result = getSymbols().vexart_composite_target_begin_layer(vctx, target, loadMode, clearRgba >>> 0) as number
   if (result !== 0) throw new Error(`vexart_composite_target_begin_layer failed: ${result}`)

@@ -36,6 +36,8 @@ function createTestTerminal(tmux = false): TestTerminal {
         sixel: false,
         truecolor: true,
         mouse: true,
+        mousePixel: true,
+        mousePixelOrigin: 1,
         focus: true,
         bracketedPaste: true,
         syncOutput: true,
@@ -51,6 +53,8 @@ function createTestTerminal(tmux = false): TestTerminal {
         sixel: false,
         truecolor: true,
         mouse: true,
+        mousePixel: true,
+        mousePixelOrigin: 1,
         focus: true,
         bracketedPaste: true,
         syncOutput: true,
@@ -452,19 +456,22 @@ describe("tmux input through the real mounted engine", () => {
       try {
         await waitForFrame()
 
-        // Press inside the drag target, move outside it, then release outside.
+        // The engine enables SGR-Pixel (1016) only, so coordinates are 1-based
+        // pixels here, not cells. Press inside the 160px drag target, move
+        // outside it, then release outside.
         terminal.emit("\x1b[<0;2;1M")
         await waitForFrame()
-        terminal.emit("\x1b[<32;25;1M")
+        terminal.emit("\x1b[<32;201;1M")
         await waitForFrame()
-        terminal.emit("\x1b[<0;25;1m")
+        terminal.emit("\x1b[<0;201;1m")
         await waitForFrame()
         expect(dragValue()).toBeGreaterThan(160)
         expect(dragMoves).toBeGreaterThan(0)
         expect(dragEnds).toBe(1)
 
-        // Button 65 is the SGR wheel-down event; the real scroll handle moves.
-        terminal.emit("\x1b[<65;2;5M")
+        // Button 65 is the SGR wheel-down event; y=41 is inside the 64px scroll box
+        // (pixels 32..96). The real scroll handle moves.
+        terminal.emit("\x1b[<65;2;41M")
         await waitForFrame()
         expect(scroll.contentHeight).toBeGreaterThan(scroll.viewportHeight)
         expect(scroll.scrollTop).toBeGreaterThan(0)

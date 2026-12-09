@@ -1,21 +1,56 @@
 //! Terminal lifecycle: raw stdin, hidden cursor, pixel size from ioctl, clean restore on
 //! drop, on signals and on panic. Only used with `Presentation::Stdout`.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut SAVED: Option<libc::termios> = None;
 
+thread_local! {
+    /// The current thread is inside [`contain`]: a panic here is caught and reported to the app
+    /// thread, it must not tear the terminal down.
+    static CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` and turn a panic into an `Err` with its message. The panic hook leaves the terminal
+/// alone while `f` runs on this thread: worker threads (image decode, background tasks) report the
+/// failure to the app, which keeps running and drawing.
+pub(crate) fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let outer = CONTAINED.with(|c| c.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CONTAINED.with(|c| c.set(outer));
+    result.map_err(|payload| {
+        let text = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned());
+        format!("panicked: {}", text.unwrap_or_else(|| "(no message)".to_owned()))
+    })
+}
+
+fn contained() -> bool {
+    CONTAINED.with(Cell::get)
+}
+
+/// Inside a tmux pane: `TMUX` set and a `screen`/`tmux` TERM (a terminal started from a pane
+/// inherits `TMUX` but restores its own TERM). `env` looks a variable up (empty counts as unset).
+pub fn in_tmux(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    env("TMUX").is_some() && env("TERM").is_some_and(|t| t.starts_with("screen") || t.starts_with("tmux"))
+}
+
 /// Terminal size: character cells and pixels (pixels are 0 when the terminal does not report them).
 #[derive(Debug, Clone, Copy)]
 pub struct TermSize {
+    /// Width in character cells.
     pub cols: u16,
+    /// Height in character cells.
     pub rows: u16,
+    /// Width in pixels (0 when unreported).
     pub px_width: u32,
+    /// Height in pixels (0 when unreported).
     pub px_height: u32,
 }
 
+/// The terminal size, or `None` when no standard stream is a terminal.
 pub fn size() -> Option<TermSize> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     for fd in [1, 0, 2] {
@@ -29,6 +64,7 @@ pub fn size() -> Option<TermSize> {
 /// Which mouse reporting to ask the terminal for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseMode {
+    /// No mouse reporting.
     Off,
     /// SGR cell coordinates (1006) with any-motion tracking (1003).
     Cells,
@@ -36,8 +72,10 @@ pub enum MouseMode {
     Pixels,
 }
 
+/// What to enable on the terminal while the app runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TermOptions {
+    /// Mouse reporting mode.
     pub mouse: MouseMode,
     /// Focus in/out reports (1004).
     pub focus: bool,
@@ -45,6 +83,7 @@ pub struct TermOptions {
     pub paste: bool,
     /// Kitty keyboard protocol, flag 1 ("disambiguate"); tmux gets its own extended-keys mode.
     pub kitty_keys: bool,
+    /// Running under tmux (wraps escape sequences and uses its extended-keys mode).
     pub tmux: bool,
 }
 
@@ -175,6 +214,9 @@ impl TermGuard {
         if hooks {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                if contained() {
+                    return;
+                }
                 restore();
                 previous(info);
             }));
@@ -250,6 +292,41 @@ pub fn dsr_roundtrip(timeout_ms: i32) -> bool {
         have += 1;
         if have == 4 && seen == *b"\x1b[0n" || (have >= 4 && seen[..4] == *b"\x1b[0n") {
             return true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(fd: i32) -> usize {
+        let mut n = 0i32;
+        unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+        n as usize
+    }
+
+    #[test]
+    fn test_a_contained_panic_leaves_the_terminal_alone_and_an_uncontained_one_restores_it() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let guard = TermGuard::enter_on(-1, fds[1], TermOptions::MINIMAL, true);
+        let entered = pending(fds[0]);
+        assert!(entered > 0, "the enter sequence was written");
+
+        let err = std::thread::spawn(|| contain(|| -> u32 { panic!("worker failed") })).join().expect("contained").expect_err("reported");
+        assert!(err.contains("worker failed"), "{err}");
+        assert_eq!(pending(fds[0]), entered, "the terminal was not restored by a contained panic");
+        assert!(ACTIVE.load(Ordering::SeqCst), "still active");
+
+        // Outside `contain`, the hook restores the terminal.
+        let _ = std::thread::spawn(|| panic!("main loop failed")).join();
+        assert!(pending(fds[0]) > entered, "the leave sequence was written");
+        assert!(!ACTIVE.load(Ordering::SeqCst));
+        drop(guard);
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
         }
     }
 }

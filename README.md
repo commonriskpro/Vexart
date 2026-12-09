@@ -318,6 +318,12 @@ terminals without `t=s`. Producer-side frame times that skip the terminal
 (stdout to `/dev/null`) are not what the user sees; see
 [`docs/perf-audit-2026-12-pass3.md`](docs/perf-audit-2026-12-pass3.md).
 
+**Experimental: partial emission.** `VEXART_PARTIAL_EMIT=1` makes Vexart send only the changed
+rectangles of a frame (Kitty `a=f` edits of the displayed image) instead of the whole frame. It is off by
+default, byte-identical to before when off, falls back to full frames whenever it cannot be exact, and has
+only been validated against a protocol stand-in, not yet on a real terminal. See
+[`docs/packages/native-wgpu-boundary.md`](docs/packages/native-wgpu-boundary.md) (section 6.5).
+
 ---
 
 ## Development
@@ -344,7 +350,7 @@ bun run perf:baseline        # Re-record scripts/perf-baseline.json (3 rounds, m
 bun run perf:check           # Compare current vs saved baseline (exits 1 on regression)
 bun run perf:snapshot        # Full frame breakdown (11 scenarios, per-stage timing) -> /tmp/vexart-frame-breakdown-report.json
 bun run perf:transport:direct # direct transport run behind a built-in stand-in consumer (pty; pays pty transfer + base64 decode + inflate) + time budgets on the per-scenario floors (scripts/frame-breakdown-budgets.json)
-bun run perf:transport:shm   # shm transport run behind the same stand-in consumer + the same floor budgets (PRD 7.3 percentiles reported, not gated)
+bun run perf:transport:shm   # shm transport run behind the same stand-in consumer + the same floor budgets (percentiles reported, not gated)
                              # Both report totalMs (producer frame time) and e2eMs (frame start -> consumer processed it). The consumer is a stand-in, not a
                              # terminal; --consumer=none gives producer-only numbers (stdout to nowhere), which the gate rejects as a transport measurement.
 bun run perf:compare         # Diff the last snapshot vs the pre-optimization baseline
@@ -376,7 +382,8 @@ bun --conditions=browser run examples/ps5/src/main.tsx # PS5 dashboard
 ## Links
 
 - [Getting Started](docs/getting-started.md) — install, build runtime, and first app
-- [Product Requirements (PRD)](docs/PRD.md) — phased roadmap and decision log
+- [Decision records](docs/decisions/DEC-016-pure-rust-frontend.md) — DEC-016 (Rust frontend); DEC-001 to DEC-015 live in git history (`git show 7689ee5^:docs/PRD.md`)
+- [Rust frontend](docs/RUST-FRONTEND.md) — experimental pure-Rust frontend (`native/vexart-rs`)
 - [Architecture Reference](docs/ARCHITECTURE.md) — package structure and data-flow contracts
 - [AI Reference](docs/AI-REFERENCE.md) — detailed technical reference for AI agents
 - [Package Documentation](docs/packages/README.md) — comprehensive 4-tier package architecture

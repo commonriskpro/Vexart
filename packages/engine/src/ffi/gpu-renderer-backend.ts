@@ -29,6 +29,7 @@ import {
 } from "./gpu-layer-strategy"
 import {
   vexartCompositeReadbackRgba,
+  vexartContextTrim,
 } from "./gpu-composite-ops"
 import {
   createKittyShmPresentation,
@@ -36,6 +37,7 @@ import {
   type TmuxShmPresentation,
 } from "./tmux-shm-presentation"
 
+import { observePartialEmitInput, partialEmitRequested } from "./partial-emit"
 import { createGpuContext } from "./gpu-context"
 import {
   createGpuTargetManager,
@@ -66,6 +68,8 @@ export type GpuRendererBackend = RendererBackend & {
   getLastStrategy: () => GpuLayerStrategyMode | null
   /** TEST-ONLY: Read back the active target as RGBA pixels for golden tests. */
   readbackForTest: (width: number, height: number) => Uint8Array | null
+  /** EXPERIMENTAL partial emission: forward terminal input so the native mode sees its replies. */
+  observeTerminalInput: (data: Uint8Array) => void
 }
 
 function getForcedLayerStrategy(): GpuLayerStrategyMode | null {
@@ -100,6 +104,22 @@ export function createGpuRendererBackend(): GpuRendererBackend {
  * callback at each emission so resize updates reach the native presenter.
  */
 export function createGpuRendererBackendForTerminal(term: Pick<Terminal, "caps" | "size" | "onData">): GpuRendererBackend {
+  const backend = createTerminalBoundBackend(term)
+  if (!partialEmitRequested()) return backend
+  // EXPERIMENTAL partial emission: the native mode learns the probe answer, and whether the
+  // terminal rejected a patch, from the same input stream the engine reads. Observation only.
+  const stop = term.onData((data) => {
+    if (partialEmitRequested()) backend.observeTerminalInput(data)
+  })
+  const destroy = backend.destroy
+  backend.destroy = () => {
+    stop()
+    destroy?.()
+  }
+  return backend
+}
+
+function createTerminalBoundBackend(term: Pick<Terminal, "caps" | "size" | "onData">): GpuRendererBackend {
   if (term.caps.tmux || term.caps.transmissionMode === "shm") {
     const recovery = term.caps.tmux && inTmux()
     const clientState = recovery ? queryTmuxClientState() : null
@@ -187,6 +207,7 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
     suppressPresentation: options.suppressPresentation,
     shmPresentation: options.shmPresentation,
     shmSize: options.shmSize,
+    fullFramesOnly: options.placeholderPresentation === true,
   })
 
   let lastStrategy: GpuLayerStrategyMode | null = null
@@ -311,6 +332,7 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
           isBackground: layerCtx.isBackground,
           subtreeTransform: layerCtx.subtreeTransform,
           opacity: 1,
+          dirty: layerCtx.contentDamage !== undefined ? layerCtx.contentDamage : (layerCtx.dirtyRect ?? layerCtx.bounds),
         })
         return { output: "skip-present", strategy: lastStrategy }
       }
@@ -342,6 +364,7 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
         isBackground: ctx.layer.isBackground,
         subtreeTransform: ctx.layer.subtreeTransform,
         opacity: 1,
+        dirty: null,
       })
       return true
     },
@@ -373,12 +396,20 @@ function createGpuRendererBackendInternal(options: GpuRendererBackendOptions = {
       return compositor.drainProfile()
     },
     instanceImageHandles: targetManager.instanceImageHandles,
+    trim() {
+      const vctx = gpuContext.rawHandle
+      if (vctx) vexartContextTrim(vctx)
+    },
     destroy() {
       compositor.destroy()
       if (gpuContext.rawHandle !== null) {
         targetManager.destroy()
         gpuContext.destroy()
       }
+    },
+    observeTerminalInput(data) {
+      const vctx = gpuContext.rawHandle
+      if (vctx) observePartialEmitInput(vctx, data)
     },
     readbackForTest(width: number, height: number): Uint8Array | null {
       const vctx = gpuContext.rawHandle

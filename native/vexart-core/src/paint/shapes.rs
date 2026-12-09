@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::command::CommandBuffer;
 use super::instances::{
-    BridgeGlowInstance, BridgeLinearGradientInstance, BridgeRadialGradientInstance,
+    ConicGradientInstance, BridgeGlowInstance, BridgeLinearGradientInstance, BridgeRadialGradientInstance,
     BridgeShadowInstance, BridgeShapeRectCornersInstance, BridgeShapeRectInstance,
 };
 use crate::error::{Error, Result};
@@ -20,6 +20,7 @@ const KIND_SHAPE_RECT_CORNERS: u16 = 2;
 const KIND_GLOW: u16 = 6;
 const KIND_LINEAR_GRADIENT: u16 = 12;
 const KIND_RADIAL_GRADIENT: u16 = 13;
+const KIND_CONIC_GRADIENT: u16 = 14;
 const KIND_SHADOW: u16 = 20;
 const KIND_SCISSOR: u16 = super::CMD_SCISSOR_SET;
 const KIND_SHAPE_RECT_EMULATED: u16 = 22;
@@ -190,6 +191,16 @@ pub enum Gradient {
         from: Color,
         to: Color,
     },
+    /// A sweep around the centre of the box.
+    Conic {
+        rect: Rect,
+        size: Size,
+        radius: f32,
+        from: Color,
+        to: Color,
+        /// Where the sweep starts, in radians.
+        start_angle: f32,
+    },
 }
 
 /// An analytic box shadow.
@@ -329,7 +340,7 @@ impl CommandBuffer {
         );
     }
 
-    /// Append a linear (kind 12) or radial (kind 13) gradient.
+    /// Append a linear (kind 12), radial (kind 13) or conic (kind 14) gradient.
     pub fn push_gradient(&mut self, gradient: &Gradient) {
         match *gradient {
             Gradient::Linear { rect, size, radius, from, to, direction } => {
@@ -357,6 +368,34 @@ impl CommandBuffer {
                         dir_y: direction[1],
                         _pad1: 0.0,
                         _pad2: 0.0,
+                    },
+                );
+            }
+            Gradient::Conic { rect, size, radius, from, to, start_angle } => {
+                let (from, to) = (from.to_f32(), to.to_f32());
+                self.push_instance(
+                    KIND_CONIC_GRADIENT,
+                    &ConicGradientInstance {
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                        box_w: size.w,
+                        box_h: size.h,
+                        radius,
+                        _pad0: 0.0,
+                        from_r: from[0],
+                        from_g: from[1],
+                        from_b: from[2],
+                        from_a: from[3],
+                        to_r: to[0],
+                        to_g: to[1],
+                        to_b: to[2],
+                        to_a: to[3],
+                        start_angle,
+                        _pad1: 0.0,
+                        _pad2: 0.0,
+                        _pad3: 0.0,
                     },
                 );
             }

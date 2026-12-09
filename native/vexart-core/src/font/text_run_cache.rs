@@ -59,7 +59,7 @@ use crate::font::system::FontSystem;
 use crate::paint::instances::MsdfGlyphInstance;
 
 /// Byte budget for cached runs (see module comment).
-const DEFAULT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 /// Fixed per-entry overhead added to the measured payload (map slot, key, Arc).
 const ENTRY_OVERHEAD_BYTES: usize = 160;
