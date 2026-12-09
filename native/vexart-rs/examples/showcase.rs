@@ -614,6 +614,22 @@ fn script(dir: &str, bench: bool) {
                 v[v.len() / 2]
             };
             // Tab switch: the whole tab is built and painted.
+            let trace = std::env::var_os("VEXART_ALLOC_TRACE").is_some();
+            let arm = |on: bool| {
+                #[cfg(feature = "count-alloc")]
+                if trace {
+                    vexart_rs::alloc_count::trace_arm(on);
+                }
+                let _ = (trace, on);
+            };
+            let report = |label: &str| {
+                #[cfg(feature = "count-alloc")]
+                if trace {
+                    vexart_rs::alloc_count::trace_report(label, 60, 18);
+                }
+                let _ = label;
+            };
+            arm(true);
             let (mut sw, a0) = (Vec::new(), allocs());
             for _ in 0..30 {
                 app.in_root(|| tab.set((i + 1) % 6));
@@ -624,8 +640,11 @@ fn script(dir: &str, bench: bool) {
                 sw.push(t.elapsed().as_secs_f64() * 1e3);
             }
             let sw_allocs = (allocs() - a0) as f64 / 60.0;
+            arm(false);
+            report(&format!("{n} tab switch"));
             // Steady state: the pointer moves between two spots (hover changes repaint).
             let sgr = |x: u32, y: u32| format!("\x1b[<35;{};{}M", x + 1, y + 1).into_bytes();
+            arm(true);
             let (mut st, a1) = (Vec::new(), allocs());
             for k in 0..60 {
                 let (x, y) = if k % 2 == 0 { (84, 76) } else { (440, 76) };
@@ -635,6 +654,8 @@ fn script(dir: &str, bench: bool) {
                 st.push(t.elapsed().as_secs_f64() * 1e3);
             }
             let st_allocs = (allocs() - a1) as f64 / 60.0;
+            arm(false);
+            report(&format!("{n} hover"));
             println!("{n}: switch p50 {:.2} ms ({:.0} allocs/frame) | steady hover p50 {:.2} ms ({:.0} allocs/frame) | {} nodes", pct50(&mut sw), sw_allocs, pct50(&mut st), st_allocs, app.tree().len());
             continue;
         }

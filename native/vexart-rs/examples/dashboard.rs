@@ -363,6 +363,10 @@ fn main() {
     let mut phase_allocs = [0u64; 4];
     let (mut emitted, mut skipped) = (0usize, 0usize);
     let allocs_before = allocs();
+    #[cfg(feature = "count-alloc")]
+    let trace = std::env::var_os("VEXART_ALLOC_TRACE").is_some();
+    #[cfg(feature = "count-alloc")]
+    vexart_rs::alloc_count::trace_arm(trace);
     for n in 0..frames {
         let t = Instant::now();
         mutate(&app, warmup + 1 + n);
@@ -390,6 +394,11 @@ fn main() {
         drain(&app);
     }
     let allocs_per_frame = (allocs() - allocs_before) as f64 / frames as f64;
+    #[cfg(feature = "count-alloc")]
+    if trace {
+        vexart_rs::alloc_count::trace_arm(false);
+        vexart_rs::alloc_count::trace_report(&scene, frames as u64, 25);
+    }
     let mem_end = sys::memory();
     let peak = sys::peak_rss();
     let resources = app.core().resource_stats().map(|r| r.to_json()).unwrap_or_default();

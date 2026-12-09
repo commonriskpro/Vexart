@@ -39,6 +39,14 @@ struct DrawRun {
     glyphs: u32,
 }
 
+/// The vectors of a `DrawRun`, kept by the app between frames.
+#[derive(Default)]
+struct DrawSpare {
+    stack: Vec<Parent>,
+    deferred: Vec<TargetId>,
+    images: Vec<vexart_core::ImageId>,
+}
+
 /// Where Kitty bytes go.
 pub enum Presentation {
     /// To the process's stdout.
@@ -121,6 +129,7 @@ pub struct App {
     pub(crate) tree: Tree,
     pub(crate) root: Option<RootHandle>,
     scratch: PaintScratch,
+    draw_spare: DrawSpare,
     pending: Vec<Pending>,
     target: Option<TargetId>,
     clear: Color,
@@ -178,6 +187,7 @@ impl App {
             tree,
             root: Some(root),
             scratch: PaintScratch::default(),
+            draw_spare: DrawSpare::default(),
             pending: Vec::new(),
             target: None,
             clear: config.clear,
@@ -421,7 +431,18 @@ impl App {
     fn draw(&mut self) -> Result<u32> {
         let main = self.ensure_target()?;
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
-        let mut run = DrawRun { target: main, scissor: None, size: (self.width, self.height), stack: Vec::new(), deferred: Vec::new(), images: Vec::new(), glyphs: 0 };
+        // The bookkeeping vectors live in the app between frames: a frame without surfaces
+        // allocates none of them.
+        let mut spare = std::mem::take(&mut self.draw_spare);
+        let mut run = DrawRun {
+            target: main,
+            scissor: None,
+            size: (self.width, self.height),
+            stack: std::mem::take(&mut spare.stack),
+            deferred: std::mem::take(&mut spare.deferred),
+            images: std::mem::take(&mut spare.images),
+            glyphs: 0,
+        };
         let mut result = Ok(());
         for i in 0..self.scratch.segments().len() {
             if let Err(e) = self.draw_segment(i, &mut run) {
@@ -449,9 +470,12 @@ impl App {
         for i in run.images.drain(..) {
             let _ = self.core.remove_image(i);
         }
+        let glyphs = run.glyphs;
+        run.stack.clear();
+        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images };
         result?;
         ended?;
-        Ok(run.glyphs)
+        Ok(glyphs)
     }
 
     fn set_scissor_to(&mut self, run: &mut DrawRun, want: Option<[u32; 4]>) -> Result<()> {
