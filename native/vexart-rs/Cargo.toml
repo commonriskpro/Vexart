@@ -6,13 +6,19 @@ rust-version.workspace = true
 license-file.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "PROTOTYPE pure-Rust frontend over vexart-core: arena node tree, taffy layout, signals, frame loop"
+description = "Pure-Rust terminal UI frontend: pixel-native, GPU-rendered (Kitty graphics) UI with taffy layout, signals and no JS runtime"
+repository = "https://github.com/commonriskpro/Vexart"
+homepage = "https://github.com/commonriskpro/Vexart"
+documentation = "https://docs.rs/vexart-rs"
+readme = "README.md"
+keywords = ["tui", "terminal", "gui", "kitty", "gpu"]
+categories = ["command-line-interface", "gui", "graphics", "rendering"]
 
 [dependencies]
-vexart-core = { path = "../vexart-core" }
+vexart-core = { version = "0.1.0", path = "../vexart-core" }
 # Layout. Flexbox and grid; no block/float.
 taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
-# Fine-grained signals/memos/effects, single-threaded and synchronous (see PROTOTYPE.md notes in the report).
+# Fine-grained signals/memos/effects, single-threaded and synchronous .
 sycamore-reactive = "0.9"
 # ioctl(TIOCGWINSZ), termios raw mode, getrusage, mach task_info. Already in the workspace graph (via nix/wgpu).
 libc = "0.2"
@@ -46,6 +52,10 @@ count-alloc = [] # a counting global allocator for the benchmark example
 [[example]]
 name = "dashboard"
 path = "examples/dashboard.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
 
 [[example]]
 name = "hello"
