@@ -243,6 +243,17 @@ export function createValue(value = 0, unit = 0): Value {
 }
 
 /**
+ * Shared default Values. A node's style slots are only ever REPLACED by the setters
+ * (never mutated in place), so every default slot of every node can point at these two
+ * objects instead of owning 25 `{ value, unit }` objects of its own (about 1.2 KB per
+ * node, 2.4 KB per list row). They are deliberately not frozen: a frozen object has a
+ * different JSC Structure, which would make the layout loops' `.value`/`.unit` reads
+ * polymorphic. Never write to the fields of a Value read from a style.
+ */
+const UNDEFINED_VALUE: Value = { value: 0, unit: 0 }
+const AUTO_VALUE: Value = { value: 0, unit: 3 }
+
+/**
  * Create default style.
  *
  * Comments indicate where Yoga and CSS defaults differ.
@@ -252,25 +263,25 @@ export function createDefaultStyle(): Style {
   return {
     display: 0, // DISPLAY_FLEX (same in CSS and Yoga)
     positionType: 1, // POSITION_TYPE_RELATIVE (same in CSS and Yoga)
-    position: [createValue(), createValue(), createValue(), createValue(), createValue(), createValue()],
+    position: [UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE],
     flexDirection: 2, // FLEX_DIRECTION_ROW — CSS default; Yoga defaults to COLUMN
     flexWrap: 0, // WRAP_NO_WRAP (same in CSS and Yoga)
     flexGrow: 0, // (same in CSS and Yoga)
     flexShrink: 0, // Yoga default; CSS defaults to 1
-    flexBasis: createValue(0, 3), // AUTO (same in CSS and Yoga)
+    flexBasis: AUTO_VALUE, // AUTO (same in CSS and Yoga)
     alignItems: 4, // ALIGN_STRETCH (same in CSS and Yoga)
     alignSelf: 0, // ALIGN_AUTO (same in CSS and Yoga)
     alignContent: 1, // ALIGN_FLEX_START — Yoga default; CSS defaults to STRETCH
     justifyContent: 0, // JUSTIFY_FLEX_START (same in CSS and Yoga)
-    width: createValue(0, 3), // AUTO (same in CSS and Yoga)
-    height: createValue(0, 3), // AUTO (same in CSS and Yoga)
-    minWidth: createValue(),
-    minHeight: createValue(),
-    maxWidth: createValue(),
-    maxHeight: createValue(),
+    width: AUTO_VALUE, // AUTO (same in CSS and Yoga)
+    height: AUTO_VALUE, // AUTO (same in CSS and Yoga)
+    minWidth: UNDEFINED_VALUE,
+    minHeight: UNDEFINED_VALUE,
+    maxWidth: UNDEFINED_VALUE,
+    maxHeight: UNDEFINED_VALUE,
     aspectRatio: NaN, // undefined by default (same in CSS and Yoga)
-    margin: [createValue(), createValue(), createValue(), createValue(), createValue(), createValue()],
-    padding: [createValue(), createValue(), createValue(), createValue(), createValue(), createValue()],
+    margin: [UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE],
+    padding: [UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE, UNDEFINED_VALUE],
     border: [0, 0, 0, 0, NaN, NaN],
     gap: [0, 0],
     overflow: 0, // OVERFLOW_VISIBLE (same in CSS and Yoga)
