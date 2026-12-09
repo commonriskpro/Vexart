@@ -7,14 +7,14 @@
 //! child removes its subtree from the tree and layout and disposes its scope, which drops every
 //! effect and signal the child created, including nested regions.
 
-use crate::reactive::{push_op, use_current_scope, NodeHandle};
+use crate::reactive::{create_effect, push_op, untrack, use_current_scope, NodeHandle};
 use crate::tree::{Change, NodeId, Tree};
 use crate::ui::{boxed, El};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::rc::Rc;
-use sycamore_reactive::{create_child_scope, create_effect, untrack};
+use sycamore_reactive::create_child_scope;
 
 thread_local! {
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
@@ -125,6 +125,15 @@ impl Tree {
     }
 }
 
+/// `build` for an `Op::Mount`, guarded by the error boundary around the region (if any): a
+/// panic in it is reported there and an empty box stands in until the boundary swaps its subtree.
+fn guard_build(boundary: Option<crate::error::Boundary>, build: impl FnOnce() -> El + 'static) -> Box<dyn FnOnce() -> El> {
+    match boundary {
+        None => Box::new(build),
+        Some(b) => Box::new(move || crate::error::guarded(&b, crate::error::Source::Update, build).unwrap_or_else(boxed)),
+    }
+}
+
 /// A container showing `then()` while `when()` is true. The child is built when the condition
 /// turns true and destroyed (layout node, subtree, reactive scope) when it turns false; while
 /// hidden the container takes no space.
@@ -134,6 +143,7 @@ pub fn show(when: impl Fn() -> bool + 'static, then: impl Fn() -> El + 'static) 
     el.style.hidden = true;
     el.binds.push(Box::new(move |parent| {
         let owner = use_current_scope();
+        let boundary = crate::error::guard_for_new_closure();
         let shown = Cell::new(None::<u64>);
         create_effect(move || {
             let on = when();
@@ -141,9 +151,9 @@ pub fn show(when: impl Fn() -> bool + 'static, then: impl Fn() -> El + 'static) 
                 (true, None) => {
                     let t = token();
                     shown.set(Some(t));
-                    let then = then.clone();
+                    let (then, boundary) = (then.clone(), boundary.clone());
                     crate::reactive::push_change(parent, Change::Hidden(false));
-                    push_op(Op::Mount { parent, owner, token: t, build: Box::new(move || untrack(|| then())) });
+                    push_op(Op::Mount { parent, owner, token: t, build: guard_build(boundary, move || untrack(|| then())) });
                 }
                 (false, Some(t)) => {
                     shown.set(None);
@@ -171,6 +181,7 @@ where
     let mut el = boxed();
     el.binds.push(Box::new(move |parent| {
         let owner = use_current_scope();
+        let boundary = crate::error::guard_for_new_closure();
         // What the last run emitted: the key and token of each child, in order.
         let mut current: Vec<(K, u64)> = Vec::new();
         create_effect(move || {
@@ -200,7 +211,7 @@ where
                     }
                     let t = token();
                     let view = view.clone();
-                    push_op(Op::Mount { parent, owner, token: t, build: Box::new(move || untrack(|| view(item))) });
+                    push_op(Op::Mount { parent, owner, token: t, build: guard_build(boundary.clone(), move || untrack(|| view(item))) });
                     next.push((k, t));
                 }
                 // Mounts append; reorder only when the desired order differs from

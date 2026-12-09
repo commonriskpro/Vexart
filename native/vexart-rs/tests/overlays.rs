@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{app, click};
+use common::{app, center as rect_center, click, find_text};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -26,22 +26,6 @@ const ESC: &[u8] = b"\x1b";
 fn settle(a: &mut App) {
     a.update();
     a.update();
-}
-
-fn find_text(a: &App, needle: &str) -> Option<NodeId> {
-    let mut stack = vec![a.tree().root()?];
-    while let Some(n) = stack.pop() {
-        if a.tree().node(n)?.text == needle {
-            return Some(n);
-        }
-        stack.extend(a.tree().children(n));
-    }
-    None
-}
-
-fn rect_center(a: &App, n: NodeId) -> (u32, u32) {
-    let r = a.tree().abs_rect(n).expect("laid out");
-    ((r[0] + r[2] / 2.0) as u32, (r[1] + r[3] / 2.0) as u32)
 }
 
 #[test]

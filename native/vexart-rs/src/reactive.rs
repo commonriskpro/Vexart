@@ -10,9 +10,58 @@ use crate::tree::{Change, NodeId};
 use std::cell::RefCell;
 
 pub use sycamore_reactive::{
-    batch, create_child_scope, create_effect, create_memo, create_root, create_selector, create_signal, on_cleanup, untrack,
-    use_current_scope, NodeHandle, ReadSignal, RootHandle, Signal,
+    create_child_scope, create_memo, create_root, create_selector, create_signal, on_cleanup, use_current_scope, NodeHandle, ReadSignal,
+    RootHandle, Signal,
 };
+
+/// Run `f` with the runtime's batch open: signal writes inside it propagate once, at the end.
+/// Unlike the runtime's own `batch` the batch is closed when `f` panics (the panic then
+/// continues), so a panic contained by an error boundary cannot leave reactivity frozen.
+pub fn batch<T>(f: impl FnOnce() -> T) -> T {
+    let mut caught = None;
+    let out = sycamore_reactive::batch(|| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            caught = Some(payload);
+            None
+        }
+    });
+    match (out, caught) {
+        (Some(v), _) => v,
+        (None, Some(payload)) => std::panic::resume_unwind(payload),
+        (None, None) => unreachable!("a batch yields a value or a caught panic"),
+    }
+}
+
+/// Run `f` without tracking the signals it reads. Restores tracking when `f` panics (the panic
+/// then continues), like [`batch`].
+pub fn untrack<T>(f: impl FnOnce() -> T) -> T {
+    let mut caught = None;
+    let out = sycamore_reactive::untrack(|| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            caught = Some(payload);
+            None
+        }
+    });
+    match (out, caught) {
+        (Some(v), _) => v,
+        (None, Some(payload)) => std::panic::resume_unwind(payload),
+        (None, None) => unreachable!("untrack yields a value or a caught panic"),
+    }
+}
+
+/// A reactive effect: runs `f` now and again whenever a signal it read changes. Inside an
+/// [`error_boundary`](crate::error::error_boundary) a panic in `f` is contained there (the
+/// unwind stops inside the effect, never crossing the runtime's own frames).
+pub fn create_effect(mut f: impl FnMut() + 'static) {
+    match crate::error::guard_for_new_closure() {
+        None => sycamore_reactive::create_effect(f),
+        Some(b) => sycamore_reactive::create_effect(move || {
+            crate::error::guarded(&b, crate::error::Source::Update, &mut f);
+        }),
+    }
+}
 
 /// Something an effect asks the app to do on the tree at the next frame.
 pub enum Pending {

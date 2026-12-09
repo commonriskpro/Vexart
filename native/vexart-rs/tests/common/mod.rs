@@ -24,3 +24,28 @@ pub fn click(app: &mut App, x: u32, y: u32) {
     app.feed(&sgr(0, x, y, true));
     app.feed(&sgr(0, x, y, false));
 }
+
+/// The first node (depth first from the frame root, overlay included) whose text is `needle`.
+pub fn find_text(a: &App, needle: &str) -> Option<NodeId> {
+    let mut stack = vec![a.tree().root()?];
+    while let Some(n) = stack.pop() {
+        if a.tree().node(n)?.text == needle {
+            return Some(n);
+        }
+        stack.extend(a.tree().children(n));
+    }
+    None
+}
+
+/// Centre of a laid-out node in pixels.
+pub fn center(a: &App, n: NodeId) -> (u32, u32) {
+    let r = a.tree().abs_rect(n).expect("laid out");
+    ((r[0] + r[2] / 2.0) as u32, (r[1] + r[3] / 2.0) as u32)
+}
+
+/// Click the node whose text is `label`.
+pub fn click_text(a: &mut App, label: &str) {
+    let n = find_text(a, label).unwrap_or_else(|| panic!("no node with text {label:?}"));
+    let (x, y) = center(a, n);
+    click(a, x, y);
+}

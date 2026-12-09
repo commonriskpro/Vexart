@@ -628,13 +628,21 @@ impl El {
     /// first, so layers (a styled component's visuals, a headless component's behaviour) can each
     /// add theirs. `stop_propagation` only affects ancestors, never the chain.
     fn on(mut self, class: Class, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        // Inside an error boundary a panicking handler is contained there (see `error`); with no
+        // boundary live the handler is stored as is.
+        let f: Rc<dyn for<'a> Fn(&mut Event<'a>)> = match crate::error::guard_for_new_closure() {
+            None => Rc::new(f),
+            Some(b) => Rc::new(move |e: &mut Event<'_>| {
+                crate::error::guarded(&b, crate::error::Source::Update, || f(e));
+            }),
+        };
         let handlers: &mut Handlers = &mut self.ext().handlers;
         let next: crate::events::Handler = match handlers.get(class).cloned() {
             Some(prev) => Rc::new(move |e: &mut Event<'_>| {
                 prev(e);
                 f(e);
-            }),
-            None => Rc::new(f),
+            }) as crate::events::Handler,
+            None => f,
         };
         handlers.set(class, next);
         self
