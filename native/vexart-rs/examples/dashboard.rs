@@ -121,6 +121,63 @@ fn text_heavy(width: u32, height: u32, lines: &[Signal<String>]) -> El {
     )
 }
 
+/// A complex static background (rounded cards with shadows, gradients and text) and one animated
+/// box over it: what a retained layer for the background would save.
+fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
+    let cols = 16usize;
+    let rows = 12usize;
+    let cell_w = (width as f32 - 20.0) / cols as f32;
+    let cell_h = (height as f32 - 20.0) / rows as f32;
+    let cards = (0..rows * cols).map(|i| {
+        boxed()
+            .absolute(10.0 + (i % cols) as f32 * cell_w, 10.0 + (i / cols) as f32 * cell_h)
+            .width(cell_w - 8.0)
+            .height(cell_h - 8.0)
+            .radius(10.0)
+            .padding(8.0)
+            .gradient(Some(LinearGradient { from: rgba(0x1e1e2eff), to: rgba(0x2a2a40ff), angle: 120.0 }))
+            .shadow(Some(BoxShadow { dx: 0.0, dy: 3.0, blur: 8.0, color: rgba(0x00000070) }))
+            .children((text(format!("Card {i}")).size(13.0).color(rgba(0xfafafaff)), text("static content line").size(11.0).color(rgba(0x9ca3afff))))
+    });
+    let mover = boxed()
+        .absolute(0.0, 0.0)
+        .width(120.0)
+        .height(60.0)
+        .radius(12.0)
+        .bg(rgba(0xf97316ff))
+        .transform(move || Some(Transform { translate: [(tick.get() % 600) as f32 * 2.0, 300.0], ..Transform::default() }));
+    boxed().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cards.collect::<Vec<_>>()).child(mover)
+}
+
+/// A 1000-row list scrolled a few pixels per frame.
+fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
+    boxed()
+        .width(width as f32)
+        .height(height as f32)
+        .bg(rgba(0x101014ff))
+        .column()
+        .scroll_y()
+        .scroll_offset(move || [0.0, tick.get() as f32 * 3.0])
+        .children(
+            (0..1000)
+                .map(|i| {
+                    boxed()
+                        .row()
+                        .gap(12.0)
+                        .height(36.0)
+                        .shrink(0.0)
+                        .padding_xy(12.0, 8.0)
+                        .bg(rgba(if i % 2 == 0 { 0x1a1a24ff } else { 0x15151cff }))
+                        .radius(6.0)
+                        .children((
+                            boxed().width(20.0).height(20.0).radius(10.0).bg(rgba(0x4eaed0ff)),
+                            text(format!("List item {i} with some text")).size(14.0).color(rgba(0xe5e5e5ff)),
+                        ))
+                })
+                .collect::<Vec<_>>(),
+        )
+}
+
 #[derive(Default)]
 struct Stat {
     v: Vec<f64>,
@@ -241,6 +298,11 @@ fn main() {
                 let el = text_heavy(width, height, &sigs);
                 *lines_cell.borrow_mut() = sigs;
                 el
+            }
+            "heavy-bg" | "long-list" => {
+                let tick = create_signal(0u32);
+                tick_cell.set(Some(tick));
+                if scene == "heavy-bg" { heavy_bg(width, height, tick) } else { long_list(width, height, tick) }
             }
             _ => {
                 let tick = (scene != "dashboard-static").then(|| create_signal(0u32));
