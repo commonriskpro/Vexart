@@ -100,3 +100,8 @@ required-features = ["headless"]
 name = "hooks"
 path = "tests/hooks.rs"
 required-features = ["headless"]
+
+[[test]]
+name = "theme_switch"
+path = "tests/theme_switch.rs"
+required-features = ["styled"]
