@@ -206,7 +206,8 @@ async function runChild(mode: "truth" | "plain" | "partial"): Promise<Run> {
       [CHILD_ENV]: "1",
       [LOG_ENV]: log,
       [MODE_ENV]: mode,
-      VEXART_PARTIAL_EMIT: mode === "partial" ? "1" : "",
+      // "0" is the explicit opt-out: unset or empty is the default, which is on.
+      VEXART_PARTIAL_EMIT: mode === "partial" ? "1" : "0",
       // The presenter, not an env override, picks the layer strategy: keep the engine's own.
       VEXART_GPU_FORCE_LAYER_STRATEGY: "",
     },

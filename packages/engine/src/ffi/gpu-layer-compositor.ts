@@ -31,7 +31,6 @@ import type { GpuLayerStrategyMode } from "./gpu-layer-strategy"
 import type { GpuTargetManager } from "./gpu-target-manager"
 import {
   computeFinalDamage,
-  partialEmitGeneration,
   partialEmitStatus,
   toComposed,
   vexartCompositeRecompose,
@@ -151,8 +150,6 @@ export function createGpuLayerCompositor(options: GpuLayerCompositorOptions): Gp
   }
 
   // Partial emission (EXPERIMENTAL, opt-in): what the retained final target holds.
-  let partialSeen = -1
-  let partialOn = false
   let composedLayers: ComposedLayer[] | null = null
   let composedTarget: bigint | null = null
   let composedWidth = 0
@@ -236,10 +233,6 @@ export function createGpuLayerCompositor(options: GpuLayerCompositorOptions): Gp
     const compositeStart = PROFILE_ENABLED ? performance.now() : 0
     const symbols = getSymbols()
     const hasBatch = typeof symbols.vexart_composite_layers_batch === "function"
-    if (partialSeen !== partialEmitGeneration()) {
-      partialSeen = partialEmitGeneration()
-      partialOn = partialEmitStatus(vctx) !== "off"
-    }
     const packBatch = () => {
       const { view, u8 } = ensureLayerBatchBuf(orderedLayers.length)
       let offset = 0
@@ -272,7 +265,11 @@ export function createGpuLayerCompositor(options: GpuLayerCompositorOptions): Gp
     // target. The native side falls back to a whole recomposition whenever it cannot trust
     // the target, so this only has to say what changed relative to the previous composition.
     let recomposed = false
-    if (partialOn && hasBatch && !options.fullFramesOnly && !options.suppressPresentation) {
+    // Only once the terminal confirmed frame edits (the probe was answered): until then, and for
+    // good if it rejects them, the emitter sends whole frames anyway, so a scene to diff and a
+    // retained target buy nothing and the frame takes the ordinary path. The status is read per
+    // frame because the answer arrives asynchronously, through the terminal input.
+    if (hasBatch && !options.fullFramesOnly && !options.suppressPresentation && partialEmitStatus(vctx) === "armed") {
       const sameTarget = composedTarget === targetHandle
         && composedWidth === frame.viewportWidth && composedHeight === frame.viewportHeight
       const damage = sameTarget

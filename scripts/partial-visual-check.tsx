@@ -8,10 +8,11 @@
  *
  *   bun --conditions=browser scripts/partial-visual-check.tsx [--mode=partial|force|full] [--seconds=30]
  *
- *   --mode=partial  (default) VEXART_PARTIAL_EMIT=1: patches after the terminal answered the probe.
+ *   --mode=partial  (default) the engine's default (VEXART_PARTIAL_EMIT unset or 1): patches after the
+ *                   terminal answered the probe.
  *   --mode=force    VEXART_PARTIAL_EMIT=force: patches without the probe (see what a terminal that
  *                   cannot edit frames does).
- *   --mode=full     the mode off: the reference to compare the screen with.
+ *   --mode=full     VEXART_PARTIAL_EMIT=0, the mode off: the reference to compare the screen with.
  *
  * Run it in the terminal you want to validate (Ghostty, Kitty, WezTerm; not over tmux). Press
  * q or ctrl+c to leave; it prints the mode's status and the frame counts when it exits.
@@ -20,8 +21,7 @@
 const arg = (name: string) => process.argv.find((value) => value.startsWith(`--${name}=`))?.slice(name.length + 3)
 const mode = arg("mode") ?? "partial"
 const seconds = Number(arg("seconds") ?? 0)
-if (mode === "full") delete process.env.VEXART_PARTIAL_EMIT
-else process.env.VEXART_PARTIAL_EMIT = mode === "force" ? "force" : "1"
+process.env.VEXART_PARTIAL_EMIT = mode === "full" ? "0" : mode === "force" ? "force" : "1"
 
 const { createApp, createSignal, onCleanup, useTerminalDimensions, useAppTerminal } = await import("vexart")
 const { partialEmitStatus } = await import("../packages/engine/src/ffi/partial-emit")

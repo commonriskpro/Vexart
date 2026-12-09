@@ -435,13 +435,29 @@ afterEach(cleanGlobals)
 // byte-identical to the previous implementation (digest "6afcb79e" under the
 // legacy always-wake policy, reproducible with setLegacyPointerWake(true)).
 //
-// The recorded frames include the per-node damage rectangles. In the default path they are the
-// historical ones (layout box, plus 32 px for pointer/state changes); only while partial emission
-// is requested are they the node's effect-expanded bounds (loop/damage-bounds.ts), which has its
-// own digest below (it also records the extra repaints partial emission makes). The default digest therefore must not move with partial-emission work.
+// The recorded frames include the per-node damage rectangles. With partial emission opted out
+// (VEXART_PARTIAL_EMIT=0, the whole-frame path) they are the historical ones (layout box, plus
+// 32 px for pointer/state changes); while partial emission is requested, which is the default,
+// they are the node's effect-expanded bounds (loop/damage-bounds.ts), which has its own digest
+// below (it also records the extra repaints partial emission makes). The whole-frame digest
+// therefore must not move with partial-emission work, and the tests that are about it pin the
+// mode explicitly.
 const EXPECTED_DIGEST = "c814bbf2"
 const EXPECTED_AUTO_FRAMES = 103
 const EXPECTED_PARTIAL_DIGEST = "e7eec775"
+
+/** Run `fn` with VEXART_PARTIAL_EMIT set to `value` (`undefined`: unset, the default). */
+function withPartialEmit<T>(value: string | undefined, fn: () => T): T {
+  const previous = process.env.VEXART_PARTIAL_EMIT
+  if (value === undefined) delete process.env.VEXART_PARTIAL_EMIT
+  else process.env.VEXART_PARTIAL_EMIT = value
+  try {
+    return fn()
+  } finally {
+    if (previous === undefined) delete process.env.VEXART_PARTIAL_EMIT
+    else process.env.VEXART_PARTIAL_EMIT = previous
+  }
+}
 
 describe("scripted scene: layer assignments and render commands", () => {
   test("deterministic across runs", () => {
@@ -452,23 +468,26 @@ describe("scripted scene: layer assignments and render commands", () => {
     expect(b.layerFrames).toEqual(a.layerFrames)
   })
 
-  test("matches the recording from the unmodified implementation", () => {
-    const a = recordScene()
+  test("matches the recording from the unmodified implementation (partial emission opted out)", () => {
+    const a = withPartialEmit("0", recordScene)
     if (process.env.RECORD_LAYER_DIGEST) console.log(`RECORDED digest=${a.digest} autoFrames=${a.autoFrames} auto=${[...new Set(a.layerFrames)].join("|")}`)
     expect(a.autoFrames).toBe(EXPECTED_AUTO_FRAMES)
     expect(a.digest).toBe(EXPECTED_DIGEST)
   })
 
-  test("with partial emission requested, damage rectangles are the effect-expanded bounds", () => {
-    const previous = process.env.VEXART_PARTIAL_EMIT
-    process.env.VEXART_PARTIAL_EMIT = "1"
-    try {
-      const a = recordScene()
+  test("with partial emission requested (the default), damage rectangles are the effect-expanded bounds", () => {
+    for (const value of [undefined, "1", "on", "force"]) {
+      const a = withPartialEmit(value, recordScene)
       expect(a.autoFrames).toBe(EXPECTED_AUTO_FRAMES)
       expect(a.digest).toBe(EXPECTED_PARTIAL_DIGEST)
-    } finally {
-      if (previous === undefined) delete process.env.VEXART_PARTIAL_EMIT
-      else process.env.VEXART_PARTIAL_EMIT = previous
+      cleanGlobals()
+    }
+  })
+
+  test("every spelling of the opt-out records the whole-frame digest", () => {
+    for (const value of ["0", "false", "OFF", " off "]) {
+      expect(withPartialEmit(value, recordScene).digest).toBe(EXPECTED_DIGEST)
+      cleanGlobals()
     }
   })
 })

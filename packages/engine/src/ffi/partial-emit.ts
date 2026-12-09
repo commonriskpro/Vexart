@@ -1,16 +1,18 @@
 /**
- * partial-emit.ts — EXPERIMENTAL, opt-in dirty-region emission (Kitty `a=f` patches).
+ * partial-emit.ts — dirty-region emission (Kitty `a=f` patches), ON by default.
  *
- * Off by default: with the mode off the compositor takes exactly the code path it always
- * did, and the native emitter sends full frames byte for byte as before. The mode is turned
- * on by `VEXART_PARTIAL_EMIT=1` (read by the native context when it is created; `force`
- * skips the terminal capability probe) or by `setPartialEmit`. See
- * docs/packages/native-wgpu-boundary.md.
+ * The native context reads `VEXART_PARTIAL_EMIT` when it is created: unset (or `1`, `true`,
+ * `on`) turns the mode on behind the terminal capability probe, `0`, `false` or `off` opt out
+ * (whole frames, byte for byte what the engine always sent), `force` skips the probe. The same
+ * rule is applied here (`partialEmitMode`), and by the Rust frontend. The mode is also
+ * switched with `setPartialEmit`. It is never used inside tmux, where frames go out through the
+ * placeholder path. See docs/packages/native-wgpu-boundary.md.
  *
  * LIMITATION: the capability probe is NOT an end-to-end check. It edits a scratch image that
  * is never displayed, so a terminal may answer OK and still not repaint a displayed image
  * after an in-place edit, leaving a frozen or stale screen with the mode "armed". Only a
- * person looking at the screen can tell: run scripts/partial-visual-check.tsx in the terminal.
+ * person looking at the screen can tell: run scripts/partial-visual-check.tsx in the terminal;
+ * `VEXART_PARTIAL_EMIT=0` is the way out on a terminal where it misbehaves.
  *
  * This module holds the TypeScript half: the pure damage computation (what part of the final
  * frame changed between two compositions) and thin wrappers over the native entry points.
@@ -20,6 +22,7 @@
 
 import { ptr } from "bun:ffi"
 import type { DamageRect, TransformQuad } from "./damage"
+import { inTmux } from "../terminal/tmux"
 import { openVexartLibrary } from "./vexart-bridge"
 
 /** What the compositor remembers about one layer of the previous composition. */
@@ -162,21 +165,28 @@ export function computeFinalDamage(
 
 // ── Native wrappers ────────────────────────────────────────────────────────
 
-let generation = 0
+/** What the last `setPartialEmit` asked for; `null` until one was made (the environment decides). */
+let explicit: boolean | null = null
 
-/** Bumped whenever the mode is changed through `setPartialEmit`; compositors re-read the status. */
-export function partialEmitGeneration(): number {
-  return generation
+/**
+ * The mode `VEXART_PARTIAL_EMIT` selects, the rule `PartialEmit::from_env` applies natively:
+ * `0`, `false`, `off` opt out; `force` skips the probe; anything else, unset and empty
+ * included, is on behind the probe. Case and surrounding whitespace do not matter.
+ */
+export function partialEmitMode(value: string | undefined): "off" | "probe" | "force" {
+  const normalized = value?.trim().toLowerCase()
+  if (normalized === "0" || normalized === "false" || normalized === "off") return "off"
+  return normalized === "force" ? "force" : "probe"
 }
 
 /**
- * Whether anything asked for the mode: the environment variable (read natively when the
- * context is created) or a `setPartialEmit` call. Cheap enough for per-input-chunk checks.
+ * Whether the mode is wanted: a `setPartialEmit` call decides, else the environment (read
+ * natively when the context is created), and never inside tmux. Cheap enough for
+ * per-input-chunk checks.
  */
 export function partialEmitRequested(): boolean {
-  if (generation > 0) return true
-  const value = process.env.VEXART_PARTIAL_EMIT
-  return value !== undefined && value !== "" && value !== "0" && value !== "off" && value !== "false"
+  if (explicit !== null) return explicit
+  return partialEmitMode(process.env.VEXART_PARTIAL_EMIT) !== "off" && !inTmux()
 }
 
 export type PartialEmitStatus = "off" | "unprobed" | "probing" | "armed" | "rejected"
@@ -190,7 +200,7 @@ export function partialEmitStatus(context: bigint): PartialEmitStatus {
   return STATUS_NAMES[status] ?? "off"
 }
 
-/** EXPERIMENTAL. Turn partial emission on or off for a native context. */
+/** Turn partial emission on or off for a native context (overrides the environment). */
 export function setPartialEmit(
   context: bigint,
   options: { enabled: boolean; probe?: boolean; maxRects?: number; maxAreaPercent?: number },
@@ -199,7 +209,7 @@ export function setPartialEmit(
   if (typeof symbols.vexart_kitty_set_partial_emit !== "function") return false
   const flags = (options.enabled ? 1 : 0) | (options.probe === false ? 2 : 0)
   const rc = symbols.vexart_kitty_set_partial_emit(context, flags, options.maxRects ?? 0, options.maxAreaPercent ?? 0) as number
-  generation++
+  if (rc === 0) explicit = options.enabled
   return rc === 0
 }
 
