@@ -6,6 +6,13 @@ rust-version.workspace = true
 license-file.workspace = true
 authors.workspace = true
 publish.workspace = true
+description = "GPU engine behind Vexart: WGPU paint pipelines, text and image resources, compositing and Kitty graphics transport (SHM and direct)"
+repository = "https://github.com/commonriskpro/Vexart"
+homepage = "https://github.com/commonriskpro/Vexart"
+documentation = "https://docs.rs/vexart-core"
+readme = "README.md"
+keywords = ["tui", "terminal", "gpu", "wgpu", "kitty"]
+categories = ["command-line-interface", "graphics", "rendering"]
 
 [lib]
 name = "vexart_core"            # rlib: the engine behind the `libvexart` C ABI
