@@ -423,3 +423,15 @@ fn trim_without_gpu_does_not_create_one() {
     assert_eq!(context.trim(), 0);
     assert!(!context.has_gpu());
 }
+
+#[test]
+fn gpu_info_reports_the_adapter_only_once_the_gpu_exists() {
+    let mut lazy = Context::without_gpu();
+    assert_eq!(lazy.gpu_info(), None, "a lazy context has no adapter yet");
+    let Some(_) = gpu_context() else { return };
+    if lazy.ensure_gpu().is_err() {
+        return;
+    }
+    let info = lazy.gpu_info().expect("adapter after ensure_gpu");
+    assert!(!info.name.is_empty() && !info.backend.is_empty() && !info.device_type.is_empty(), "{info:?}");
+}

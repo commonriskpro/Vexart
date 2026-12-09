@@ -113,6 +113,19 @@ impl TargetId {
     pub const DEFAULT: TargetId = TargetId(0);
 }
 
+/// What the GPU adapter reports about itself, for diagnostics (see [`Context::gpu_info`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// The adapter's name, as the driver reports it.
+    pub name: String,
+    /// The graphics API in use (`Metal`, `Vulkan`, `Dx12`, `Gl`, ...).
+    pub backend: String,
+    /// `DiscreteGpu`, `IntegratedGpu`, `VirtualGpu`, `Cpu` or `Other`.
+    pub device_type: String,
+    /// The driver's name and version (empty when the backend does not report one).
+    pub driver: String,
+}
+
 /// Snapshot of GPU resource usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceStats {
@@ -271,6 +284,25 @@ impl Context {
     /// device is available.
     pub fn ensure_gpu(&mut self) -> Result<()> {
         Self::gpu(&mut self.paint, self.image_handle_floor).map(|_| ())
+    }
+
+    /// The adapter in use, or `None` while the GPU is not initialised (a lazy context before
+    /// its first GPU call).
+    pub fn gpu_info(&self) -> Option<GpuInfo> {
+        self.paint.as_ref().map(|paint| {
+            let info = &paint.wgpu.adapter_info;
+            let driver = match (info.driver.is_empty(), info.driver_info.is_empty()) {
+                (true, _) => String::new(),
+                (false, true) => info.driver.clone(),
+                (false, false) => format!("{} {}", info.driver, info.driver_info),
+            };
+            GpuInfo {
+                name: info.name.clone(),
+                backend: format!("{:?}", info.backend),
+                device_type: format!("{:?}", info.device_type),
+                driver,
+            }
+        })
     }
 
     /// The paint context, if the GPU is initialised (tests inspect its tables directly).
