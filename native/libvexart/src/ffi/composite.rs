@@ -484,3 +484,52 @@ mod tests {
         assert_eq!(&*view, &quads);
     }
 }
+
+/// Recompose the final `target` from `count` layer quads (56 bytes each, as
+/// `vexart_composite_layers_batch`), redoing only the damaged rectangles when partial
+/// emission is on. EXPERIMENTAL.
+///
+/// `rects_ptr` points to `rect_count` rectangles of four u32 (x, y, width, height) in the
+/// target's pixels; `rect_count == u32::MAX` (or a null pointer) means the damage is
+/// unknown and the whole target is recomposed. `*out_kind` (nullable) receives 0 for a full
+/// recomposition, 1 for a damaged one, 2 when nothing needed to change.
+///
+/// # Safety
+/// `items_ptr` and `rects_ptr` must be valid for their counts; `out_kind` null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn vexart_composite_recompose(
+    _ctx: u64,
+    target: u64,
+    items_ptr: *const u8,
+    count: u32,
+    rects_ptr: *const u32,
+    rect_count: u32,
+    out_kind: *mut u32,
+) -> i32 {
+    ffi_guard!({
+        if count == 0 || items_ptr.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let bytes = std::slice::from_raw_parts(items_ptr, count as usize * std::mem::size_of::<LayerQuad>());
+        let items = layer_quads(bytes);
+        let rects: Option<Vec<vexart_core::PixelRect>> = if rect_count == u32::MAX || (rect_count > 0 && rects_ptr.is_null()) {
+            None
+        } else {
+            let words = if rect_count == 0 { &[][..] } else { std::slice::from_raw_parts(rects_ptr, rect_count as usize * 4) };
+            Some(words.chunks_exact(4).map(|r| vexart_core::PixelRect::new(r[0], r[1], r[2], r[3])).collect())
+        };
+        match with_context(|ctx| ctx.recompose(TargetId::from_raw(target), &items, rects.as_deref())) {
+            Ok(kind) => {
+                if !out_kind.is_null() {
+                    *out_kind = match kind {
+                        vexart_core::Recomposed::Full => 0,
+                        vexart_core::Recomposed::Damaged => 1,
+                        vexart_core::Recomposed::Unchanged => 2,
+                    };
+                }
+                OK
+            }
+            Err(error) => fail(error),
+        }
+    })
+}
