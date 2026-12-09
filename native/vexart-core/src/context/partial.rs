@@ -58,7 +58,18 @@ impl Context {
     pub fn observe_terminal_input(&mut self, bytes: &[u8]) {
         if self.transport.partial.observe(bytes) {
             self.transport.frames.clear();
+            self.repair_after_rejection();
         }
+    }
+
+    /// The terminal refused a patch, so its image is stale or partly edited. Send the retained
+    /// final target whole right now: without this a static screen would stay wrong until the
+    /// next change. A failure (SHM ring full, say) is not fatal: the frame cache is cleared and
+    /// the mode is rejected, so the next frame is a full transmit anyway.
+    fn repair_after_rejection(&mut self) {
+        let Some((target, image_id, ring)) = self.transport.partial.last_presented() else { return };
+        let target = TargetId(target);
+        let _ = if ring { self.emit_frame_shm_ring(target, image_id).map(|_| ()) } else { self.emit_frame(target, image_id).map(|_| ()) };
     }
 
     /// Reject the mode for the rest of the session (the frontend learned by other means that
@@ -66,6 +77,7 @@ impl Context {
     pub fn reject_partial_emit(&mut self) {
         self.transport.partial.reject();
         self.transport.frames.clear();
+        self.repair_after_rejection();
     }
 
     /// Compose `layers` (back to front) onto the final `target`, redoing only `damage` when

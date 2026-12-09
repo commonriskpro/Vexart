@@ -432,13 +432,17 @@ fn test_probe_gates_patches_and_a_terminal_error_rejects_for_good() {
     // whole transmit that repairs the terminal.
     context.observe_terminal_input(format!("\x1b_Gi={IMAGE_ID},r=1;EINVAL: bad frame\x1b\\").as_bytes());
     assert_eq!(context.partial_emit_status(), PartialStatus::Rejected);
+    // The rejection repairs the terminal at once with a whole frame, with no new frame needed.
+    terminal.feed(&sink.take_writes().concat());
+    assert_eq!(terminal.fulls, 4);
+    assert_same(&terminal, &readback(&mut context, scene.target), 0);
     for _ in 0..3 {
         let damage = scene.mutate(&mut context, &mut rng, false);
         assert_eq!(present(&mut context, &scene, Some(&damage), mode), Recomposed::Full, "a rejected mode recomposes whole frames");
     }
     terminal.feed(&sink.take_writes().concat());
     assert_eq!(terminal.patches, 3, "no patch after the rejection");
-    assert_eq!(terminal.fulls, 6);
+    assert_eq!(terminal.fulls, 7);
     assert_same(&terminal, &readback(&mut context, scene.target), 0);
 }
 

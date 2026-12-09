@@ -98,9 +98,13 @@ export function createTerminalStandIn(options: StandInOptions = {}): TerminalSta
     options.reply(`\x1b_Gi=${id}${ok ? "" : ",r=1"};${ok ? "OK" : message}\x1b\\`)
   }
   const apply = (control: string, data: Uint8Array, alreadyInflated: boolean) => {
-    if (!options.trackImages) return
     const action = keyOf(control, "a") ?? "t"
     const id = Number(keyOf(control, "i"))
+    if (!options.trackImages) {
+      // Replies only (a benchmark that must answer the partial-emission probe but keeps no pixels).
+      if (action === "f" && keyOf(control, "r") === "1" && options.supportsEdits !== false) answer(control, true, "")
+      return
+    }
     const pixels = keyOf(control, "o") === "z" && !alreadyInflated ? inflateSync(data) : data
     const width = Number(keyOf(control, "s"))
     const height = Number(keyOf(control, "v"))

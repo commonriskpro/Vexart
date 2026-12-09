@@ -182,11 +182,14 @@ pub(crate) struct PartialState {
     status: PartialStatus,
     patched: HashSet<u32>,
     scanner: ReplyScanner,
+    /// The last (target, image id, ring) this mode presented, to repair the terminal's image
+    /// with a whole frame when it rejects a patch (see `Context::observe_terminal_input`).
+    last: Option<(u64, u32, bool)>,
 }
 
 impl Default for PartialState {
     fn default() -> Self {
-        Self { config: None, status: PartialStatus::Off, patched: HashSet::new(), scanner: ReplyScanner::default() }
+        Self { config: None, status: PartialStatus::Off, patched: HashSet::new(), scanner: ReplyScanner::default(), last: None }
     }
 }
 
@@ -231,6 +234,14 @@ impl PartialState {
         }
         self.status = PartialStatus::Probing;
         Some(probe_commands())
+    }
+
+    pub(crate) fn note_presented(&mut self, target: u64, image_id: u32, ring: bool) {
+        self.last = Some((target, image_id, ring));
+    }
+
+    pub(crate) fn last_presented(&self) -> Option<(u64, u32, bool)> {
+        self.last
     }
 
     pub(crate) fn note_patched(&mut self, image_id: u32) {

@@ -76,7 +76,7 @@ interface MockTerminal {
   beginSync: () => void
   endSync: () => void
   onResize: () => () => void
-  onData: () => () => void
+  onData: (handler: (data: Buffer) => void) => () => void
   bgColor: null
   fgColor: null
   isDark: boolean
@@ -322,7 +322,13 @@ function createMockTerminal(width: number, height: number, transport: Transmissi
     beginSync: noop,
     endSync: noop,
     onResize: () => noop,
-    onData: () => noop,
+    // Terminal input for the engine. Only partial emission reads it (the probe answer and error replies).
+    onData: (handler: (data: Buffer) => void) => {
+      if (!process.env.VEXART_PARTIAL_EMIT) return noop
+      const listener = (chunk: Uint8Array | string) => handler(Buffer.from(chunk))
+      process.stdin.on("data", listener)
+      return () => void process.stdin.off("data", listener)
+    },
     bgColor: null,
     fgColor: null,
     isDark: true,
@@ -1043,7 +1049,13 @@ function printMeaning(kind: ConsumerKind) {
  */
 async function runWithBuiltinConsumer(options: FrameBreakdownOptions): Promise<number> {
   const relay = createTextRelay((text) => process.stdout.write(text))
-  const standin = createTerminalStandIn({ onText: relay.write, onMarker: () => child.terminal?.write(DSR_REPLY) })
+  // With VEXART_PARTIAL_EMIT the stand-in plays a terminal that supports frame edits: it answers the probe.
+  const standin = createTerminalStandIn({
+    onText: relay.write,
+    onMarker: () => child.terminal?.write(DSR_REPLY),
+    answerProbes: !!process.env.VEXART_PARTIAL_EMIT,
+    reply: (text) => child.terminal?.write(text),
+  })
   // Resolves when the pty reports EOF, i.e. every byte the producer wrote has been delivered to `data`.
   let eof: () => void = () => {}
   const drained = new Promise<void>((resolve) => { eof = resolve })

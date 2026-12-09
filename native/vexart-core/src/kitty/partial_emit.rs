@@ -84,6 +84,7 @@ impl Transport {
             self.frames.record_patch_base(image_id, target, record.width, record.height);
             record.ledger.emitted();
         }
+        self.partial.note_presented(target, image_id, self.mode == super::TransportMode::Shm);
     }
 
     /// Present the frame as patches (or as nothing, when up to date). `Ok(None)` means the
@@ -107,6 +108,7 @@ impl Transport {
         let rects = match self.plan_partial(pctx, target, image_id, width, height) {
             EmitPlan::Full => return Ok(None),
             EmitPlan::UpToDate => {
+                self.partial.note_presented(target, image_id, ring);
                 *stats = patch_stats(ring, 0, 0, 0, ShmTransferStats::default(), t0.elapsed().as_micros() as u64);
                 return Ok(Some(()));
             }
@@ -134,6 +136,7 @@ impl Transport {
                 }
                 self.frames.forget_payload(image_id);
                 self.partial.note_patched(image_id);
+                self.partial.note_presented(target, image_id, ring);
                 Ok(Some(()))
             }
             Err(error) => {
