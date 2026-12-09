@@ -62,6 +62,8 @@ export const VEXART_SYMBOLS = {
   vexart_composite_clip_emulation_selftest: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   vexart_composite_update_uniform: { args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   vexart_composite_layers_batch: { args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  // EXPERIMENTAL partial emission: ctx, target, items, count, rects (u32 x4 each), rect_count (u32::MAX = unknown), out_kind
+  vexart_composite_recompose: { args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   vexart_composite_copy_region_to_image:{ args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   vexart_composite_image_filter_backdrop:{ args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   vexart_composite_image_mask_rounded_rect:{ args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.ptr],           returns: FFIType.i32 },
@@ -74,6 +76,10 @@ export const VEXART_SYMBOLS = {
 
   // §5.6 Kitty transport (Phase 2b Slice 3)
   vexart_kitty_set_transport: { args: [FFIType.u64, FFIType.u32],              returns: FFIType.i32  },
+  // EXPERIMENTAL partial emission: config (flags, max_rects, max_area_percent), input observation, status
+  vexart_kitty_set_partial_emit: { args: [FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i32 },
+  vexart_kitty_partial_observe_input: { args: [FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  vexart_kitty_partial_status: { args: [FFIType.u64], returns: FFIType.i32 },
   // §5.6 Kitty SHM helpers (used directly by kitty.ts shm path)
   vexart_kitty_shm_prepare: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   vexart_kitty_shm_release: { args: [FFIType.u64, FFIType.u32],                returns: FFIType.i32  },

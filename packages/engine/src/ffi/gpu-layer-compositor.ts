@@ -29,6 +29,14 @@ import { ensureNativeKittyTransport } from "./native-presentation-ops"
 import { createKittyShmPresentation, type TmuxShmPresentation } from "./tmux-shm-presentation"
 import type { GpuLayerStrategyMode } from "./gpu-layer-strategy"
 import type { GpuTargetManager } from "./gpu-target-manager"
+import {
+  computeFinalDamage,
+  partialEmitGeneration,
+  partialEmitStatus,
+  toComposed,
+  vexartCompositeRecompose,
+  type ComposedLayer,
+} from "./partial-emit"
 
 const PROFILE_ENABLED = process.env.VEXART_PROFILE !== "0"
 
@@ -68,6 +76,8 @@ export interface GpuLayerCompositorOptions {
   suppressPresentation?: boolean
   shmPresentation?: TmuxShmPresentation
   shmSize?: () => { cols: number; rows: number }
+  /** Placeholder (tmux) presentation: frames always go out whole, so nothing is retained for patches. */
+  fullFramesOnly?: boolean
 }
 
 export interface GpuLayerCompositor {
@@ -139,6 +149,14 @@ export function createGpuLayerCompositor(options: GpuLayerCompositorOptions): Gp
     backendProfile.nativeRawBytes += stats.rawBytes
     backendProfile.nativePayloadBytes += stats.payloadBytes
   }
+
+  // Partial emission (EXPERIMENTAL, opt-in): what the retained final target holds.
+  let partialSeen = -1
+  let partialOn = false
+  let composedLayers: ComposedLayer[] | null = null
+  let composedTarget: bigint | null = null
+  let composedWidth = 0
+  let composedHeight = 0
 
   let presentation = options.shmPresentation ?? null
   const recordPresentation = (stats: NativePresentationStats | null) => {
@@ -216,72 +234,107 @@ export function createGpuLayerCompositor(options: GpuLayerCompositorOptions): Gp
     if (!targetHandle) return null
     const orderedLayers = layers.slice().sort((a, b) => a.z - b.z)
     const compositeStart = PROFILE_ENABLED ? performance.now() : 0
-    vexartCompositeTargetBeginLayer(vctx, targetHandle, 0, 0x00000000)
-    addBackendProfile("compositeMs", compositeStart)
-    try {
-      let batchSucceeded = false
-      const symbols = getSymbols()
-      if (typeof symbols.vexart_composite_layers_batch === "function") {
-        const { view, u8 } = ensureLayerBatchBuf(orderedLayers.length)
-        let offset = 0
-        for (const layer of orderedLayers) {
-          const quad = layer.subtreeTransform ?? {
-            p0: { x: layer.x, y: layer.y },
-            p1: { x: layer.x + layer.width, y: layer.y },
-            p2: { x: layer.x, y: layer.y + layer.height },
-            p3: { x: layer.x + layer.width, y: layer.y + layer.height },
-          }
-          view.setBigUint64(offset, layer.handle, true)
-          vf32(view, offset + 8, (quad.p0.x / frame.viewportWidth) * 2 - 1)
-          vf32(view, offset + 12, 1 - (quad.p0.y / frame.viewportHeight) * 2)
-          vf32(view, offset + 16, (quad.p1.x / frame.viewportWidth) * 2 - 1)
-          vf32(view, offset + 20, 1 - (quad.p1.y / frame.viewportHeight) * 2)
-          vf32(view, offset + 24, (quad.p2.x / frame.viewportWidth) * 2 - 1)
-          vf32(view, offset + 28, 1 - (quad.p2.y / frame.viewportHeight) * 2)
-          vf32(view, offset + 32, (quad.p3.x / frame.viewportWidth) * 2 - 1)
-          vf32(view, offset + 36, 1 - (quad.p3.y / frame.viewportHeight) * 2)
-          vf32(view, offset + 40, layer.opacity)
-          vf32(view, offset + 44, 0)
-          vf32(view, offset + 48, 0)
-          vf32(view, offset + 52, 0)
-          offset += 56
+    const symbols = getSymbols()
+    const hasBatch = typeof symbols.vexart_composite_layers_batch === "function"
+    if (partialSeen !== partialEmitGeneration()) {
+      partialSeen = partialEmitGeneration()
+      partialOn = partialEmitStatus(vctx) !== "off"
+    }
+    const packBatch = () => {
+      const { view, u8 } = ensureLayerBatchBuf(orderedLayers.length)
+      let offset = 0
+      for (const layer of orderedLayers) {
+        const quad = layer.subtreeTransform ?? {
+          p0: { x: layer.x, y: layer.y },
+          p1: { x: layer.x + layer.width, y: layer.y },
+          p2: { x: layer.x, y: layer.y + layer.height },
+          p3: { x: layer.x + layer.width, y: layer.y + layer.height },
         }
-        const uniformStart = PROFILE_ENABLED ? performance.now() : 0
-        batchSucceeded = vexartCompositeLayersBatch(vctx, targetHandle, u8, orderedLayers.length)
-        addBackendProfile("uniformUpdateMs", uniformStart)
+        view.setBigUint64(offset, layer.handle, true)
+        vf32(view, offset + 8, (quad.p0.x / frame.viewportWidth) * 2 - 1)
+        vf32(view, offset + 12, 1 - (quad.p0.y / frame.viewportHeight) * 2)
+        vf32(view, offset + 16, (quad.p1.x / frame.viewportWidth) * 2 - 1)
+        vf32(view, offset + 20, 1 - (quad.p1.y / frame.viewportHeight) * 2)
+        vf32(view, offset + 24, (quad.p2.x / frame.viewportWidth) * 2 - 1)
+        vf32(view, offset + 28, 1 - (quad.p2.y / frame.viewportHeight) * 2)
+        vf32(view, offset + 32, (quad.p3.x / frame.viewportWidth) * 2 - 1)
+        vf32(view, offset + 36, 1 - (quad.p3.y / frame.viewportHeight) * 2)
+        vf32(view, offset + 40, layer.opacity)
+        vf32(view, offset + 44, 0)
+        vf32(view, offset + 48, 0)
+        vf32(view, offset + 52, 0)
+        offset += 56
       }
+      return u8
+    }
 
-      if (!batchSucceeded) {
-        for (const layer of orderedLayers) {
-          const quad = layer.subtreeTransform ?? {
-            p0: { x: layer.x, y: layer.y },
-            p1: { x: layer.x + layer.width, y: layer.y },
-            p2: { x: layer.x, y: layer.y + layer.height },
-            p3: { x: layer.x + layer.width, y: layer.y + layer.height },
-          }
-          const inst = packImageTransformInstance(
-            (quad.p0.x / frame.viewportWidth) * 2 - 1,
-            1 - (quad.p0.y / frame.viewportHeight) * 2,
-            (quad.p1.x / frame.viewportWidth) * 2 - 1,
-            1 - (quad.p1.y / frame.viewportHeight) * 2,
-            (quad.p2.x / frame.viewportWidth) * 2 - 1,
-            1 - (quad.p2.y / frame.viewportHeight) * 2,
-            (quad.p3.x / frame.viewportWidth) * 2 - 1,
-            1 - (quad.p3.y / frame.viewportHeight) * 2,
-            layer.opacity,
-          )
+    // Partial emission: recompose only what changed, keeping the rest of the retained final
+    // target. The native side falls back to a whole recomposition whenever it cannot trust
+    // the target, so this only has to say what changed relative to the previous composition.
+    let recomposed = false
+    if (partialOn && hasBatch && !options.fullFramesOnly && !options.suppressPresentation) {
+      const sameTarget = composedTarget === targetHandle
+        && composedWidth === frame.viewportWidth && composedHeight === frame.viewportHeight
+      const damage = sameTarget
+        ? computeFinalDamage(composedLayers, orderedLayers, frame.viewportWidth, frame.viewportHeight)
+        : null
+      const items = packBatch()
+      const kind = vexartCompositeRecompose(vctx, targetHandle, items, orderedLayers.length, damage)
+      if (kind >= 0) {
+        recomposed = true
+        composedLayers = orderedLayers.map((layer) => toComposed(layer))
+        composedTarget = targetHandle
+        composedWidth = frame.viewportWidth
+        composedHeight = frame.viewportHeight
+      }
+    }
+    if (!recomposed) composedLayers = null
+    addBackendProfile("compositeMs", compositeStart)
+    if (!recomposed) {
+      const legacyStart = PROFILE_ENABLED ? performance.now() : 0
+      vexartCompositeTargetBeginLayer(vctx, targetHandle, 0, 0x00000000)
+      addBackendProfile("compositeMs", legacyStart)
+      try {
+        let batchSucceeded = false
+        if (hasBatch) {
+          const u8 = packBatch()
           const uniformStart = PROFILE_ENABLED ? performance.now() : 0
-          const uniformUpdated = compositeTargetUniformToTarget(vctx, targetHandle, layer.handle, inst)
+          batchSucceeded = vexartCompositeLayersBatch(vctx, targetHandle, u8, orderedLayers.length)
           addBackendProfile("uniformUpdateMs", uniformStart)
-          if (!uniformUpdated) {
-            return null
+        }
+
+        if (!batchSucceeded) {
+          for (const layer of orderedLayers) {
+            const quad = layer.subtreeTransform ?? {
+              p0: { x: layer.x, y: layer.y },
+              p1: { x: layer.x + layer.width, y: layer.y },
+              p2: { x: layer.x, y: layer.y + layer.height },
+              p3: { x: layer.x + layer.width, y: layer.y + layer.height },
+            }
+            const inst = packImageTransformInstance(
+              (quad.p0.x / frame.viewportWidth) * 2 - 1,
+              1 - (quad.p0.y / frame.viewportHeight) * 2,
+              (quad.p1.x / frame.viewportWidth) * 2 - 1,
+              1 - (quad.p1.y / frame.viewportHeight) * 2,
+              (quad.p2.x / frame.viewportWidth) * 2 - 1,
+              1 - (quad.p2.y / frame.viewportHeight) * 2,
+              (quad.p3.x / frame.viewportWidth) * 2 - 1,
+              1 - (quad.p3.y / frame.viewportHeight) * 2,
+              layer.opacity,
+            )
+            const uniformStart = PROFILE_ENABLED ? performance.now() : 0
+            const uniformUpdated = compositeTargetUniformToTarget(vctx, targetHandle, layer.handle, inst)
+            addBackendProfile("uniformUpdateMs", uniformStart)
+            if (!uniformUpdated) {
+              return null
+            }
           }
         }
+      } finally {
+        const compositeEndStart = PROFILE_ENABLED ? performance.now() : 0
+        vexartCompositeTargetEndLayer(vctx, targetHandle)
+        addBackendProfile("compositeMs", compositeEndStart)
       }
-    } finally {
-      const compositeEndStart = PROFILE_ENABLED ? performance.now() : 0
-      vexartCompositeTargetEndLayer(vctx, targetHandle)
-      addBackendProfile("compositeMs", compositeEndStart)
     }
     targetManager.pruneLayerTargets()
 
