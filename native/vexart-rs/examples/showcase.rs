@@ -364,7 +364,9 @@ fn overlays_tab() -> El {
     );
     let pop = popover(
         popover_open,
-        button("Open Popover").variant(Variant::Secondary).size(Size::Sm).on_press(move || popover_open.set(!popover_open.get_untracked())).build(),
+        // No `on_press` here: the popover toggles itself when its trigger is pressed, and a second
+        // toggle from the app would open and close it again within the same click.
+        button("Open Popover").variant(Variant::Secondary).size(Size::Sm).build(),
         move || {
             col(space::S2).padding(4.0).children((
                 text("Glassmorphic Popover").size(10.0).weight(600).color(tok(|t| t.foreground)),
