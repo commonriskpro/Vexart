@@ -49,6 +49,8 @@ pub mod tree;
 pub mod ui;
 pub mod widgets;
 
+#[cfg(feature = "framework")]
+pub mod framework;
 #[cfg(feature = "headless")]
 pub mod headless;
 #[cfg(feature = "styled")]

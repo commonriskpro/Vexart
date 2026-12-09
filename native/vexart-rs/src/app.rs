@@ -270,6 +270,13 @@ impl App {
                             self.set_focus(Some(id));
                         }
                     }
+                    crate::reactive::FocusOp::FirstIn(c) => {
+                        if let Some(id) = c.get().filter(|&n| self.tree.node(n).is_some()) {
+                            let mut order = Vec::new();
+                            self.tree.focus_order_in(Some(id), &mut order);
+                            self.set_focus(order.first().copied());
+                        }
+                    }
                 }
             }
             let (n, ran) = self.update();

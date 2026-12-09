@@ -31,6 +31,8 @@ pub enum FocusOp {
     /// Leave the innermost focus scope, restoring the previous focus.
     Release,
     Focus(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
+    /// Focus the first focusable node inside the node (or clear focus when it has none).
+    FirstIn(std::rc::Rc<std::cell::Cell<Option<NodeId>>>),
 }
 
 /// Queue a focus request.

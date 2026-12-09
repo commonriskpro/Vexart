@@ -26,7 +26,8 @@ pulldown-cmark = { version = "0.10", default-features = false, optional = true }
 flate2 = "1.1" # the example's PNG writer only; already a vexart-core dependency
 
 [features]
-default = ["styled"]
+default = ["styled", "framework"]
+framework = ["headless"]
 headless = []
 markdown = ["dep:pulldown-cmark"]
 styled = ["headless", "markdown"]
@@ -64,3 +65,13 @@ required-features = ["styled"]
 name = "components_docs"
 path = "tests/components_docs.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "framework_router"
+path = "tests/framework_router.rs"
+required-features = ["framework"]
+
+[[test]]
+name = "framework_mount"
+path = "tests/framework_mount.rs"
+required-features = ["framework"]

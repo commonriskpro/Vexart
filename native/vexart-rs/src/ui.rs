@@ -158,6 +158,12 @@ impl El {
         self.prop(v, |e, v| e.style.padding = [v; 4], |v| Change::Padding([v; 4]))
     }
 
+    /// Padding per side, `[top, right, bottom, left]`.
+    pub fn padding_sides(mut self, p: [f32; 4]) -> Self {
+        self.style.padding = p;
+        self
+    }
+
     /// Horizontal and vertical padding.
     pub fn padding_xy(mut self, x: f32, y: f32) -> Self {
         self.style.padding = [y, x, y, x];
