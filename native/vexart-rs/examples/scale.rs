@@ -132,7 +132,7 @@ fn main() {
                 if which == "text" {
                     app.in_root(|| label.set(5000 + k));
                 } else {
-                    app.in_root(|| width.set(if k % 2 == 0 { 1900.0 } else { 1920.0 }));
+                    app.in_root(|| width.set(if k.is_multiple_of(2) { 1900.0 } else { 1920.0 }));
                 }
                 app.frame().unwrap();
             }
@@ -140,7 +140,7 @@ fn main() {
         }
         let text_update = measure(&mut app, 100, move |app, k| app.in_root(|| label.set(1000 + k as u32)));
         let paint_update = measure(&mut app, 100, move |app, k| app.in_root(|| color.set(k as u32)));
-        let relayout = measure(&mut app, 40, move |app, k| app.in_root(|| width.set(if k % 2 == 0 { 1900.0 } else { 1920.0 })));
+        let relayout = measure(&mut app, 40, move |app, k| app.in_root(|| width.set(if k.is_multiple_of(2) { 1900.0 } else { 1920.0 })));
         let hover = measure(&mut app, 100, |app, k| {
             let (x, y) = if k % 2 == 0 { (50, 20) } else { (400, 20) };
             app.feed(format!("\x1b[<35;{};{}M", x + 1, y + 1).as_bytes());

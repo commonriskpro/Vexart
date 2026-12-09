@@ -128,3 +128,8 @@ path = "examples/scale.rs"
 name = "pty_lifecycle"
 path = "tests/pty_lifecycle.rs"
 required-features = ["styled", "framework"]
+
+[[example]]
+name = "classbench"
+path = "examples/classbench.rs"
+required-features = ["framework"]
