@@ -91,7 +91,7 @@ pub fn virtual_list(
         let (sel, hover) = (ctx.selected.clone(), ctx.hover);
         boxed().width(pct(100.0)).bg(move || if sel() || hover.get() { ts.get().accent } else { TRANSPARENT }).child(render_item(i))
     });
-    framed(boxed().clip()).child(inner)
+    framed(boxed().column().clip()).child(inner)
 }
 
 // ---- table ----

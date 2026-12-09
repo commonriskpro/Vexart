@@ -133,12 +133,20 @@ pub fn virtual_list(
     };
     let render_item = Rc::new(render_item);
     let sel = selected.clone();
+    let os = Rc::new(on_select);
+    let row_os = os.clone();
     let rows = each(move || {
         let (s, e) = range.get();
         (s..e).collect::<Vec<_>>()
     }, |i| *i, move |i| {
         let (ctx, hover) = item_ctx(i, &sel, focus);
-        render_item(i, ctx).height(px(ih)).shrink(0.0).on_enter(move |_| hover.set(true)).on_leave(move |_| hover.set(false))
+        let (m, os) = (sel.clone(), row_os.clone());
+        render_item(i, ctx).height(px(ih)).shrink(0.0).on_enter(move |_| hover.set(true)).on_leave(move |_| hover.set(false)).on_press(move |e| {
+            // Like the TypeScript row press: select the row, report it, take focus.
+            m.set(Some(i));
+            os(i);
+            e.focus_current();
+        })
     })
     .column()
     .shrink(0.0);
@@ -146,7 +154,7 @@ pub fn virtual_list(
         let max = max_offset.clone();
         move || [range.get().0 as f32 * ih - offset.get().clamp(0.0, max()), 0.0, 0.0, 0.0]
     });
-    let (m, os) = (selected, Rc::new(on_select));
+    let m = selected;
     let nav = Nav::default();
     let (kc, km, kos, kmax) = (count.clone(), m.clone(), os.clone(), max_offset.clone());
     boxed()

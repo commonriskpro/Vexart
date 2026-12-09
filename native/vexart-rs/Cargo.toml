@@ -48,6 +48,11 @@ path = "examples/showcase.rs"
 required-features = ["styled"]
 
 [[example]]
+name = "app"
+path = "examples/app.rs"
+required-features = ["styled", "framework"]
+
+[[example]]
 name = "interactive"
 path = "examples/interactive.rs"
 
@@ -75,3 +80,8 @@ required-features = ["framework"]
 name = "framework_mount"
 path = "tests/framework_mount.rs"
 required-features = ["framework"]
+
+[[test]]
+name = "example_app"
+path = "tests/example_app.rs"
+required-features = ["styled", "framework"]
