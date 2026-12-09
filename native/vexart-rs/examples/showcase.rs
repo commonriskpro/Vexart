@@ -721,6 +721,8 @@ fn main() {
     if let Some(d) = dir {
         return script(&d, bench);
     }
-    let (mut app, _) = build(0, 0, Presentation::Stdout, vexart_core::PartialEmit::from_env());
+    // Partial emission follows VEXART_PARTIAL_EMIT (on by default behind the probe), never in tmux.
+    let env = AppConfig::from_env();
+    let (mut app, _) = build(0, 0, Presentation::Stdout, env.partial_emit.filter(|_| !env.full_frames_only));
     runtime::run(&mut app, TermOptions::interactive()).expect("run");
 }

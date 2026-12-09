@@ -82,11 +82,18 @@ pub struct AppConfig {
     /// Most lines (of `wheel_step` pixels) the wheel may scroll between two frames, like the
     /// TypeScript engine's `scrollSpeed`; `None` accumulates every tick.
     pub scroll_speed: Option<f32>,
-    /// Opt in to partial emission: the frontend works out which pixels changed, recomposes only
-    /// those and sends them to the terminal as Kitty animation-frame patches; a frame where
-    /// nothing changed sends nothing. `None` (the default) presents every frame whole, exactly
-    /// as before. The terminal must confirm support first (see [`PartialEmit`]), and until it
-    /// does, frames stay whole. [`AppConfig::from_env`] reads `VEXART_PARTIAL_EMIT`.
+    /// Partial emission: the frontend works out which pixels changed, recomposes only those
+    /// and sends them to the terminal as Kitty animation-frame patches (while at most half of
+    /// the screen changed; past that the frame goes out whole, and costs what a whole frame
+    /// costs); a frame where nothing changed sends nothing. `None` presents every frame whole.
+    /// The terminal must confirm support first (see [`PartialEmit`]), and until it does,
+    /// frames stay whole.
+    ///
+    /// `AppConfig::default()` is `None`, deliberately: it is a pure value for headless tests and
+    /// embedders with a `Writer`/`Discard` sink, which have no terminal to answer the probe and
+    /// must not be sent probe bytes. [`AppConfig::from_env`], what an application that draws to
+    /// a real terminal starts from, turns the mode ON (behind the probe) unless
+    /// `VEXART_PARTIAL_EMIT=0|false|off`.
     pub partial_emit: Option<PartialEmit>,
     /// Present every frame whole, whatever `partial_emit` says (the TypeScript compositor's
     /// `fullFramesOnly`): inside tmux the frame goes out through the placeholder path and no
@@ -96,10 +103,10 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (`1`,
-    /// `true` or `on` enable partial emission with the capability probe, `force` without it),
-    /// read the way the TypeScript engine's native shim reads it. `AppConfig::default()` never
-    /// reads the environment.
+    /// The default configuration plus the environment: partial emission is ON, with the
+    /// capability probe, unless `VEXART_PARTIAL_EMIT` is `0`, `false` or `off` (`force` skips
+    /// the probe), read the way the TypeScript engine's native shim reads it; and never inside
+    /// tmux. `AppConfig::default()` never reads the environment and leaves the mode off.
     pub fn from_env() -> Self {
         let full_frames_only = crate::term::in_tmux(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
         Self { partial_emit: PartialEmit::from_env(), full_frames_only, ..Self::default() }
@@ -146,8 +153,11 @@ pub struct FrameTimes {
     pub glyphs: u32,
     /// Bytes of the encoded frame payload.
     pub payload_bytes: u64,
-    /// How the frame was recomposed when partial emission is on (`None`: it is off, and the
-    /// frame was drawn straight onto the presented target).
+    /// How the frame was handled when partial emission is on (`None`: it is off). `Full`: the
+    /// frame is whole (damage unknown, past the policy's threshold, or the terminal has not
+    /// confirmed patches yet) and was painted straight onto the presented target, as with the
+    /// mode off; `Damaged`: painted on the scene target, only the damaged rectangles
+    /// recomposed; `Unchanged`: nothing was drawn.
     pub recomposed: Option<Recomposed>,
     /// Pixels in the damage rectangles handed to the engine (`0` when partial emission is off
     /// or the damage was not known and the whole target was redone).
@@ -513,8 +523,10 @@ impl App {
         Ok(t)
     }
 
-    /// The target the scene is painted on: the presented target itself, or with partial
-    /// emission the separate scene target.
+    /// The target the scene is painted on when it is not painted straight onto the presented
+    /// one: with partial emission the separate scene target, created by the first frame that
+    /// is patched (a scene whose frames are all whole never allocates it), otherwise the
+    /// presented target itself.
     fn paint_target(&mut self) -> Result<TargetId> {
         if !self.partial {
             return self.ensure_target();
@@ -527,9 +539,8 @@ impl App {
         Ok(t)
     }
 
-    /// Draw the built segments onto the paint target (no presentation).
-    fn draw(&mut self) -> Result<u32> {
-        let main = self.paint_target()?;
+    /// Draw the built segments onto `main` (no presentation).
+    fn draw(&mut self, main: TargetId) -> Result<u32> {
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
         // The bookkeeping vectors live in the app between frames: a frame without surfaces
         // allocates none of them.
@@ -786,7 +797,8 @@ impl App {
     /// forgets the baseline and the next frame is whole.
     fn paint_frame(&mut self) -> Result<(u32, Option<Recomposed>, u64)> {
         if !self.partial {
-            return Ok((self.draw()?, None, 0));
+            let target = self.ensure_target()?;
+            return Ok((self.draw(target)?, None, 0));
         }
         let result = self.paint_partial();
         if result.is_err() {
@@ -815,20 +827,37 @@ impl App {
             }
             damage = crate::damage::Damage::Full;
         }
-        let glyphs = self.draw()?;
-        let scene = self.paint_target()?;
         let target = self.ensure_target()?;
-        let (w, h) = (self.width, self.height);
-        let layers = [LayerQuad::rect(scene, PixelRect::whole(w, h), w, h, 1.0)];
-        let (recomposed, px) = match damage {
-            crate::damage::Damage::Rects => {
+        // The engine's own rule (armed, retained, at most `max_rects` rectangles covering at
+        // most `max_area_percent` of the target) answers before anything is drawn whether this
+        // frame can be sent as patches at all.
+        let plan = match damage {
+            crate::damage::Damage::Rects => self.core.plan_recompose(target, self.scratch.damage_rects()),
+            _ => Recomposed::Full,
+        };
+        match plan {
+            Recomposed::Unchanged => Ok((0, Some(Recomposed::Unchanged), 0)),
+            // A whole frame: paint it straight onto the presented target, exactly as with partial
+            // emission off, and tell the engine the target holds the whole composite. No scene
+            // target, no second pass, and the next frame may still be a patch.
+            Recomposed::Full => {
+                let glyphs = self.draw(target)?;
+                self.core.mark_composed(target)?;
+                Ok((glyphs, Some(Recomposed::Full), 0))
+            }
+            // Patches: the scene is painted whole on its own target and only the damaged
+            // rectangles of the final target are recomposed from it.
+            Recomposed::Damaged => {
+                let scene = self.paint_target()?;
+                let glyphs = self.draw(scene)?;
+                let (w, h) = (self.width, self.height);
+                let layers = [LayerQuad::rect(scene, PixelRect::whole(w, h), w, h, 1.0)];
                 let rects = self.scratch.damage_rects();
                 let px = rects.iter().map(|r| r.area()).sum();
-                (self.core.recompose(target, &layers, Some(rects))?, px)
+                let recomposed = self.core.recompose(target, &layers, Some(rects))?;
+                Ok((glyphs, Some(recomposed), px))
             }
-            _ => (self.core.recompose(target, &layers, None)?, 0),
-        };
-        Ok((glyphs, Some(recomposed), px))
+        }
     }
 
     fn present(&mut self) -> Result<u64> {
@@ -929,8 +958,8 @@ impl App {
     /// Lay out, paint and read the frame back as RGBA8 without presenting it.
     pub fn render_rgba(&mut self) -> Result<Vec<u8>> {
         self.build_only();
-        self.draw()?;
         let target = self.paint_target()?;
+        self.draw(target)?;
         let mut pixels = vec![0u8; self.width as usize * self.height as usize * 4];
         self.core.readback_rgba(target, &mut pixels)?;
         Ok(pixels)
