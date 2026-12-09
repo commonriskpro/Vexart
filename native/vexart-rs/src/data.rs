@@ -4,6 +4,8 @@
 //! like any other signal. Both hooks must be called inside a reactive scope: leaving the scope
 //! (a route, a `show` branch) cancels interval refetches and drops late results.
 
+#![allow(clippy::type_complexity)]
+
 use crate::reactive::{create_signal, on_cleanup, Signal};
 use crate::tasks;
 use crate::timers;

@@ -308,3 +308,23 @@ impl Doc {
         }
     }
 }
+
+/// Byte offset of the code point before `pos` in `s` (`previousCodePointOffset`); 0 at the start.
+/// `pos` is a byte offset and is clamped to the nearest char boundary at or below it.
+pub fn previous_code_point_offset(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    s[..p].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+
+/// Byte offset just after the code point starting at `pos` (`nextCodePointOffset`); the length
+/// at the end.
+pub fn next_code_point_offset(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p < s.len() && !s.is_char_boundary(p) {
+        p += 1;
+    }
+    s[p..].chars().next().map_or(s.len(), |c| p + c.len_utf8())
+}

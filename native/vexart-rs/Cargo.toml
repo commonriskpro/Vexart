@@ -95,3 +95,8 @@ required-features = ["styled"]
 name = "tasks_data"
 path = "tests/tasks_data.rs"
 required-features = ["headless"]
+
+[[test]]
+name = "hooks"
+path = "tests/hooks.rs"
+required-features = ["headless"]

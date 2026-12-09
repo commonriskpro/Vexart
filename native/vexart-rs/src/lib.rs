@@ -30,8 +30,11 @@ pub mod app;
 #[cfg(feature = "count-alloc")]
 pub mod alloc_count;
 pub mod data;
+pub mod debug;
 pub mod dynamic;
 pub mod events;
+pub mod extmarks;
+pub mod hooks;
 pub mod host;
 pub mod grid;
 pub mod input;

@@ -6,6 +6,8 @@
 //! no tasks still sleeps in the kernel). [`Deferred`] is the single-threaded handle a component
 //! can hang callbacks on: resolved by `spawn`, a timer, or by hand.
 
+#![allow(clippy::type_complexity)]
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

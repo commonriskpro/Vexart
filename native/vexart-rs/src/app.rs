@@ -137,6 +137,7 @@ pub struct App {
     pub(crate) wheel_step: f32,
     pub(crate) scroll_speed: Option<f32>,
     loader: crate::media::Loader,
+    pub(crate) cell: (f32, f32),
 }
 
 impl App {
@@ -192,6 +193,7 @@ impl App {
             wheel_step: config.wheel_step,
             scroll_speed: config.scroll_speed,
             loader: Default::default(),
+            cell: (9.0, 18.0),
         })
     }
 
@@ -270,6 +272,7 @@ impl App {
                             self.set_focus(Some(id));
                         }
                     }
+                    crate::reactive::FocusOp::Clear => self.set_focus(None),
                     crate::reactive::FocusOp::FirstIn(c) => {
                         if let Some(id) = c.get().filter(|&n| self.tree.node(n).is_some()) {
                             let mut order = Vec::new();
@@ -666,7 +669,39 @@ impl App {
         self.tree.sync_overlay();
         // Repaint even if the scene's own layout does not depend on the size.
         self.tree.mark_all_paint();
+        self.publish_dimensions();
         Ok(())
+    }
+
+    /// `(decoded images, pending decodes)` for [`crate::debug::ImageCacheStats`].
+    pub(crate) fn image_counts(&self) -> (usize, usize) {
+        (self.loader.cache.len(), self.loader.waiting.len())
+    }
+
+    /// Width and height of `text` in the given font families, on one line (`measureText`).
+    pub fn measure_text(&mut self, text: &str, families: &[&str], size: f32, weight: u16, italic: bool) -> (f32, f32) {
+        self.core.measure_text(text, families, size, weight, italic)
+    }
+
+    /// Tell the `use_terminal_dimensions` signal the frame size in cells and pixels.
+    fn publish_dimensions(&self) {
+        let (cw, ch) = self.cell;
+        let size = crate::hooks::TerminalSize { cols: (self.width as f32 / cw).floor() as u16, rows: (self.height as f32 / ch).floor() as u16, width: self.width, height: self.height };
+        self.in_root(|| crate::hooks::set_dimensions(size));
+    }
+
+    /// Set the size of a terminal cell in pixels (`cols` and `rows` of the dimensions signal, the
+    /// wheel step): the run loop calls it with the real cell size.
+    pub fn set_cell_size(&mut self, w: f32, h: f32) {
+        self.cell = (w.max(1.0), h.max(1.0));
+        self.wheel_step = self.cell.1;
+        self.publish_dimensions();
+    }
+
+    /// The text selected through [`hooks::set_selection`](crate::hooks::set_selection).
+    pub fn selected_text(&self) -> String {
+        let Some(sel) = self.in_root(|| crate::hooks::selection().get_clone_untracked()) else { return String::new() };
+        self.tree.node(sel.node).map(|n| n.text.chars().skip(sel.start).take(sel.end - sel.start).collect()).unwrap_or_default()
     }
 
     /// Lay out, paint and read the frame back as RGBA8 without presenting it.

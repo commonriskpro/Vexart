@@ -103,6 +103,10 @@ impl App {
     }
 
     pub fn dispatch_input(&mut self, input: Input) {
+        // Subscribers (`hooks::on_input`) see every input first and may consume it.
+        if self.in_root(|| crate::hooks::dispatch(&input)) {
+            return;
+        }
         match input {
             Input::Key(k) => self.key(k),
             Input::Mouse(m) => self.mouse(m),
@@ -217,6 +221,7 @@ impl App {
     pub fn set_focus(&mut self, node: Option<NodeId>) {
         let node = node.filter(|&n| self.tree.node(n).is_some());
         let old = self.ix.focus;
+        self.in_root(|| crate::hooks::set_focused(node));
         if old == node {
             return;
         }
