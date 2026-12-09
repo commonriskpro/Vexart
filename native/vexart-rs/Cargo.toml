@@ -53,6 +53,11 @@ path = "examples/app.rs"
 required-features = ["styled", "framework"]
 
 [[example]]
+name = "counter"
+path = "examples/counter.rs"
+required-features = ["styled", "framework"]
+
+[[example]]
 name = "interactive"
 path = "examples/interactive.rs"
 
@@ -105,3 +110,8 @@ required-features = ["headless"]
 name = "theme_switch"
 path = "tests/theme_switch.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "example_counter"
+path = "tests/example_counter.rs"
+required-features = ["styled", "framework"]
