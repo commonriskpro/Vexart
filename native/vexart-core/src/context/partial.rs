@@ -1,0 +1,139 @@
+// native/vexart-core/src/context/partial.rs
+// Partial (dirty-region) emission API of a `Context`: configuration, the retained-target
+// recomposition that feeds it damage, and the terminal-input hook that completes its
+// capability probe and detects rejection. EXPERIMENTAL and opt-in; see `kitty::partial`
+// for the protocol design and `docs/packages/native-wgpu-boundary.md` for how a frontend
+// uses it.
+
+use super::{Context, TargetId};
+use crate::composite::damage::{plan_damage, DamagePlan, PixelRect};
+use crate::composite::{self, BridgeLayerBatchItem, LayerQuad};
+use crate::error::{Error, Result};
+use crate::kitty::partial::{PartialEmit, PartialStatus};
+use crate::paint::{Color, LoadMode};
+
+/// What `Context::recompose` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recomposed {
+    /// The whole target was cleared and every layer drawn again.
+    Full,
+    /// Only the damaged rectangles were cleared and drawn again; the rest of the target kept
+    /// its pixels.
+    Damaged,
+    /// The damage was empty: the target was not touched.
+    Unchanged,
+}
+
+impl Context {
+    /// Turn partial emission on (`Some`) or off (`None`) for this context. Frames stay full
+    /// frames until the terminal confirms support (see `PartialEmit::probe`), and always
+    /// until a first full frame has been presented. Turning it off or on again forgets what
+    /// the terminal was told, so the next frame is a full transmit.
+    pub fn set_partial_emit(&mut self, config: Option<PartialEmit>) {
+        self.transport.partial.configure(config);
+        // A change of mode invalidates every patch base the frame cache holds.
+        self.transport.frames.clear();
+        if config.is_some() {
+            if let Some(paint) = self.paint.as_ref() {
+                // Compile the rectangle-reset pipeline now, not inside the first damaged frame.
+                let _ = paint.wgpu.pipelines.image_transform_replace();
+            }
+        }
+    }
+
+    /// The configuration in force, `None` when the mode is off.
+    pub fn partial_emit(&self) -> Option<PartialEmit> {
+        self.transport.partial.config()
+    }
+
+    /// Where the mode stands (off, waiting for the probe, armed, or rejected for the session).
+    pub fn partial_emit_status(&self) -> PartialStatus {
+        self.transport.partial.status()
+    }
+
+    /// Forward terminal input to the mode: the answer to its probe arms it, an error reply to
+    /// a patch rejects it for the rest of the session. The bytes are only observed, never
+    /// consumed, so a frontend calls this with everything it reads from the terminal and then
+    /// handles the same bytes itself. Cheap when the mode is off. Never blocks.
+    pub fn observe_terminal_input(&mut self, bytes: &[u8]) {
+        if self.transport.partial.observe(bytes) {
+            self.transport.frames.clear();
+        }
+    }
+
+    /// Reject the mode for the rest of the session (the frontend learned by other means that
+    /// the terminal does not take patches). The next frame is a full transmit.
+    pub fn reject_partial_emit(&mut self) {
+        self.transport.partial.reject();
+        self.transport.frames.clear();
+    }
+
+    /// Compose `layers` (back to front) onto the final `target`, redoing only `damage` when
+    /// the mode allows it.
+    ///
+    /// * `damage = None`, a target whose pixels are not known to be the previous
+    ///   recomposition, a mode that is off or rejected, or damage past the policy's
+    ///   threshold: the target is cleared to transparent and every layer is drawn.
+    /// * Otherwise only the damaged rectangles (merged under the policy) are reset to
+    ///   transparent and the layers drawn inside them, with the scissor; the rest of the
+    ///   target keeps its pixels. The result is byte-identical to a full recomposition
+    ///   provided `damage` covers every pixel whose composite differs from the previous
+    ///   call's: that is the caller's contract, in the target's pixel coordinates.
+    ///
+    /// The target's damage ledger records what changed; the next `emit_*` of the target sends
+    /// exactly that as patches (or a full frame when patching is not possible).
+    pub fn recompose(
+        &mut self,
+        target: TargetId,
+        layers: &[LayerQuad],
+        damage: Option<&[PixelRect]>,
+    ) -> Result<Recomposed> {
+        let usable = self.transport.partial.enabled() && self.transport.partial.status() != PartialStatus::Rejected;
+        let policy = self.transport.partial.policy();
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let (width, height, retained) = {
+            let record = paint.targets.get(target.0).ok_or(Error::InvalidHandle)?;
+            (record.width, record.height, record.ledger.is_retained())
+        };
+        let plan = match damage {
+            Some(damage) if usable && retained => plan_damage(damage, width, height, policy),
+            _ => DamagePlan::Full,
+        };
+        let items: &[BridgeLayerBatchItem] = bytemuck::cast_slice(layers);
+        match plan {
+            DamagePlan::Nothing => Ok(Recomposed::Unchanged),
+            DamagePlan::Full => {
+                composite::target_begin_layer(paint, target.0, LoadMode::Clear(Color::from_rgba_u32(0)))?;
+                let drawn = composite::composite_layers_batch(paint, target.0, items);
+                let ended = composite::target_end_layer(paint, target.0);
+                drawn?;
+                ended?;
+                if let Some(record) = paint.targets.get_mut(target.0) {
+                    record.ledger.recomposed_fully();
+                }
+                Ok(Recomposed::Full)
+            }
+            DamagePlan::Rects(rects) => {
+                // Compile (once) outside the pass; the rectangle reset needs it.
+                let _ = paint.wgpu.pipelines.image_transform_replace();
+                let device: *const wgpu::Device = &paint.wgpu.device;
+                // SAFETY: the device is a stable field of the paint context for this call.
+                paint.targets.begin_layer_tracked(unsafe { &*device }, target.0, LoadMode::Load, false)?;
+                let drawn = rects.iter().try_for_each(|rect| -> Result<()> {
+                    composite::target_set_scissor(paint, target.0, rect.x, rect.y, rect.w, rect.h)?;
+                    composite::region::clear_region(paint, target.0)?;
+                    composite::composite_layers_batch(paint, target.0, items)
+                });
+                let reset = composite::target_reset_scissor(paint, target.0);
+                let ended = composite::target_end_layer(paint, target.0);
+                drawn?;
+                reset?;
+                ended?;
+                if let Some(record) = paint.targets.get_mut(target.0) {
+                    record.ledger.recomposed_damage(&rects, width, height, policy);
+                }
+                Ok(Recomposed::Damaged)
+            }
+        }
+    }
+}

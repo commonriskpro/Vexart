@@ -383,12 +383,10 @@ impl<B: BufferUnmap> Drop for UnmapGuard<'_, B> {
     }
 }
 
-/// Reusable GPU buffer pool for regional readback passes (test-only: no production
-/// path performs regional readback).
+/// Reusable GPU buffer pool for regional readback passes (partial emission).
 ///
 /// Eliminates per-frame buffer allocation thrashing (uniform, storage, and staging)
 /// and enables double-buffering ping-pong across regional damage dispatches.
-#[cfg(test)]
 pub(crate) struct RegionalReadbackPool {
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) storage_buffer: wgpu::Buffer,
@@ -398,7 +396,6 @@ pub(crate) struct RegionalReadbackPool {
     pub(crate) capacity_bytes: u64,
 }
 
-#[cfg(test)]
 impl RegionalReadbackPool {
     /// Default initial capacity: 1MB (512x512x4 RGBA bytes).
     pub(crate) const DEFAULT_CAPACITY_BYTES: u64 = 512 * 512 * 4;
@@ -500,7 +497,6 @@ impl RegionalReadbackPool {
 
 /// Region GPU→CPU readback using pooled buffers and compute unpremultiply+pack shader,
 /// executing a callback directly over the mapped staging memory with zero intermediate copies.
-#[cfg(test)]
 pub(crate) fn readback_region_with<R, F>(
     pool: &mut RegionalReadbackPool,
     device: &wgpu::Device,

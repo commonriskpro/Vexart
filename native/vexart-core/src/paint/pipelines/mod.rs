@@ -74,6 +74,8 @@ lazy_pipelines! {
     image: RenderPipeline = |p| image::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     image_transform: RenderPipeline = |p| image_transform::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     image_transform_premultiplied: RenderPipeline = |p| image_transform::create_premultiplied(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
+    /// `image_transform_premultiplied` writing instead of blending (retained-target rect reset).
+    image_transform_replace: RenderPipeline = |p| image_transform::create_replace(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     image_unpremultiply: RenderPipeline = |p| image_unpremultiply::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     /// Fused replacement of the offscreen clip chain (copy, crop, copy, composite).
     clip_fuse: RenderPipeline = |p| clip_fuse::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());

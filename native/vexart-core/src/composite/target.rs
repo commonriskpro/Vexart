@@ -36,6 +36,8 @@ pub(crate) struct TargetRecord {
     /// Some(encoder) when a layer is active; None when rested.
     pub(crate) active_layer: Option<ActiveLayerRecord>,
     pub(crate) scissor: Option<[u32; 4]>,
+    /// What changed since the terminal last showed this target (partial emission).
+    pub(crate) ledger: crate::composite::damage::DamageLedger,
 }
 
 /// State held while a layer is open (between begin_layer and end_layer).
@@ -80,6 +82,7 @@ impl TargetRecord {
             height,
             active_layer: None,
             scissor: None,
+            ledger: Default::default(),
         }
     }
 
@@ -504,8 +507,23 @@ impl TargetRegistry {
         handle: u64,
         load: LoadMode,
     ) -> crate::error::Result<()> {
+        self.begin_layer_tracked(device, handle, load, true)
+    }
+
+    /// `begin_layer`; `invalidate` says whether the caller may write anything the retained
+    /// partial-emission ledger does not know about (every caller but `recompose` does).
+    pub(crate) fn begin_layer_tracked(
+        &mut self,
+        device: &wgpu::Device,
+        handle: u64,
+        load: LoadMode,
+        invalidate: bool,
+    ) -> crate::error::Result<()> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
+        if invalidate {
+            rec.ledger.invalidate();
+        }
         if rec.active_layer.is_some() {
             return Err(Error::invalid("target already has an active layer"));
         }

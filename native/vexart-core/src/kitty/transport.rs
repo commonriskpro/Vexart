@@ -27,6 +27,8 @@ use crate::types::NativePresentationStats;
 pub(crate) mod frame_cache;
 #[path = "direct_transport.rs"]
 pub(crate) mod direct_transport;
+#[path = "partial_emit.rs"]
+pub(crate) mod partial_emit;
 
 #[cfg(test)]
 pub(crate) use direct_transport::DirectEmitStats;
@@ -106,6 +108,10 @@ pub(crate) struct Transport {
     writer: Sink,
     /// Escape buffer of the direct emitter, reused from frame to frame.
     direct_buf: Vec<u8>,
+    /// Partial (dirty-region) emission: off unless a context configures it.
+    pub(crate) partial: super::partial::PartialState,
+    /// Row-gather buffer of the patch emitter, reused from frame to frame.
+    patch_scratch: Vec<u8>,
 }
 
 impl Default for Transport {
@@ -218,6 +224,8 @@ impl Transport {
             zlib: BandZlib::new(),
             writer,
             direct_buf: Vec::new(),
+            partial: Default::default(),
+            patch_scratch: Vec::new(),
         }
     }
 
@@ -263,6 +271,7 @@ impl Transport {
         self.frames.clear();
         self.zlib.shutdown();
         self.direct_buf = Vec::new();
+        self.patch_scratch = Vec::new();
     }
 
 
@@ -303,6 +312,9 @@ impl Transport {
         image_id: u32,
         stats: &mut NativePresentationStats,
     ) -> Result<()> {
+        if self.try_emit_partial(pctx, target, image_id, true, stats)?.is_some() {
+            return Ok(());
+        }
         let t0 = Instant::now();
         let (width, height) = resolve_target_dims(pctx, target).ok_or_else(|| {
             Error::transport(format!(
@@ -341,6 +353,9 @@ impl Transport {
             stats.flags |= NativePresentationStats::FLAG_VALID;
         }
         write_transfer_stats(stats, transfer);
+        if outcome.is_ok() {
+            self.note_full_frame_emitted(pctx, target, image_id);
+        }
         outcome
     }
 
@@ -352,6 +367,10 @@ impl Transport {
         stats: &mut NativePresentationStats,
         owner: Option<&mut u64>,
     ) -> Result<()> {
+        let owned = owner.is_some();
+        if !owned && self.try_emit_partial(pctx, target, image_id, self.mode == TransportMode::Shm, stats)?.is_some() {
+            return Ok(());
+        }
         let t0 = Instant::now();
         let mode = if owner.is_some() { TransportMode::Shm } else { self.mode };
         let transport_id = mode.id();
@@ -405,6 +424,9 @@ impl Transport {
         stats.flags =
             NativePresentationStats::FLAG_NATIVE_USED | NativePresentationStats::FLAG_VALID;
         write_transfer_stats(stats, transfer);
+        if outcome.is_ok() && !owned {
+            self.note_full_frame_emitted(pctx, target, image_id);
+        }
         outcome
     }
 
@@ -479,8 +501,8 @@ impl Transport {
             ..ShmTransferStats::default()
         };
         let existing_frame = self.frames.image_frame(image_id);
-        let animation_frame =
-            existing_frame.filter(|_| !self.frames.needs_full_transmit(image_id, width, height));
+        let animation_frame = existing_frame
+            .filter(|_| self.full_frames_may_animate() && !self.frames.needs_full_transmit(image_id, width, height));
         let compression = shm_compression_enabled();
         let t_compress = Instant::now();
         let encoded = PixelPayload::encode(rgba, compression);

@@ -5,6 +5,7 @@
 pub(crate) mod band_zlib;
 mod diacritics;
 pub(crate) mod encoder;
+pub(crate) mod partial;
 pub(crate) mod placeholder;
 pub(crate) mod shm;
 pub(crate) mod transport;

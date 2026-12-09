@@ -47,6 +47,7 @@
 // waiting for another thread, and the lock is held across a GPU readback exactly as
 // the paint lock always was.
 
+mod partial;
 mod present;
 mod text;
 
@@ -54,11 +55,13 @@ use crate::composite::{
     self, BackdropFilter, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
 };
 use crate::error::{Error, Result};
+use crate::kitty::partial::PartialEmit;
 use crate::kitty::transport::{Transport, TransportMode};
 use crate::kitty::writer::Sink;
 use crate::paint::{Color, CommandBuffer, Dispatch, LoadMode, PaintContext};
 use crate::types::FrameStats;
 
+pub use partial::Recomposed;
 pub use present::*;
 pub use text::*;
 
@@ -180,6 +183,9 @@ pub struct ContextConfig {
     pub transport: TransportMode,
     pub output: Output,
     pub gpu: Gpu,
+    /// EXPERIMENTAL dirty-region emission (see `PartialEmit`). `None` (the default, unless
+    /// `VEXART_PARTIAL_EMIT` asks for it) keeps today's full-frame emission byte for byte.
+    pub partial_emit: Option<PartialEmit>,
 }
 
 impl Default for ContextConfig {
@@ -190,6 +196,7 @@ impl Default for ContextConfig {
             transport: TransportMode::Direct,
             output: Output::Stdout,
             gpu: Gpu::Eager,
+            partial_emit: PartialEmit::from_env(),
         }
     }
 }
@@ -220,6 +227,7 @@ impl Context {
             Output::Discard => Transport::with_writer(Box::new(crate::kitty::writer::DiscardSink)),
         };
         transport.set_mode(config.transport);
+        transport.partial.configure(config.partial_emit);
         let mut context = Self {
             paint: None,
             transport,
@@ -363,6 +371,7 @@ impl Context {
     /// by `submit`, without a buffer of your own.
     pub fn dispatch(&mut self, target: TargetId, graph: &[u8]) -> Result<Dispatch> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         paint.dispatch(target.0, graph)
     }
 
@@ -370,6 +379,7 @@ impl Context {
     /// one render pass (or the target's active layer pass).
     pub fn submit(&mut self, target: TargetId, commands: &CommandBuffer) -> Result<FrameStats> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         paint.submit(target.0, commands)
     }
 
@@ -503,6 +513,7 @@ impl Context {
         clear: Color,
     ) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_render_image_layer(paint, target.0, image.0, x, y, w, h, z, clear)
     }
 
@@ -516,6 +527,7 @@ impl Context {
     ) -> Result<()> {
         let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_render_image_transform_layer(paint, target.0, image.0, &instance, clear)
     }
 
@@ -529,6 +541,7 @@ impl Context {
     ) -> Result<()> {
         let instance = bytemuck::cast(*quad);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_update_uniform(paint, target.0, source.0, &instance, clear)
     }
 
@@ -540,6 +553,7 @@ impl Context {
         // `LayerQuad` and the batch item share one layout, so this is a view, not a copy.
         let items: &[BridgeLayerBatchItem] = bytemuck::cast_slice(items);
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
         composite::composite_layers_batch(paint, target.0, items)
     }
 
@@ -575,6 +589,7 @@ impl Context {
     /// Fused clipped-region composite. Consumes `src` on success.
     pub fn render_clipped_region(&mut self, dest: TargetId, src: TargetId, region: ClippedRegion) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, dest);
         composite::composite_render_clipped_region(paint, dest.0, src.0, region)
     }
 
@@ -656,6 +671,14 @@ impl Context {
     }
 }
 
+/// Something other than `Context::recompose` may write `target`: the partial-emission ledger
+/// can no longer vouch for its pixels.
+fn invalidate(paint: &mut PaintContext, target: TargetId) {
+    if let Some(record) = paint.targets.get_mut(target.0) {
+        record.ledger.invalidate();
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         self.reset();
@@ -669,3 +692,7 @@ mod tests;
 #[cfg(test)]
 #[path = "font_tests.rs"]
 mod font_tests;
+
+#[cfg(test)]
+#[path = "partial_tests.rs"]
+mod partial_tests;

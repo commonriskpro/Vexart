@@ -105,6 +105,9 @@ pub(crate) enum Framing {
         compose_frame: u32,
         is_replacement: bool,
     },
+    /// An in-place edit of the root frame's rectangle (`a=f,r=1,X=1`), the partial-emission
+    /// patch (see `kitty::partial`). Replies are limited to errors (`q=1`), on every chunk.
+    Patch { image_id: u32, x: u32, y: u32, width: u32, height: u32 },
 }
 
 /// Kitty chunking of a payload that arrives in pieces: 3072 raw bytes become one 4096-character
@@ -180,6 +183,12 @@ impl ChunkStream {
                         "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},p=1,C=1{compression},m={m};"
                     );
                 }
+                Framing::Patch { image_id, x, y, width, height } => {
+                    let _ = write!(
+                        out,
+                        "\x1b_Ga=f,i={image_id},r=1,x={x},y={y},s={width},v={height},f=32,X=1{compression},q=1,m={m};"
+                    );
+                }
                 Framing::Animation { width, height, image_id, target_frame, compose_frame, is_replacement } => {
                     if is_replacement {
                         let _ = write!(
@@ -202,6 +211,9 @@ impl ChunkStream {
                 }
                 Framing::Animation { .. } => {
                     let _ = write!(out, "\x1b_Ga=f,m={m};");
+                }
+                Framing::Patch { .. } => {
+                    let _ = write!(out, "\x1b_Ga=f,q=1,m={m};");
                 }
             }
         }

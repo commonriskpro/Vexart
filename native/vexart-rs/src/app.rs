@@ -125,6 +125,7 @@ impl App {
             transport: config.transport,
             output,
             gpu: config.gpu,
+            ..ContextConfig::default()
         })?;
         let mut tree = Tree::new();
         let mut scene = None;

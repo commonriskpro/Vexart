@@ -44,6 +44,28 @@ pub(crate) fn create_premultiplied(
     )
 }
 
+/// The variant that REPLACES the destination instead of blending over it, used to reset a
+/// scissored rectangle of a retained target to transparent before it is recomposited
+/// (a render pass's clear ignores the scissor). Drawn with the transparent fallback texture
+/// the output is exactly `(0, 0, 0, 0)`, the value a clear to transparent writes.
+pub(crate) fn create_replace(
+    device: &Device,
+    format: TextureFormat,
+    image_bgl: &BindGroupLayout,
+    cache: Option<&wgpu::PipelineCache>,
+) -> RenderPipeline {
+    create_with_blend(
+        device,
+        format,
+        image_bgl,
+        cache,
+        wgpu::BlendState::REPLACE,
+        "vexart-image-transform-replace-pipeline",
+        "vexart-image-transform-replace-pipeline-layout",
+        "fs_premultiplied",
+    )
+}
+
 fn create_with_blend(
     device: &Device,
     format: TextureFormat,

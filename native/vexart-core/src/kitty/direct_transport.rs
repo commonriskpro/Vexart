@@ -41,7 +41,7 @@ impl Transport {
         let Placement { image_id, col, row, z } = place;
         let existing_frame = self.frames.image_frame(image_id);
         let animation_frame = existing_frame
-            .filter(|_| !self.frames.needs_full_transmit(image_id, width, height));
+            .filter(|_| self.full_frames_may_animate() && !self.frames.needs_full_transmit(image_id, width, height));
         let full_transmit = animation_frame.is_none();
         let bands = self.zlib.scan(rgba, width);
         let digest = payload_hash_banded(&bands, width, height, col, row, z);
