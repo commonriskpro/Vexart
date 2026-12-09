@@ -14,6 +14,7 @@ pub struct Counting;
 
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 const DEPTH: usize = 24;
 const SLOTS: usize = 200_000;
@@ -55,15 +56,18 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(layout.size() as u64, Relaxed);
+        LIVE.fetch_add(layout.size() as i64, Relaxed);
         record(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as i64, Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(new_size as u64, Relaxed);
+        LIVE.fetch_add(new_size as i64 - layout.size() as i64, Relaxed);
         record(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -72,6 +76,11 @@ unsafe impl GlobalAlloc for Counting {
 /// `(allocation calls, bytes requested)` since process start.
 pub fn snapshot() -> (u64, u64) {
     (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
+}
+
+/// Bytes currently allocated through the global allocator (requested sizes, not pages).
+pub fn live_bytes() -> i64 {
+    LIVE.load(Relaxed)
 }
 
 /// Starts or stops recording backtraces of allocations. Arming clears earlier records.

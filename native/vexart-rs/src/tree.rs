@@ -195,6 +195,10 @@ pub struct Node {
     /// Extent of the node and everything it paints or can be hit at, relative to its own
     /// top-left: `[min_x, min_y, max_x, max_y]`. Equals the box unless children overflow it.
     pub(crate) reach: [f32; 4],
+    /// The box size `reach` was computed for (NaN: never), and whether something below this
+    /// node changed layout since (see `update_reach`).
+    reach_size: [f32; 2],
+    reach_stale: bool,
     pub(crate) ext: Option<Box<Ext>>,
 }
 
@@ -336,7 +340,13 @@ impl Tree {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
-            taffy: TaffyTree::new(),
+            taffy: {
+                let mut t = TaffyTree::new();
+                if std::env::var_os("VEXART_NO_ROUND").is_some() {
+                    t.disable_rounding();
+                }
+                t
+            },
             root: NONE,
             dirty_nodes: Vec::new(),
             layout_dirty: true,
@@ -383,6 +393,8 @@ impl Tree {
                     dirty: 0,
                     flags: 0,
                     reach: [0.0; 4],
+                    reach_size: [f32::NAN; 2],
+                    reach_stale: true,
                     ext: None,
                 });
                 (self.nodes.len() - 1) as u32
@@ -403,6 +415,8 @@ impl Tree {
         node.flags = 0;
         node.ext = None;
         node.reach = [0.0; 4];
+        node.reach_size = [f32::NAN; 2];
+        node.reach_stale = true;
         if kind == Kind::Text && (node.tstyle.ellipsis || node.tstyle.max_lines > 0) {
             node.flags |= FLAG_ELLIPSIS;
             self.ellipsis.push(idx);
@@ -1324,20 +1338,41 @@ impl Tree {
         self.ellipsis = list;
     }
 
-    /// Recompute the `reach` of every node (after a layout pass). A node reaches its own box
-    /// plus whatever its children reach; a clipping node reaches only its own box.
+    /// Bring `reach` up to date after a layout pass. A node reaches its own box plus whatever
+    /// its children reach; a clipping node reaches only its own box.
+    ///
+    /// Incremental: a node's reach is a function of its own size and of its children's
+    /// positions and reaches, so it is recomputed only when it is on the path from a node
+    /// marked for layout this frame up to the root (`reach_stale`), or when its size is not the
+    /// one it was computed for. Everything else returns its stored value, so a one-leaf change
+    /// costs the children of the nodes on that path rather than the whole tree.
     pub fn update_reach(&mut self) {
         if !self.reach_dirty || self.root == NONE {
             return;
         }
         self.reach_dirty = false;
+        for i in 0..self.dirty_nodes.len() {
+            let mut cur = self.dirty_nodes[i];
+            if self.nodes[cur as usize].dirty & DIRTY_LAYOUT == 0 {
+                continue;
+            }
+            // No early exit at an already stale node: a hidden subtree keeps its stale flag
+            // while its ancestors are recomputed and cleared.
+            while cur != NONE {
+                self.nodes[cur as usize].reach_stale = true;
+                cur = self.nodes[cur as usize].parent;
+            }
+        }
         self.reach_of(self.root);
     }
 
     fn reach_of(&mut self, idx: u32) -> [f32; 4] {
         let l = self.lay(idx);
-        let mut r = [0.0, 0.0, l[2], l[3]];
         let node = &self.nodes[idx as usize];
+        if !node.reach_stale && node.reach_size == [l[2], l[3]] {
+            return node.reach;
+        }
+        let mut r = [0.0, 0.0, l[2], l[3]];
         if node.kind == Kind::Box && !node.children.is_empty() {
             let clips = node.clips();
             let n = node.children.len();
@@ -1356,7 +1391,10 @@ impl Tree {
                 }
             }
         }
-        self.nodes[idx as usize].reach = r;
+        let node = &mut self.nodes[idx as usize];
+        node.reach = r;
+        node.reach_size = [l[2], l[3]];
+        node.reach_stale = false;
         r
     }
 

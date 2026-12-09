@@ -119,3 +119,7 @@ required-features = ["styled", "framework"]
 [[test]]
 name = "robustness"
 path = "tests/robustness.rs"
+
+[[example]]
+name = "scale"
+path = "examples/scale.rs"
