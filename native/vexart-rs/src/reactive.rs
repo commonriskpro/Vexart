@@ -180,6 +180,8 @@ static_into_reactive!(
     crate::style::Overflow,
     [crate::style::Overflow; 2],
     crate::style::TextAlign,
+    crate::style::WhiteSpace,
+    crate::style::WordBreak,
     bool,
     Option<crate::style::LinearGradient>,
     Option<crate::style::GradientFill>,

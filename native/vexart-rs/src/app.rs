@@ -13,8 +13,8 @@ use crate::ui::El;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
-    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LayoutOptions, LoadMode, Output, PartialEmit,
-    PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode, WhiteSpaceMode, WordBreakMode,
+    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LoadMode, Output, PartialEmit,
+    PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode,
 };
 
 /// What `draw` returns to when a surface closes.
@@ -209,6 +209,9 @@ pub struct App {
     pub(crate) scroll_speed: Option<f32>,
     loader: crate::media::Loader,
     pub(crate) cell: (f32, f32),
+    /// The selection the painted highlight was computed for, and whether a layout ran since.
+    sel_cache: Option<crate::hooks::TextSelection>,
+    sel_stale: bool,
 }
 
 impl App {
@@ -273,6 +276,8 @@ impl App {
             inbuf: Vec::new(),
             ix: Default::default(),
             wheel_step: config.wheel_step,
+            sel_cache: None,
+            sel_stale: false,
             scroll_speed: config.scroll_speed,
             loader: Default::default(),
             cell: (9.0, 18.0),
@@ -414,6 +419,7 @@ impl App {
             });
         }
         if ran {
+            self.sel_stale = true;
             self.tree.update_reach();
             self.tree.resolve_ellipsis(&mut |node, families, text, wrap| text_extent(core, node, families, text, wrap));
         }
@@ -931,34 +937,173 @@ impl App {
         self.publish_dimensions();
     }
 
-    /// Character index in the text node `node` nearest to frame x `x`.
+    /// Character index in the text node `node` nearest to frame x `x` (on its first line).
     pub(crate) fn text_index(&mut self, node: NodeId, x: f32) -> Option<usize> {
         let core = &mut self.core;
         self.tree.char_index_in(node, x, &mut |n, families, text, wrap| text_extent(core, n, families, text, wrap))
     }
 
-    /// Recompute the painted highlight of the selection when it changed.
+    /// The selection point in the text of `root` (its text nodes, in tree order) nearest to the
+    /// frame point `(x, y)`: the node under it (else the nearest one, rows before columns), then
+    /// the character on the wrapped line under `y` nearest to `x`. A pointer above a node's
+    /// first line or below its last selects its start or end.
+    pub(crate) fn selection_point(&mut self, root: NodeId, x: f32, y: f32) -> Option<crate::hooks::TextPoint> {
+        let mut nodes = Vec::new();
+        self.tree.text_nodes(root, &mut nodes);
+        let gap = |lo: f32, len: f32, v: f32| if v < lo { lo - v } else if v > lo + len { v - lo - len } else { 0.0 };
+        let node = nodes.iter().copied().filter_map(|n| self.tree.abs_rect(n).map(|r| (n, r))).min_by(|(_, a), (_, b)| {
+            let key = |r: &[f32; 4]| (gap(r[1], r[3], y), gap(r[0], r[2], x));
+            key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let (node, rect) = node?;
+        let total = self.tree.node(node)?.text.chars().count();
+        let offset = if y < rect[1] {
+            0
+        } else if y >= rect[1] + rect[3] {
+            total
+        } else {
+            self.char_at(node, x, y)?
+        };
+        Some(crate::hooks::TextPoint { node, offset })
+    }
+
+    /// Character offset in `node`'s text under the frame point `(x, y)`: the wrapped line `y`
+    /// falls on, then the character boundary on it nearest to `x`.
+    fn char_at(&mut self, node: NodeId, x: f32, y: f32) -> Option<usize> {
+        let lines = node_lines(&mut self.core, &self.tree, node)?;
+        let rect = self.tree.abs_rect(node)?;
+        let n = self.tree.node(node)?;
+        let lh = n.tstyle.line_px();
+        let line = (((y - rect[1]) / lh).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
+        let rec = lines.get(line)?;
+        let (a, b) = (rec.start_byte as usize, rec.end_byte as usize);
+        let slice = n.text.get(a..b)?.trim_end_matches(['\n', '\r']);
+        let dx = x - rect[0] - line_offset(&n.tstyle, rect[2], rec.width);
+        let ends: Vec<usize> = slice.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(slice.len())).collect();
+        let count = slice.chars().count();
+        let core = &mut self.core;
+        let families = &self.tree.families;
+        let mut width = |end: usize| text_extent(core, n, families, &slice[..end], None).0;
+        // Smallest prefix whose width reaches dx, then the nearer boundary around it.
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if width(ends[mid]) >= dx {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let inside = if dx <= 0.0 || count == 0 {
+            0
+        } else if lo >= count {
+            count
+        } else {
+            let end_w = width(ends[lo]);
+            let start_w = if lo == 0 { 0.0 } else { width(ends[lo - 1]) };
+            if dx - start_w < end_w - dx { lo } else { lo + 1 }
+        };
+        let before = n.text[..a].chars().count();
+        Some(before + inside)
+    }
+
+    /// The selection's endpoints in document order, with every text node between them (both
+    /// ends included). `None` when there is no selection or an endpoint is gone.
+    fn selection_span(&self) -> Option<(crate::hooks::TextPoint, crate::hooks::TextPoint, Vec<NodeId>)> {
+        let sel = self.in_root(|| crate::hooks::selection().get_clone_untracked())?;
+        let (a, b) = (sel.anchor, sel.head);
+        self.tree.node(a.node)?;
+        self.tree.node(b.node)?;
+        let mut all = Vec::new();
+        self.tree.text_nodes(self.frame_root, &mut all);
+        let (ia, ib) = (all.iter().position(|&n| n == a.node)?, all.iter().position(|&n| n == b.node)?);
+        let (first, last) = if (ia, a.offset) <= (ib, b.offset) { (a, b) } else { (b, a) };
+        let (lo, hi) = (ia.min(ib), ia.max(ib));
+        Some((first, last, all[lo..=hi].to_vec()))
+    }
+
+    /// Recompute the painted highlight of the selection when it, or the layout it sits on, changed.
     fn sync_selection(&mut self) {
         let sel = self.in_root(|| crate::hooks::selection().get_clone_untracked());
-        let hl = sel.filter(|s| s.start != s.end).and_then(|s| {
-            let node = self.tree.node(s.node)?;
-            let text: &str = &node.text;
-            let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
-            let core = &mut self.core;
-            let mut w = |end: usize| text_extent(core, node, &self.tree.families, &text[..end], None).0;
-            let (x0, x1) = (if s.start == 0 { 0.0 } else { w(byte(s.start)) }, w(byte(s.end)));
-            Some((s.node.idx, x0, x1))
-        });
+        if sel == self.sel_cache && !(self.sel_stale && sel.is_some()) {
+            return;
+        }
+        self.sel_cache = sel;
+        self.sel_stale = false;
+        let mut hl: std::collections::HashMap<u32, Vec<[f32; 4]>> = std::collections::HashMap::new();
+        if let Some((first, last, nodes)) = self.selection_span() {
+            for &id in &nodes {
+                let Some(node) = self.tree.node(id) else { continue };
+                let total = node.text.chars().count();
+                let c0 = if id == first.node { first.offset.min(total) } else { 0 };
+                let c1 = if id == last.node { last.offset.min(total) } else { total };
+                if c0 >= c1 {
+                    continue;
+                }
+                let rects = self.highlight_rects(id, c0, c1);
+                if !rects.is_empty() {
+                    hl.insert(id.idx, rects);
+                }
+            }
+        }
         if hl != self.tree.sel_hl {
             self.tree.sel_hl = hl;
             self.tree.mark_all_paint();
         }
     }
 
-    /// The text selected through [`hooks::set_selection`](crate::hooks::set_selection).
+    /// Rectangles (relative to the node) covering characters `c0..c1` of its text, one per wrapped line.
+    fn highlight_rects(&mut self, id: NodeId, c0: usize, c1: usize) -> Vec<[f32; 4]> {
+        let Some(lines) = node_lines(&mut self.core, &self.tree, id) else { return Vec::new() };
+        let (Some(node), Some(rect)) = (self.tree.node(id), self.tree.abs_rect(id)) else { return Vec::new() };
+        let text: &str = &node.text;
+        let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+        let (b0, b1) = (byte(c0), byte(c1));
+        let lh = node.tstyle.line_px();
+        let core = &mut self.core;
+        let families = &self.tree.families;
+        let mut out = Vec::new();
+        for (i, rec) in lines.iter().enumerate() {
+            let (ls, le) = (rec.start_byte as usize, rec.end_byte as usize);
+            let line = text.get(ls..le).map_or("", |l| l.trim_end_matches(['\n', '\r']));
+            let le = ls + line.len();
+            let (from, to) = (b0.max(ls), b1.min(le));
+            if from >= to {
+                continue;
+            }
+            let mut width = |end: usize| if end <= ls { 0.0 } else { text_extent(core, node, families, &text[ls..end], None).0 };
+            let (x0, x1) = (width(from), width(to));
+            let off = line_offset(&node.tstyle, rect[2], rec.width);
+            out.push([off + x0, i as f32 * lh, (x1 - x0).max(0.0), lh]);
+        }
+        out
+    }
+
+    /// The text of the current selection: the selected characters of every text node it spans,
+    /// in document order. Text nodes on separate rows are joined with a newline; nodes side by
+    /// side on one row are joined directly. A soft wrap inside a node adds nothing.
     pub fn selected_text(&self) -> String {
-        let Some(sel) = self.in_root(|| crate::hooks::selection().get_clone_untracked()) else { return String::new() };
-        self.tree.node(sel.node).map(|n| n.text.chars().skip(sel.start).take(sel.end - sel.start).collect()).unwrap_or_default()
+        let Some((first, last, nodes)) = self.selection_span() else { return String::new() };
+        let mut out = String::new();
+        let mut prev: Option<[f32; 4]> = None;
+        for id in nodes {
+            let Some(node) = self.tree.node(id) else { continue };
+            let total = node.text.chars().count();
+            let c0 = if id == first.node { first.offset.min(total) } else { 0 };
+            let c1 = if id == last.node { last.offset.min(total) } else { total };
+            if c0 >= c1 {
+                continue;
+            }
+            let rect = self.tree.abs_rect(id).unwrap_or([0.0; 4]);
+            if let Some(p) = prev {
+                if rect[1] >= p[1] + p[3] - 0.5 {
+                    out.push('\n');
+                }
+            }
+            prev = Some(rect);
+            out.extend(node.text.chars().skip(c0).take(c1 - c0));
+        }
+        out
     }
 
     /// Lay out, paint and read the frame back as RGBA8 without presenting it.
@@ -1030,11 +1175,7 @@ pub fn measure_text(
         count += 1;
     }
     let nowrap = ts.no_wrap();
-    let options = LayoutOptions {
-        italic: ts.italic,
-        white_space: if nowrap { WhiteSpaceMode::NoWrap } else { WhiteSpaceMode::Normal },
-        word_break: WordBreakMode::Normal,
-    };
+    let options = ts.layout_options(true);
     if node.tcache.nat_w.is_nan() {
         let m = core
             .layout_measure(&node.text, &names[..count], ts.size, lh, 1.0e6, ts.weight, options, None)
@@ -1099,6 +1240,36 @@ impl crate::events::Probe for TreeProbe<'_, '_> {
     }
 }
 
+/// Horizontal offset of a laid-out line of width `line` inside a box of width `box_w`, by alignment.
+fn line_offset(ts: &crate::style::TextStyle, box_w: f32, line: f32) -> f32 {
+    let factor = match ts.align {
+        crate::style::TextAlign::Left => 0.0,
+        crate::style::TextAlign::Center => 0.5,
+        crate::style::TextAlign::Right => 1.0,
+    };
+    ((box_w - line) * factor).max(0.0)
+}
+
+/// The wrapped lines of a text node's content at its current width, as the painter draws them.
+fn node_lines(core: &mut Context, tree: &Tree, id: NodeId) -> Option<Vec<vexart_core::LineRecord>> {
+    let node = tree.node(id)?;
+    let rect = tree.abs_rect(id)?;
+    let ts = &node.tstyle;
+    let lh = ts.line_px();
+    let count = ((rect[3] / lh).round() as usize).max(1);
+    let mut names = [""; 8];
+    let mut fam = 0;
+    for f in tree.families[ts.family as usize].split('\0').take(8) {
+        names[fam] = f;
+        fam += 1;
+    }
+    let mut lines = vec![vexart_core::LineRecord::default(); count];
+    let limit = if ts.no_wrap() { 1.0e6 } else { rect[2] };
+    let m = core.layout_measure(&node.text, &names[..fam], ts.size, lh, limit, ts.weight, ts.layout_options(true), Some(&mut lines)).ok()?;
+    lines.truncate((m.line_count as usize).min(count));
+    Some(lines)
+}
+
 /// `(width, height)` of `text` in the node's font: on one line when `wrap` is `None`, else
 /// wrapped at `wrap` pixels.
 fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str, wrap: Option<f32>) -> (f32, f32) {
@@ -1109,11 +1280,7 @@ fn text_extent(core: &mut Context, node: &Node, families: &[String], text: &str,
         names[count] = f;
         count += 1;
     }
-    let options = LayoutOptions {
-        italic: ts.italic,
-        white_space: if wrap.is_some() { WhiteSpaceMode::Normal } else { WhiteSpaceMode::NoWrap },
-        word_break: WordBreakMode::Normal,
-    };
+    let options = ts.layout_options(wrap.is_some());
     core.layout_measure(text, &names[..count], ts.size, ts.line_px(), wrap.unwrap_or(1.0e6), ts.weight, options, None)
         .map_or((0.0, 0.0), |m| (m.total_width.ceil(), m.total_height))
 }

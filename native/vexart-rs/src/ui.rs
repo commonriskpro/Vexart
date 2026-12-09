@@ -482,9 +482,33 @@ impl El {
         self.prop(v, |e, v| e.tstyle.align = v, Change::TextAlign)
     }
 
-    /// Never wrap at the box width.
+    /// Never wrap at the box width (shorthand for `white_space(WhiteSpace::NoWrap)`; `false`
+    /// goes back to wrapping unless another mode was chosen).
     pub fn nowrap(self, v: impl IntoReactive<bool>) -> Self {
-        self.prop(v, |e, v| e.tstyle.nowrap = v, Change::TextNoWrap)
+        use crate::style::WhiteSpace::*;
+        self.prop(
+            v,
+            |e, v| {
+                e.tstyle.white_space = match (v, e.tstyle.white_space) {
+                    (true, _) => NoWrap,
+                    (false, NoWrap) => Normal,
+                    (false, keep) => keep,
+                }
+            },
+            Change::TextNoWrap,
+        )
+    }
+
+    /// Whitespace handling: wrap at spaces (default), never wrap (`NoWrap`, also `PRE`) or wrap
+    /// keeping runs of spaces (`PreWrap`). See [`WhiteSpace`](crate::style::WhiteSpace).
+    pub fn white_space(self, v: impl IntoReactive<crate::style::WhiteSpace>) -> Self {
+        self.prop(v, |e, v| e.tstyle.white_space = v, Change::TextWhiteSpace)
+    }
+
+    /// Where wrapping text may break inside a word: `Normal` (only a too-long word is broken),
+    /// `KeepAll` (never) or `BreakAll` (anywhere). See [`WordBreak`](crate::style::WordBreak).
+    pub fn word_break(self, v: impl IntoReactive<crate::style::WordBreak>) -> Self {
+        self.prop(v, |e, v| e.tstyle.word_break = v, Change::TextWordBreak)
     }
 
     /// Line height in pixels (default `1.2 * size`).
@@ -545,8 +569,12 @@ impl El {
         self
     }
 
-    /// Text the pointer can select: press and drag across it highlights the characters, and
-    /// releasing copies them to the clipboard (OSC 52).
+    /// Makes the text inside this element selectable with the pointer: press and drag highlights
+    /// the characters between the two points, across every text node of the element in tree
+    /// order and across wrapped lines, and releasing copies them to the clipboard (OSC 52). Put
+    /// it on a text node for that text alone, or on a container for everything in it.
+    /// `App::selected_text` returns the selection: text on separate rows is joined with
+    /// newlines, a soft wrap adds nothing.
     pub fn selectable(mut self) -> Self {
         self.ext().selectable = true;
         self

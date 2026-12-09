@@ -236,15 +236,33 @@ impl FocusHandle {
 
 // ---- selection ----
 
-/// A selected range of a text node, in characters.
+/// A position in the text of one node: `offset` characters in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextSelection {
+pub struct TextPoint {
     /// The text node.
     pub node: NodeId,
-    /// First selected character.
-    pub start: usize,
-    /// One past the last selected character.
-    pub end: usize,
+    /// Characters before the point (`0..=` the node's character count).
+    pub offset: usize,
+}
+
+/// A selected range of text between two points, in the DOM's terms: where it was anchored and
+/// where it extends to (`head`, which may come before `anchor` in the document). The points may be
+/// in the same text node or in different ones; the text between them, in every text node the
+/// range crosses, is selected. The app orders the two by document (tree) position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    /// Where the selection was started.
+    pub anchor: TextPoint,
+    /// Where it extends to.
+    pub head: TextPoint,
+}
+
+impl TextSelection {
+    /// `Some((node, first, one_past_last))` when both points are in one node.
+    pub fn within_node(&self) -> Option<(NodeId, usize, usize)> {
+        let (a, b) = (self.anchor, self.head);
+        (a.node == b.node).then(|| (a.node, a.offset.min(b.offset), a.offset.max(b.offset)))
+    }
 }
 
 /// The current selection as a signal (`selectionSignal`).
@@ -252,11 +270,16 @@ pub fn selection() -> ReadSignal<Option<TextSelection>> {
     SELECTION.with(|s| **s)
 }
 
-/// Select characters `start..end` of a text node (`setSelection`). State only: the selection is
-/// not painted (see the parity table), but [`crate::App::selected_text`] returns its text.
+/// Select characters `start..end` of one text node (`setSelection`). The range is painted and
+/// [`crate::App::selected_text`] returns its text; the endpoints may be given in either order.
 pub fn set_selection(node: NodeId, start: usize, end: usize) {
     let (start, end) = (start.min(end), start.max(end));
-    SELECTION.with(|s| s.set(Some(TextSelection { node, start, end })));
+    SELECTION.with(|s| s.set(Some(TextSelection { anchor: TextPoint { node, offset: start }, head: TextPoint { node, offset: end } })));
+}
+
+/// Select from `a` to `b`, which may be in different text nodes (in either order).
+pub fn set_selection_range(a: TextPoint, b: TextPoint) {
+    SELECTION.with(|s| s.set(Some(TextSelection { anchor: a, head: b })));
 }
 
 /// Forget the selection (`clearSelection`).

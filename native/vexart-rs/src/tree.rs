@@ -103,6 +103,10 @@ pub enum Change {
     TextAlign(TextAlign),
     /// Whether text never wraps at the box width.
     TextNoWrap(bool),
+    /// Whitespace handling of a text node.
+    TextWhiteSpace(crate::style::WhiteSpace),
+    /// Word breaking of a text node.
+    TextWordBreak(crate::style::WordBreak),
     /// Line height in pixels (0: derived from the size).
     TextLineHeight(f32),
     /// New content of a text node.
@@ -136,6 +140,8 @@ impl Change {
                 | Change::TextWeight(_)
                 | Change::TextItalic(_)
                 | Change::TextNoWrap(_)
+                | Change::TextWhiteSpace(_)
+                | Change::TextWordBreak(_)
                 | Change::TextEllipsis(_)
                 | Change::TextMaxLines(_)
                 | Change::Border(_)
@@ -402,8 +408,9 @@ pub struct Tree {
     dirty_nodes: Vec<u32>,
     layout_dirty: bool,
     paint_dirty: bool,
-    /// Painted selection: text node index and the highlighted span `[x0, x1]` inside it.
-    pub(crate) sel_hl: Option<(u32, f32, f32)>,
+    /// Painted selection: for each selected text node (by index), the highlighted rectangles
+    /// `[x, y, w, h]` inside it, one per wrapped line. Empty when nothing is selected.
+    pub(crate) sel_hl: std::collections::HashMap<u32, Vec<[f32; 4]>>,
     /// Font family fallback lists (NUL separated); index 0 is `sans-serif`.
     pub(crate) families: Vec<String>,
     /// Scratch stack for subtree removal.
@@ -452,7 +459,7 @@ impl Tree {
             dirty_nodes: Vec::new(),
             layout_dirty: true,
             paint_dirty: true,
-            sel_hl: None,
+            sel_hl: std::collections::HashMap::new(),
             families: vec!["sans-serif".to_owned()],
             stack: Vec::new(),
             round_stack: Vec::new(),
@@ -465,6 +472,29 @@ impl Tree {
             overlay: NONE,
             portals: Vec::new(),
             motion: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The highlight rectangles (relative to the node) painted for the selected part of a text
+    /// node, one per wrapped line; empty when none of it is selected.
+    pub fn selection_rects(&self, id: NodeId) -> &[[f32; 4]] {
+        self.sel_hl.get(&id.idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// The visible text nodes under `root` (itself included), in document order. A hidden
+    /// container hides its subtree.
+    pub(crate) fn text_nodes(&self, root: NodeId, out: &mut Vec<NodeId>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.node(id) else { continue };
+            if n.style.hidden {
+                continue;
+            }
+            if n.kind == Kind::Text && !n.text.is_empty() {
+                out.push(id);
+            }
+            let kids: Vec<NodeId> = self.children(id).collect();
+            stack.extend(kids.into_iter().rev());
         }
     }
 
@@ -996,7 +1026,23 @@ impl Tree {
                 changed
             }
             Change::TextNoWrap(v) => {
-                let changed = replace(&mut node.tstyle.nowrap, v);
+                use crate::style::WhiteSpace::*;
+                let next = match (v, node.tstyle.white_space) {
+                    (true, _) => NoWrap,
+                    (false, NoWrap) => Normal,
+                    (false, keep) => keep,
+                };
+                let changed = replace(&mut node.tstyle.white_space, next);
+                node.tcache = TextCache::EMPTY;
+                changed
+            }
+            Change::TextWhiteSpace(v) => {
+                let changed = replace(&mut node.tstyle.white_space, v);
+                node.tcache = TextCache::EMPTY;
+                changed
+            }
+            Change::TextWordBreak(v) => {
+                let changed = replace(&mut node.tstyle.word_break, v);
                 node.tcache = TextCache::EMPTY;
                 changed
             }
