@@ -354,7 +354,7 @@ pub(crate) fn ensure_emergency_cleanup_registered() {
 
         // `panic = "abort"` ends the process without unwinding and without running `atexit`,
         // so the hook is the last chance to unlink what the process owns. Where panics unwind
-        // (tests, and any embedder that opts out of abort) a panic is not the end: contexts
+        // (tests, and the workspace's profiles) a panic is not the end: contexts
         // drop their segments as the stack unwinds, a caught panic must not unlink segments
         // that other contexts still have in flight, and `atexit` covers the actual exit.
         #[cfg(panic = "abort")]

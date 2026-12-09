@@ -47,7 +47,7 @@ Of a 1.65 ms producer frame about 0.12 ms is frontend work; readback and Kitty e
 - `AGENTS.md` and `README.md` describe a Rust-only project. Conventional Commits stay, with scopes `(rs)` for `native/vexart-rs`, `(engine)` for `native/vexart-core`, and `(repo)`, `docs`, `ci` for the rest. Releases are not automated.
 - `.github/workflows/ci.yml` runs `cargo test --workspace` and `cargo clippy` on macOS and Linux; GitHub Actions is disabled for the repo, so nothing runs yet.
 - The packed wire format of `vexart-core` (`wire::KINDS`, `wire/wire-layout.json`, `wire/golden-vectors.json`, `CommandBuffer::decode` and `encode_wire`, `decode_text_batch`) is still part of the engine: the typed `CommandBuffer` encodes to it internally. It was kept because removing it is a design decision, not a mechanical cleanup; its JSON descriptions were also read by TypeScript tests that no longer exist.
-- `[profile.release] panic = "abort"` was set so that panics could not unwind across the C ABI; the reason is gone. It is unchanged here and is an open question.
+- `[profile.release] panic = "abort"` was set so that panics could not unwind across the C ABI; the reason is gone. Resolved by the owner on 2026-12-09: the release profile now uses `panic = "unwind"`, accepting +16-19 % binary size for panic containment (see the comment in the root `Cargo.toml`).
 
 ## Open follow-ups
 
@@ -55,4 +55,4 @@ Of a 1.65 ms producer frame about 0.12 ms is frontend work; readback and Kitty e
 - Rust examples and user documentation (the existing README files describe what is there; new material is to be written later).
 - Enabling CI (the workflow exists, Actions is disabled).
 - The real-terminal matrix of DEC-016 exit criterion 1: only Ghostty 1.4.0 on macOS has been validated; Kitty and WezTerm are untested.
-- Whether to keep the wire format, move the crates out of `native/`, keep `panic = "abort"`, and delete the dated TypeScript-era audits left in `docs/`.
+- Whether to keep the wire format, move the crates out of `native/`, keep `panic = "abort"` (resolved: unwind, see above), and delete the dated TypeScript-era audits left in `docs/`.

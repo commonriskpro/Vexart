@@ -154,7 +154,31 @@ fn test_panic_restores_the_terminal() {
     let mut pty = Pty::spawn(&["--panic-after", "400"]);
     let status = pty.finish(60);
     assert!(!status.success(), "a panic must not exit with success");
+    // The release profile unwinds: an uncontained panic exits with the panic status, not SIGABRT.
+    assert_eq!(status.code(), Some(101), "exit status {status:?} (signal {:?})", status.signal());
     assert!(contains(&pty.out, ENTER));
+    assert_restored(&pty);
+}
+
+/// A panic inside an `error_boundary` is contained in the release binary too (the profile
+/// unwinds): reported, the app keeps running, and the terminal is not restored by the panic hook.
+/// Then a normal quit restores it once.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn test_a_contained_panic_keeps_the_app_running_and_leaves_the_terminal_alone() {
+    let mut pty = Pty::spawn(&["--contained-panic-after", "300"]);
+    pty.wait_for(ENTER, 30);
+    pty.wait_for(b"CONTAINED-PANIC deliberate panic inside a boundary (panicked: true)", 30);
+    // The app is still running and still on the alternate screen: nothing was restored.
+    let deadline = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < deadline {
+        pty.pump();
+    }
+    assert!(pty.child.try_wait().expect("try_wait").is_none(), "the app survived the panic");
+    assert!(!contains(&pty.out, b"\x1b[?1049l"), "the panic hook must not restore the terminal for a contained panic");
+    unsafe { libc::write(pty.master, b"\x03".as_ptr() as *const _, 1) };
+    let status = pty.finish(30);
+    assert!(status.success(), "exit status {status:?}");
     assert_restored(&pty);
 }
 

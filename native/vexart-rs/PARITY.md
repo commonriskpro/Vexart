@@ -188,7 +188,7 @@ API is one call, not a tree of JSX parts.
 | unregisterFont | `fonts::unregister_font` | done |
 | createParticleSystem | `particles::ParticleSystem` (seeded, so runs are reproducible) | done |
 | ExtmarkManager | `extmarks::ExtmarkManager` | done |
-| ErrorBoundary | `error::error_boundary` (`Result`-returning builder, fallback with retry; failures of handlers, effects, timers, tasks and updates reach the nearest boundary) | done: panics are contained only where the profile unwinds (the workspace release profile has `panic = "abort"`; see `error::CAN_CONTAIN_PANICS`) |
+| ErrorBoundary | `error::error_boundary` (`Result`-returning builder, fallback with retry; failures of handlers, effects, timers, tasks and updates reach the nearest boundary) | done: panics are contained wherever the profile unwinds, which includes the workspace release profile (`panic = "unwind"` since 2026-12-09; an app that opts into `abort` loses panic containment, see `error::CAN_CONTAIN_PANICS`) |
 | For | `each` | done |
 | Index | `each` (keyed by index) | done |
 | Match | `show` / Rust `match` | n/a |

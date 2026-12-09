@@ -1,5 +1,7 @@
 //! Error containment: a failing subtree is replaced by a fallback and the app keeps running.
-//! Panic cases need unwinding (`CAN_CONTAIN_PANICS`); `Result` cases run in every profile.
+//! Panic cases need unwinding (`CAN_CONTAIN_PANICS`); `Result` cases run in every profile. The test
+//! profile always unwinds, and the workspace's release profile does too, so none of them is skipped
+//! here (`test_panics_can_be_contained_in_this_build` fails loudly if that ever changes).
 
 mod common;
 
@@ -67,6 +69,11 @@ fn test_retry_rebuilds_the_subtree_from_scratch() {
     assert!(find_text(&a, "recovered").is_some(), "the second build succeeded");
     assert!(find_text(&a, "FAILED: first attempt fails").is_none(), "the fallback is gone");
     assert_eq!(attempts.get(), 2);
+}
+
+#[test]
+fn test_panics_can_be_contained_in_this_build() {
+    assert!(CAN_CONTAIN_PANICS, "the panic tests below would silently return early");
 }
 
 #[test]

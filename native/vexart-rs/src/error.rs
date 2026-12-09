@@ -13,14 +13,17 @@
 //!    involves no unwinding, so it is what library and application code should use for expected
 //!    failures (bad input, a missing resource, a parse error). [`ErrorHandle::fail`] reports a
 //!    failure from a later callback in the same way (a handler or timer that returned an `Err`).
-//! 2. **Panics (only where unwinding is enabled).** Rust has no exceptions: a panic is contained
-//!    by `catch_unwind`, which only works when the program is built with `panic = "unwind"`
-//!    (the default). **The workspace this crate lives in sets `panic = "abort"` for `--release`**
-//!    (set for the `libvexart` C ABI, removed in DEC-017, whose callers cannot survive unwinding; the reason is gone and the setting is unchanged), and under `abort` a panic ends the process before any
-//!    catch can run. [`CAN_CONTAIN_PANICS`] reports which one you got; an application that
-//!    depends on `vexart-rs` from its own workspace chooses its own profile and gets unwinding
-//!    unless it opts into `abort`. With `abort` the boundary still handles every `Result`
-//!    failure; only the panic safety net is absent.
+//! 2. **Panics (where unwinding is enabled, which is the default and the workspace's release
+//!    profile).** Rust has no exceptions: a panic is contained by `catch_unwind`, which only works
+//!    when the program is built with `panic = "unwind"`. The workspace sets `unwind` for
+//!    `--release` too (an owner decision of 2026-12-09: containment over the +16-19 % binary size),
+//!    so a panic in a boundary's handler, effect, timer, task completion or builder shows the
+//!    fallback in a shipped build as well. An application that builds with `panic = "abort"` gets
+//!    a smaller binary and no panic containment: a panic then ends the process before any catch
+//!    can run. [`CAN_CONTAIN_PANICS`] reports which one you got; with `abort` the boundary still
+//!    handles every `Result` failure, only the panic safety net is absent. A panic that no
+//!    boundary contains is not swallowed: the terminal is restored and the process exits (status
+//!    101).
 //!
 //! # What is guarded
 //!
@@ -50,8 +53,8 @@ use std::rc::Rc;
 use sycamore_reactive::{on_cleanup, provide_context, try_use_context};
 
 /// Whether a panic inside a boundary can be contained: `false` when the program is built with
-/// `panic = "abort"` (the workspace's `--release` profile), where only `Result` failures reach
-/// the fallback.
+/// `panic = "abort"` (not the workspace's profiles: they unwind), where only `Result` failures
+/// reach the fallback.
 pub const CAN_CONTAIN_PANICS: bool = cfg!(panic = "unwind");
 
 /// Where a contained failure came from.
