@@ -13,7 +13,7 @@ use vexart_rs::overlay;
 use vexart_rs::reactive::{create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::styled::*;
-use vexart_rs::{boxed, text, App, NodeId};
+use vexart_rs::{boxed, text, App};
 
 type Slot<T> = Rc<Cell<Option<Signal<T>>>>;
 
