@@ -115,3 +115,7 @@ required-features = ["styled"]
 name = "example_counter"
 path = "tests/example_counter.rs"
 required-features = ["styled", "framework"]
+
+[[test]]
+name = "robustness"
+path = "tests/robustness.rs"

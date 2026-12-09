@@ -997,7 +997,10 @@ impl Tree {
                         }
                         match ctx {
                             Some(idx) if nodes[*idx as usize].kind == Kind::Text => {
-                                measure(&mut nodes[*idx as usize], families, known, avail)
+                                // The engine asserts on non-finite sizes: a measure of a NaN text size
+                                // or a NaN wrap width must come out as an empty box.
+                                let m = measure(&mut nodes[*idx as usize], families, known, avail);
+                                taffy::Size { width: nz(m.width), height: nz(m.height) }
                             }
                             Some(idx) if nodes[*idx as usize].kind == Kind::Image => image_size(&nodes[*idx as usize], known),
                             _ => taffy::Size::ZERO,
@@ -1511,10 +1514,20 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
     true
 }
 
+/// A length the layout engine accepts: finite and not negative (taffy asserts on both).
+fn nz(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// A finite offset or margin (negative allowed).
+fn fin(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn dim(d: Dim) -> taffy::Dimension {
     match d {
         Dim::Auto => taffy::Dimension::auto(),
-        Dim::Px(v) => taffy::Dimension::length(v),
+        Dim::Px(v) => taffy::Dimension::length(nz(v)),
         Dim::Pct(v) => taffy::Dimension::percent(v / 100.0),
     }
 }
@@ -1541,15 +1554,15 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
     let bw = s.border_widths();
     // An explicit pixel size of a clipping box is rigid: it has no automatic minimum otherwise.
     let rigid = |d: Dim| match d {
-        Dim::Px(v) if clips => Lpa::length(v),
+        Dim::Px(v) if clips => Lpa::length(nz(v)),
         _ => Lpa::auto(),
     };
     let min_of = |explicit: Option<f32>, d: Dim| match explicit {
-        Some(v) => Lpa::length(v),
+        Some(v) => Lpa::length(nz(v)),
         None => rigid(d),
     };
     let max_of = |explicit: Option<f32>| match explicit {
-        Some(v) => Lpa::length(v),
+        Some(v) => Lpa::length(nz(v)),
         None => Lpa::auto(),
     };
     let grid = ext.and_then(|e| e.grid.as_ref());
@@ -1564,8 +1577,8 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         position: if s.abs.is_some() { taffy::Position::Absolute } else { taffy::Position::Relative },
         inset: match s.abs {
             Some([x, y]) => taffy::Rect {
-                left: Lpa::length(x),
-                top: Lpa::length(y),
+                left: Lpa::length(fin(x)),
+                top: Lpa::length(fin(y)),
                 right: Lpa::auto(),
                 bottom: Lpa::auto(),
             },
@@ -1580,24 +1593,24 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         min_size: taffy::Size { width: min_of(s.min[0], s.width), height: min_of(s.min[1], s.height) },
         max_size: taffy::Size { width: max_of(s.max[0]), height: max_of(s.max[1]) },
         padding: taffy::Rect {
-            top: Lp::length(s.padding[0]),
-            right: Lp::length(s.padding[1]),
-            bottom: Lp::length(s.padding[2]),
-            left: Lp::length(s.padding[3]),
+            top: Lp::length(nz(s.padding[0])),
+            right: Lp::length(nz(s.padding[1])),
+            bottom: Lp::length(nz(s.padding[2])),
+            left: Lp::length(nz(s.padding[3])),
         },
         border: taffy::Rect {
-            top: Lp::length(bw[0]),
-            right: Lp::length(bw[1]),
-            bottom: Lp::length(bw[2]),
-            left: Lp::length(bw[3]),
+            top: Lp::length(nz(bw[0])),
+            right: Lp::length(nz(bw[1])),
+            bottom: Lp::length(nz(bw[2])),
+            left: Lp::length(nz(bw[3])),
         },
         margin: taffy::Rect {
-            top: Lpa::length(s.margin[0]),
-            right: Lpa::length(s.margin[1]),
-            bottom: Lpa::length(s.margin[2]),
-            left: Lpa::length(s.margin[3]),
+            top: Lpa::length(fin(s.margin[0])),
+            right: Lpa::length(fin(s.margin[1])),
+            bottom: Lpa::length(fin(s.margin[2])),
+            left: Lpa::length(fin(s.margin[3])),
         },
-        gap: taffy::Size { width: Lp::length(s.gap), height: Lp::length(s.gap) },
+        gap: taffy::Size { width: Lp::length(nz(s.gap)), height: Lp::length(nz(s.gap)) },
         flex_grow: s.grow,
         // A clipping box may be squeezed by its parent (its content scrolls instead); with a
         // grow factor it starts from zero like CSS `flex: 1`.
@@ -1644,7 +1657,7 @@ pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
         };
         style.grid_template_areas = grid::areas(&g.areas);
         if let Some([cx, ry]) = g.gaps {
-            style.gap = taffy::Size { width: Lp::length(cx), height: Lp::length(ry) };
+            style.gap = taffy::Size { width: Lp::length(nz(cx)), height: Lp::length(nz(ry)) };
         }
         style.justify_items = items(g.justify_items.unwrap_or(Align::Stretch));
         style.justify_content = g.justify_content.map_or(taffy::AlignContent::NORMAL, content);
