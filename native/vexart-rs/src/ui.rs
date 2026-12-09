@@ -3,6 +3,7 @@
 //! and creates the effects of its reactive props.
 
 use crate::events::{Class, Event, Handlers};
+use crate::grid::{Flow, GridContainer, Line, Track};
 use crate::media::{Fit, ImageData, PixelBuf, Pixmap};
 use crate::portal::{Alignment, Anchor, Placement, PortalSpec};
 use crate::reactive::{bind, create_effect, push_change, IntoReactive, Reactive};
@@ -572,6 +573,93 @@ impl El {
         )
     }
 
+    fn grid_mut(&mut self) -> &mut GridContainer {
+        self.ext().grid.get_or_insert_with(GridContainer::default)
+    }
+
+    /// Lay the children out as a CSS grid with these column tracks.
+    pub fn grid_columns(mut self, tracks: Vec<Track>) -> Self {
+        self.grid_mut().columns = tracks;
+        self
+    }
+
+    pub fn grid_rows(mut self, tracks: Vec<Track>) -> Self {
+        self.grid_mut().rows = tracks;
+        self
+    }
+
+    /// Size of the implicit columns/rows (cycled).
+    pub fn grid_auto(mut self, columns: Vec<Track>, rows: Vec<Track>) -> Self {
+        let g = self.grid_mut();
+        g.auto_columns = columns;
+        g.auto_rows = rows;
+        self
+    }
+
+    pub fn grid_flow(mut self, flow: Flow) -> Self {
+        self.grid_mut().flow = flow;
+        self
+    }
+
+    /// Column gap and row gap.
+    pub fn grid_gap(mut self, column: f32, row: f32) -> Self {
+        self.grid_mut().gaps = Some([column, row]);
+        self
+    }
+
+    /// Named template areas, one string per row (`"head head"`, `"nav main"`, `.` is empty).
+    pub fn grid_areas(mut self, rows: &[&str]) -> Self {
+        self.grid_mut().areas = rows.iter().map(|r| (*r).to_owned()).collect();
+        self
+    }
+
+    /// Horizontal alignment of items in their cells.
+    pub fn grid_justify_items(mut self, v: Align) -> Self {
+        self.grid_mut().justify_items = Some(v);
+        self
+    }
+
+    pub fn grid_justify_content(mut self, v: Justify) -> Self {
+        self.grid_mut().justify_content = Some(v);
+        self
+    }
+
+    pub fn grid_align_content(mut self, v: Justify) -> Self {
+        self.grid_mut().align_content = Some(v);
+        self
+    }
+
+    /// Item: column `start..end` lines (1-based), either may be `Line::Span(n)` or `Line::Auto`.
+    pub fn grid_col(mut self, start: Line, end: Line) -> Self {
+        self.style.grid_item.col = [start, end];
+        self
+    }
+
+    pub fn grid_row(mut self, start: Line, end: Line) -> Self {
+        self.style.grid_item.row = [start, end];
+        self
+    }
+
+    /// Span `n` columns from the auto-placed position.
+    pub fn col_span(self, n: u16) -> Self {
+        self.grid_col(Line::Auto, Line::Span(n))
+    }
+
+    pub fn row_span(self, n: u16) -> Self {
+        self.grid_row(Line::Auto, Line::Span(n))
+    }
+
+    /// Occupy the template area `name`.
+    pub fn grid_area(mut self, name: &str) -> Self {
+        self.ext().grid_area = Some(name.to_owned());
+        self
+    }
+
+    pub fn justify_self(mut self, v: Align) -> Self {
+        self.style.grid_item.justify_self = Some(v);
+        self
+    }
+
     /// Run `f` with the node's id when it is created (a ref: keep the id to reveal or measure it).
     pub fn on_mount(mut self, f: impl FnOnce(NodeId) + 'static) -> Self {
         self.binds.push(Box::new(f));
@@ -625,8 +713,12 @@ impl Tree {
             (None, None) => self.create_box(el.style),
         };
         if let Some(ext) = el.ext {
+            let grid = ext.grid.is_some() || ext.grid_area.is_some();
             if let Some(node) = self.node_mut(id) {
                 node.ext = Some(ext);
+            }
+            if grid {
+                self.refresh_layout_style(id);
             }
         }
         for child in el.children {

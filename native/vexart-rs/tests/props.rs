@@ -133,3 +133,59 @@ fn test_opacity_scales_alpha_of_the_whole_subtree() {
     assert_eq!(alphas.len(), 2);
     assert!(alphas.iter().all(|&v| (v - 0.5).abs() < 0.01), "{alphas:?}");
 }
+
+mod grid {
+    use super::*;
+    use vexart_rs::grid::{fr, track_auto, track_px, Line};
+
+    fn rect(a: &vexart_rs::App, n: vexart_rs::NodeId) -> [f32; 4] {
+        a.tree().rect(n).unwrap()
+    }
+
+    #[test]
+    fn test_grid_tracks_gap_span_and_flow() {
+        let mut a = common::app(300, 200, || {
+            boxed()
+                .width(px(300.0))
+                .height(px(200.0))
+                .grid_columns(vec![track_px(100.0), fr(1.0), fr(2.0)])
+                .grid_rows(vec![track_px(50.0), track_auto()])
+                .grid_gap(10.0, 5.0)
+                .children((
+                    boxed(),
+                    boxed(),
+                    boxed(),
+                    boxed().col_span(2).height(px(30.0)).align_self(Align::Start),
+                ))
+        });
+        a.update();
+        let kids: Vec<_> = a.tree().children(common::scene_root(&a)).collect();
+        // columns: 100 | (300-100-20)/3=60 | 120, gaps 10
+        assert_eq!(rect(&a, kids[0]), [0.0, 0.0, 100.0, 50.0]);
+        assert_eq!(rect(&a, kids[1]), [110.0, 0.0, 60.0, 50.0]);
+        assert_eq!(rect(&a, kids[2]), [180.0, 0.0, 120.0, 50.0]);
+        assert_eq!([rect(&a, kids[3])[0], rect(&a, kids[3])[1], rect(&a, kids[3])[2]], [0.0, 55.0, 170.0]);
+    }
+
+    #[test]
+    fn test_grid_named_areas_and_explicit_lines() {
+        let mut a = common::app(200, 100, || {
+            boxed()
+                .width(px(200.0))
+                .height(px(100.0))
+                .grid_columns(vec![track_px(50.0), fr(1.0)])
+                .grid_rows(vec![track_px(20.0), fr(1.0)])
+                .grid_areas(&["head head", "nav main"])
+                .children((
+                    boxed().grid_area("main"),
+                    boxed().grid_area("head"),
+                    boxed().grid_col(Line::At(1), Line::At(2)).grid_row(Line::At(2), Line::At(3)),
+                ))
+        });
+        a.update();
+        let kids: Vec<_> = a.tree().children(common::scene_root(&a)).collect();
+        assert_eq!(rect(&a, kids[0]), [50.0, 20.0, 150.0, 80.0], "main");
+        assert_eq!(rect(&a, kids[1]), [0.0, 0.0, 200.0, 20.0], "head spans both columns");
+        assert_eq!(rect(&a, kids[2]), [0.0, 20.0, 50.0, 80.0], "nav by lines");
+    }
+}

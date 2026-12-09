@@ -191,6 +191,8 @@ pub struct Style {
     pub z: i32,
     /// Hit-testing passes through the box to what is behind it (its own box only).
     pub passthrough: bool,
+    /// Placement in a grid parent (ignored elsewhere).
+    pub grid_item: crate::grid::GridItem,
     // paint
     pub bg: Color,
     /// top-left, top-right, bottom-right, bottom-left.
@@ -236,6 +238,7 @@ impl Default for Style {
             abs: None,
             z: 0,
             passthrough: false,
+            grid_item: crate::grid::GridItem::default(),
             bg: Color::TRANSPARENT,
             radius: [0.0; 4],
             border: Border::default(),

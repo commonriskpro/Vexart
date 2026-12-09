@@ -171,6 +171,10 @@ pub struct Ext {
     pub image: Option<ImageData>,
     /// On a portal's placeholder: the content mounted in the overlay.
     pub portal: Option<NodeId>,
+    /// Grid container data (this node lays its children out as a CSS grid).
+    pub grid: Option<crate::grid::GridContainer>,
+    /// Name of the template area this node occupies in a grid parent.
+    pub grid_area: Option<String>,
 }
 
 pub struct Node {
@@ -356,7 +360,7 @@ impl Tree {
     }
 
     fn alloc(&mut self, kind: Kind, style: Style, tstyle: TextStyle, text: String) -> NodeId {
-        let ttyle = if kind == Kind::Text { text_to_taffy(&style) } else { to_taffy(&style) };
+        let ttyle = if kind == Kind::Text { text_to_taffy(&style) } else { to_taffy(&style, None) };
         let idx = match self.free.pop() {
             Some(idx) => idx,
             None => {
@@ -877,7 +881,7 @@ impl Tree {
             let node = &self.nodes[idx as usize];
             let taffy = node.taffy;
             if node.kind != Kind::Text {
-                let style = to_taffy(&node.style);
+                let style = to_taffy(&node.style, node.ext.as_deref());
                 self.taffy.set_style(taffy, style).expect("taffy set_style");
             } else if is_box_change {
                 let style = text_to_taffy(&node.style);
@@ -891,6 +895,15 @@ impl Tree {
             self.mark(idx, DIRTY_PAINT);
         }
         true
+    }
+
+    /// Re-derive the layout style of `id` after its extension data (grid) was set.
+    pub(crate) fn refresh_layout_style(&mut self, id: NodeId) {
+        let node = &self.nodes[id.idx as usize];
+        let style = to_taffy(&node.style, node.ext.as_deref());
+        let taffy = node.taffy;
+        self.taffy.set_style(taffy, style).expect("taffy set_style");
+        self.mark(id.idx, DIRTY_LAYOUT | DIRTY_PAINT);
     }
 
     pub fn needs_layout(&self) -> bool {
@@ -1417,10 +1430,10 @@ fn dim(d: Dim) -> taffy::Dimension {
 
 /// Text leaves shrink (and so wrap) when their row is too narrow, down to their longest word.
 pub(crate) fn text_to_taffy(s: &Style) -> taffy::Style {
-    taffy::Style { flex_shrink: s.shrink.unwrap_or(1.0), ..to_taffy(s) }
+    taffy::Style { flex_shrink: s.shrink.unwrap_or(1.0), ..to_taffy(s, None) }
 }
 
-pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
+pub(crate) fn to_taffy(s: &Style, ext: Option<&Ext>) -> taffy::Style {
     use taffy::{AlignItems, FlexDirection, JustifyContent, LengthPercentage as Lp, LengthPercentageAuto as Lpa};
     let ov = |o: Overflow| match o {
         Overflow::Visible => taffy::Overflow::Visible,
@@ -1448,8 +1461,15 @@ pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
         Some(v) => Lpa::length(v),
         None => Lpa::auto(),
     };
-    taffy::Style {
-        display: if s.hidden { taffy::Display::None } else { taffy::Display::Flex },
+    let grid = ext.and_then(|e| e.grid.as_ref());
+    let mut style = taffy::Style {
+        display: if s.hidden {
+            taffy::Display::None
+        } else if grid.is_some() {
+            taffy::Display::Grid
+        } else {
+            taffy::Display::Flex
+        },
         position: if s.abs.is_some() { taffy::Position::Absolute } else { taffy::Position::Relative },
         inset: match s.abs {
             Some([x, y]) => taffy::Rect {
@@ -1503,5 +1523,57 @@ pub(crate) fn to_taffy(s: &Style) -> taffy::Style {
             Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
         },
         ..taffy::Style::default()
+    };
+    if let Some(g) = grid {
+        use crate::grid;
+        let content = |j: Justify| match j {
+            Justify::Start => taffy::JustifyContent::START,
+            Justify::Center => taffy::JustifyContent::CENTER,
+            Justify::End => taffy::JustifyContent::END,
+            Justify::SpaceBetween => taffy::JustifyContent::SPACE_BETWEEN,
+            Justify::SpaceAround => taffy::JustifyContent::SPACE_AROUND,
+            Justify::SpaceEvenly => taffy::JustifyContent::SPACE_EVENLY,
+        };
+        let items = |a: Align| match a {
+            Align::Stretch => AlignItems::STRETCH,
+            Align::Start => AlignItems::START,
+            Align::Center => AlignItems::CENTER,
+            Align::End => AlignItems::END,
+        };
+        style.grid_template_columns = grid::template(&g.columns);
+        style.grid_template_rows = grid::template(&g.rows);
+        style.grid_auto_columns = grid::auto_tracks(&g.auto_columns);
+        style.grid_auto_rows = grid::auto_tracks(&g.auto_rows);
+        style.grid_auto_flow = match g.flow {
+            grid::Flow::Row => taffy::GridAutoFlow::Row,
+            grid::Flow::Column => taffy::GridAutoFlow::Column,
+            grid::Flow::RowDense => taffy::GridAutoFlow::RowDense,
+            grid::Flow::ColumnDense => taffy::GridAutoFlow::ColumnDense,
+        };
+        style.grid_template_areas = grid::areas(&g.areas);
+        if let Some([cx, ry]) = g.gaps {
+            style.gap = taffy::Size { width: Lp::length(cx), height: Lp::length(ry) };
+        }
+        style.justify_items = items(g.justify_items.unwrap_or(Align::Stretch));
+        style.justify_content = g.justify_content.map_or(taffy::AlignContent::NORMAL, content);
+        style.align_content = g.align_content.map_or(taffy::AlignContent::NORMAL, content);
+        style.align_items = items(s.align);
     }
+    let item = &s.grid_item;
+    if !item.is_default() {
+        style.grid_row = crate::grid::placement(item.row);
+        style.grid_column = crate::grid::placement(item.col);
+        style.justify_self = item.justify_self.map(|a| match a {
+            Align::Stretch => taffy::AlignSelf::STRETCH,
+            Align::Start => taffy::AlignSelf::START,
+            Align::Center => taffy::AlignSelf::CENTER,
+            Align::End => taffy::AlignSelf::END,
+        });
+    }
+    if let Some(area) = ext.and_then(|e| e.grid_area.as_deref()) {
+        let [row, col] = crate::grid::area_placement(area);
+        style.grid_row = row;
+        style.grid_column = col;
+    }
+    style
 }
