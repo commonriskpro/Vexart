@@ -183,10 +183,13 @@ pub struct ContextConfig {
     pub transport: TransportMode,
     pub output: Output,
     pub gpu: Gpu,
-    /// EXPERIMENTAL dirty-region emission (see `PartialEmit`). `None` (the default) keeps
-    /// today's full-frame emission byte for byte. An embedder that wants the mode sets
-    /// `Some(PartialEmit::default())`, or starts from `ContextConfig::from_env()` to honour
-    /// the `VEXART_PARTIAL_EMIT` environment variable the way the C shim does.
+    /// Dirty-region emission (see `PartialEmit`). `None` is whole frames, byte for byte; it is
+    /// what `ContextConfig::default()` gives, deliberately: an embedder that writes to a
+    /// `Writer`/`Discard` sink or runs headless has no terminal to answer the capability probe
+    /// and must not receive probe bytes it never asked for. An application that talks to a
+    /// real terminal starts from `ContextConfig::from_env()`, which turns the mode on (behind
+    /// the probe) unless `VEXART_PARTIAL_EMIT` opts out, the way the C shim does, or sets
+    /// `Some(PartialEmit::default())` itself.
     pub partial_emit: Option<PartialEmit>,
 }
 
@@ -205,10 +208,11 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
-    /// The default configuration plus the environment's opt-ins: `VEXART_PARTIAL_EMIT` (see
-    /// `PartialEmit::from_env`). What the C ABI shim builds its contexts from, so the
-    /// TypeScript engine's `VEXART_PARTIAL_EMIT=1` keeps working; a Rust embedder calls it
-    /// explicitly, or sets the fields itself.
+    /// The default configuration plus what the environment says about partial emission:
+    /// ON (behind the capability probe) unless `VEXART_PARTIAL_EMIT=0|false|off`, `force`
+    /// without the probe (see `PartialEmit::from_env`). What the C ABI shim builds its
+    /// contexts from; a Rust embedder that presents to a real terminal calls it explicitly,
+    /// or sets the fields itself.
     pub fn from_env() -> Self {
         Self { partial_emit: PartialEmit::from_env(), ..Self::default() }
     }

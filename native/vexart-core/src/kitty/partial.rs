@@ -2,10 +2,13 @@
 // Partial (dirty-region) emission: configuration, the capability probe, the terminal reply
 // scanner and the state machine that decides whether a frame may be sent as patches.
 //
-// EXPERIMENTAL and opt-in. Nothing here runs unless a context was configured with a
-// `PartialEmit` (`ContextConfig::partial_emit`, `Context::set_partial_emit`, or the
-// `VEXART_PARTIAL_EMIT` environment variable through `PartialEmit::from_env`). The default
-// presentation is byte-for-byte what it always was.
+// On by default for an application that reads its configuration from the environment
+// (`ContextConfig::from_env`, which the C shim uses, and `AppConfig::from_env`), and off for a
+// context built from `ContextConfig::default()`: nothing here runs unless a context was
+// configured with a `PartialEmit` (`ContextConfig::partial_emit`, `Context::set_partial_emit`,
+// or the `VEXART_PARTIAL_EMIT` environment variable through `PartialEmit::from_env`). With the
+// mode off the presentation is byte-for-byte the whole-frame path. With it on, the capability
+// probe still gates every patch (see "Failure handling" below).
 //
 // Wire design (Kitty graphics protocol, "Animation" section):
 //
@@ -54,17 +57,21 @@ impl Default for PartialEmit {
 }
 
 impl PartialEmit {
-    /// The mode requested by `VEXART_PARTIAL_EMIT`: `1`/`true`/`on` enables it with the
-    /// probe, `force` enables it without; anything else (or unset) leaves it off.
+    /// The mode `VEXART_PARTIAL_EMIT` selects. It is ON by default, behind the capability
+    /// probe: unset, empty, `1`, `true`, `on` (and any value this function does not know)
+    /// give `Some(PartialEmit::default())`; `0`, `false` or `off` opt out (`None`); `force`
+    /// skips the probe (only where frame edits are known to work). Case and surrounding
+    /// whitespace do not matter. The TypeScript shim (`partialEmitRequested`) applies the
+    /// same rule.
     pub fn from_env() -> Option<Self> {
         Self::from_value(std::env::var("VEXART_PARTIAL_EMIT").ok().as_deref())
     }
 
     pub(crate) fn from_value(value: Option<&str>) -> Option<Self> {
-        match value?.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" => Some(Self::default()),
-            "force" => Some(Self { probe: false, ..Self::default() }),
-            _ => None,
+        match value.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "false" | "off") => None,
+            Some("force") => Some(Self { probe: false, ..Self::default() }),
+            _ => Some(Self::default()),
         }
     }
 }
@@ -298,12 +305,16 @@ mod tests {
 
     #[test]
     fn test_env_values_select_the_mode() {
-        assert_eq!(PartialEmit::from_value(None), None);
-        assert_eq!(PartialEmit::from_value(Some("0")), None);
-        assert_eq!(PartialEmit::from_value(Some("")), None);
-        assert_eq!(PartialEmit::from_value(Some("1")), Some(PartialEmit::default()));
-        assert_eq!(PartialEmit::from_value(Some("ON")), Some(PartialEmit::default()));
+        // On by default, with the probe: unset, empty, explicit on, and anything unknown.
+        for on in [None, Some(""), Some("  "), Some("1"), Some("true"), Some("ON"), Some("yes"), Some("garbage")] {
+            assert_eq!(PartialEmit::from_value(on), Some(PartialEmit::default()), "{on:?}");
+        }
+        // The opt-out is explicit.
+        for off in ["0", "false", "off", "OFF", " False "] {
+            assert_eq!(PartialEmit::from_value(Some(off)), None, "{off:?}");
+        }
         assert!(!PartialEmit::from_value(Some("force")).unwrap().probe);
+        assert!(!PartialEmit::from_value(Some(" FORCE ")).unwrap().probe);
     }
 
     #[test]

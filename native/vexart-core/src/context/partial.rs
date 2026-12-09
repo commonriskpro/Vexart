@@ -1,7 +1,8 @@
 // native/vexart-core/src/context/partial.rs
 // Partial (dirty-region) emission API of a `Context`: configuration, the retained-target
 // recomposition that feeds it damage, and the terminal-input hook that completes its
-// capability probe and detects rejection. EXPERIMENTAL and opt-in; see `kitty::partial`
+// capability probe and detects rejection. On by default for a context built from
+// `ContextConfig::from_env` (behind the probe); see `kitty::partial`
 // for the protocol design and `docs/packages/native-wgpu-boundary.md` for how a frontend
 // uses it.
 
@@ -80,6 +81,54 @@ impl Context {
         self.repair_after_rejection();
     }
 
+    /// What presenting `target` after a frame whose damage is `damage` would cost: whether the
+    /// next emission can be a patch at all, answered before anything is drawn.
+    ///
+    /// * `Recomposed::Damaged`: the mode is armed (the terminal confirmed frame edits and has
+    ///   not rejected one), the target is retained and `damage` merges, under the policy, into
+    ///   at most `max_rects` rectangles that cover no more than `max_area_percent` of it. This
+    ///   is exactly the `plan_damage` rule `recompose` and the emitter apply, so the 50 % rule
+    ///   has one definition.
+    /// * `Recomposed::Unchanged`: nothing of `damage` is inside the target.
+    /// * `Recomposed::Full`: anything else. A frontend that gets this does not need a retained
+    ///   scene to recompose from: it may paint the frame straight onto `target` (see
+    ///   [`Context::mark_composed`]) and pay no more than whole-frame mode does.
+    ///
+    /// Unlike `recompose`, a mode that is on but not armed (probe unanswered) answers `Full`:
+    /// the emitter would send the frame whole anyway, so the cost of keeping a scene to
+    /// recompose from buys nothing yet.
+    pub fn plan_recompose(&self, target: TargetId, damage: &[PixelRect]) -> Recomposed {
+        let Some(paint) = self.paint.as_ref() else { return Recomposed::Full };
+        let Some(record) = paint.targets.get(target.0) else { return Recomposed::Full };
+        if !self.transport.partial.armed() || !record.ledger.is_retained() {
+            return Recomposed::Full;
+        }
+        match plan_damage(damage, record.width, record.height, self.transport.damage_policy()) {
+            DamagePlan::Nothing => Recomposed::Unchanged,
+            DamagePlan::Rects(_) => Recomposed::Damaged,
+            DamagePlan::Full => Recomposed::Full,
+        }
+    }
+
+    /// The caller painted the whole of `target` itself (`begin_layer` ... `end_layer`, every
+    /// pixel written) with exactly the pixels `recompose(target, layers, None)` would have
+    /// produced from the frame's layers. The target is retained again, as after a full
+    /// recomposition, so the next `recompose` of it may redo only damage instead of the whole
+    /// target; its next emission is a whole frame. No-op when the mode is off.
+    ///
+    /// This is the contract the caller must keep: the pixels are the composite, not merely
+    /// similar. The Rust frontend uses it for frames whose damage is past the policy's
+    /// threshold, which it paints without its separate scene target.
+    pub fn mark_composed(&mut self, target: TargetId) -> Result<()> {
+        if !self.transport.partial.enabled() {
+            return Ok(());
+        }
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let record = paint.targets.get_mut(target.0).ok_or(Error::InvalidHandle)?;
+        record.ledger.recomposed_fully();
+        Ok(())
+    }
+
     /// Compose `layers` (back to front) onto the final `target`, redoing only `damage` when
     /// the mode allows it.
     ///
@@ -106,7 +155,8 @@ impl Context {
     /// is not known: that is always correct, only slower. Under-reporting is the one error that
     /// shows (stale pixels), over-reporting only costs time. Forward everything read from the
     /// terminal to [`Context::observe_terminal_input`] so the capability probe is answered.
-    /// The mode is opt-in (see `ContextConfig::partial_emit` and `ContextConfig::from_env`).
+    /// The mode is on for a context built from `ContextConfig::from_env` (unless the environment
+    /// opts out) and off for `ContextConfig::default()`.
     ///
     /// ```no_run
     /// use vexart_core::{Context, ContextConfig, LayerQuad, PartialEmit, PixelRect, Result};

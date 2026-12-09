@@ -361,6 +361,32 @@ mod tests {
         assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 1920, 500)], 1920, 1080, POLICY), DamagePlan::Rects(_)));
     }
 
+    /// The 50 % rule, at its edge. On 1920x1080 half the target is 1920 x 540 pixels: that much
+    /// damage is patched, one pixel row more is a whole frame; and the same edge holds for the
+    /// accumulated damage a ledger keeps between emissions. Both frontends reach this rule
+    /// through the engine (`plan_damage` in `recompose` and in the emitter).
+    #[test]
+    fn test_the_area_threshold_is_exactly_half_of_the_target() {
+        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, POLICY), DamagePlan::Rects(_)));
+        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 1920, 541)], 1920, 1080, POLICY), DamagePlan::Full);
+        // Two rectangles whose sum is half, and half plus one pixel.
+        let half = [PixelRect::new(0, 0, 960, 540), PixelRect::new(960, 540, 960, 540)];
+        assert!(matches!(plan_damage(&half, 1920, 1080, POLICY), DamagePlan::Rects(_)));
+        let over = [PixelRect::new(0, 0, 960, 540), PixelRect::new(959, 540, 961, 540)];
+        assert_eq!(plan_damage(&over, 1920, 1080, POLICY), DamagePlan::Full);
+        // A target whose half is not a whole number of pixels: 101 x 101 has 10201, half is 5100.5.
+        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 101, 50)], 101, 101, POLICY), DamagePlan::Rects(_)));
+        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 101, 51)], 101, 101, POLICY), DamagePlan::Full);
+        // The ledger applies the same edge to what accumulates before an emission.
+        let mut ledger = DamageLedger::default();
+        ledger.recomposed_fully();
+        ledger.emitted();
+        ledger.recomposed_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, POLICY);
+        assert!(matches!(ledger.pending(), Pending::Rects(_)));
+        ledger.recomposed_damage(&[PixelRect::new(0, 540, 1, 1)], 1920, 1080, POLICY);
+        assert_eq!(*ledger.pending(), Pending::Full);
+    }
+
     #[test]
     fn test_ledger_accumulates_until_emitted_and_degrades_to_full() {
         let mut ledger = DamageLedger::default();
