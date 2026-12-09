@@ -1,7 +1,7 @@
 # DEC-016 — A pure-Rust frontend as a second, experimental architecture path
 
 **Date**: 2026-12-09
-**Status**: PROPOSED, awaiting owner confirmation. The owner asked for this decision to be written but has not reviewed this text. Everything below that is a position (not a recorded fact) is a proposal until the owner confirms it.
+**Status**: PROPOSED, awaiting owner confirmation. **Superseded in part by [DEC-017](DEC-017-typescript-frontend-removed.md) (2026-12-09): Rust is now the only frontend; the text below is kept as written and describes the two-frontend period.** The owner asked for this decision to be written but has not reviewed this text. Everything below that is a position (not a recorded fact) is a proposal until the owner confirms it.
 **Maturity of the thing decided**: EXPERIMENTAL (see "Exit criteria").
 **Relates to**: DEC-014 (not reversed), DEC-012 (already partially superseded by DEC-014), DEC-015 (unchanged).
 

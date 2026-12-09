@@ -1,15 +1,14 @@
 # vexart-rs
 
-A pure-Rust frontend for the Vexart terminal UI engine. Same renderer as the TypeScript
-frontend (`vexart-core`: WGPU painting, Kitty graphics output), but the scene graph, reactivity,
-layout and components are Rust: [sycamore-reactive](https://crates.io/crates/sycamore-reactive)
+The frontend of the Vexart terminal UI engine, in pure Rust. It sits on `vexart-core` (WGPU painting, Kitty
+graphics output); the scene graph, reactivity, layout and components are Rust: [sycamore-reactive](https://crates.io/crates/sycamore-reactive)
 signals, [taffy](https://crates.io/crates/taffy) flex and grid layout, no JavaScript runtime.
 
-**Status: experimental, feature-complete against the TypeScript surface it targets.** It runs the
+**Status: experimental; it covers the surface of the TypeScript frontend it replaced (removed in DEC-017).** It runs the
 examples below and passes its test suite, but the API is not yet reviewed for stability and the
 crate is not published (`publish = false`; it needs `vexart-core` published first and a licence
-decision for crates.io, see `docs/decisions/DEC-016-pure-rust-frontend.md`). See [PARITY.md](PARITY.md) for the exact surface
-against the TypeScript packages.
+decision for crates.io, see `docs/decisions/DEC-016-pure-rust-frontend.md`). See [PARITY.md](PARITY.md) for the historical
+surface checklist against the removed TypeScript packages.
 
 ## Hello world
 
@@ -76,7 +75,7 @@ allocations, footprint; `--features count-alloc` for allocation counts).
 
 A terminal with the Kitty graphics protocol (Kitty, Ghostty, WezTerm, Herdr) and a GPU adapter
 for WGPU. Local terminals use shared-memory transport, SSH uses direct. Inside tmux the frame goes
-direct (the TypeScript placeholder transport is not wired here). Non-TTY stdout is refused unless
+direct (the tmux placeholder transport is not wired here, and tmux is out of scope, DEC-017). Non-TTY stdout is refused unless
 `AppOptions::allow_non_tty`.
 
 ## Performance and memory
@@ -157,7 +156,7 @@ checked (the frame after a whole one is a patch, not a whole recomposition). It 
 The 50 % edge is tested in the engine (`composite/damage.rs`, `context/partial_tests.rs`: 1920x540 of 1920x1080 patches, one more row is whole).
 
 Measured on 2026-12-09 (after the default-on work), Apple Silicon Mac (Metal), release build, 1920x1080, 300 frames after 40 warm-up,
-5 interleaved runs, medians, end to end behind the stand-in consumer (`scripts/terminal-standin.ts` on a pty: a stand-in, not a terminal; it
+5 interleaved runs, medians, end to end behind the stand-in consumer (a TypeScript stand-in on a pty, removed with the TypeScript frontend, DEC-017; the `bench` example has its own: a stand-in, not a terminal; it
 reads and unlinks shm segments, inflates direct images, answers the DSR query after each frame and, for the default mode, answers the
 capability probe like a terminal that supports frame edits). The machine was shared: load average 6 to 25 from another session's
 ffmpeg jobs, so the harness waited for a quiet moment before every cell and redid the cells an ffmpeg run overlapped (8 redos). p50 / p95 ms
@@ -182,7 +181,7 @@ price of the win is memory: 16 to 23 MB more footprint on those scenes (the scen
 rows at the same speed are within the run-to-run spread of about 0.3 ms on this shared machine (the direct default median is 0.17 ms above the opted-out one, with
 overlapping per-run ranges); the footprint hashing the mode keeps on while armed costs about 0.03 ms of producer time on the dashboard.
 
-The TypeScript frontend, same conditions (`scripts/frame-breakdown.tsx --consumer=builtin`, 5 interleaved runs, e2e p50 / p95 ms,
+The TypeScript frontend, same conditions (the removed `scripts/frame-breakdown.tsx --consumer=builtin`, 5 interleaved runs, e2e p50 / p95 ms,
 opted out with `VEXART_PARTIAL_EMIT=0` against the default; for TypeScript the "before" is the earlier opt-in measurement, 4.10 -> 4.21 shm and 8.54 -> 8.69 direct on the dashboard):
 
 | Scene, transport | opted out (whole frames) | default |
@@ -209,7 +208,7 @@ dashboard's extra footprint and allocations in the table below no longer apply t
 | text-heavy (one of 40 lines changes), direct | 1.41 / 1.52 | 1.04 / 1.15 | 137 -> 226 | 48 -> 70 | 250,542 -> 11,418 |
 | heavy-bg (a few cells change), direct | 2.51 / 2.56 | 1.92 / 1.99 | 604 -> 678 | 59 -> 75 | 332,588 -> 6,270 |
 
-The mode is NOT validated on Kitty or WezTerm and no real terminal was measured by these runs (`docs/packages/native-wgpu-boundary.md` has the commands to
+The mode is NOT validated on Kitty or WezTerm and no real terminal was measured by these runs (`docs/NATIVE-ENGINE.md` has the commands to
 do so). One machine, one scene family, a shared machine.
 
 ### Memory
@@ -296,13 +295,13 @@ Release example binaries: counter 4,231,968 and 4,232,016 bytes, showcase 4,977,
 allocation; class string already parsed 575 ns and 8 allocations (the theme-token closures and the
 hover state box are allocated per node); parsed for the first time 868 ns and 9 allocations.
 
-## Known gaps against the TypeScript frontend
+## Known gaps against the removed TypeScript frontend
 
 Plugin slots, file-system routes and JSX/Solid-specific exports are dropped on purpose. Not done:
 AVIF images (native dav1d decoder), the tmux placeholder transport, hot reload, a CSS-like
 declarative `transition` prop, more than one `App` per thread (thread-local hook state). Binary
-size of the image features and the reasons are in [PARITY.md](PARITY.md). Relation to the
-TypeScript frontend: [docs/RUST-FRONTEND.md](../../docs/RUST-FRONTEND.md).
+size of the image features and the reasons are in [PARITY.md](PARITY.md). Overview:
+[docs/RUST-FRONTEND.md](../../docs/RUST-FRONTEND.md).
 
 ### Image format cost
 
