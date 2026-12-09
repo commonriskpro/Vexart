@@ -163,3 +163,7 @@ required-features = ["styled"]
 name = "error_boundary"
 path = "tests/error_boundary.rs"
 required-features = ["styled"]
+
+[[test]]
+name = "mouse_motion"
+path = "tests/mouse_motion.rs"

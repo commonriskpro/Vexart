@@ -71,6 +71,7 @@ pub struct El {
     pub(crate) children: Vec<El>,
     pub(crate) image: Option<ImageData>,
     pub(crate) portal: Option<PortalSpec>,
+    pub(crate) motion: Option<Box<crate::events::MotionHandlers>>,
 }
 
 impl El {
@@ -92,6 +93,7 @@ pub fn boxed() -> El {
         children: Vec::new(),
         image: None,
         portal: None,
+        motion: None,
     }
 }
 
@@ -628,14 +630,7 @@ impl El {
     /// first, so layers (a styled component's visuals, a headless component's behaviour) can each
     /// add theirs. `stop_propagation` only affects ancestors, never the chain.
     fn on(mut self, class: Class, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
-        // Inside an error boundary a panicking handler is contained there (see `error`); with no
-        // boundary live the handler is stored as is.
-        let f: Rc<dyn for<'a> Fn(&mut Event<'a>)> = match crate::error::guard_for_new_closure() {
-            None => Rc::new(f),
-            Some(b) => Rc::new(move |e: &mut Event<'_>| {
-                crate::error::guarded(&b, crate::error::Source::Update, || f(e));
-            }),
-        };
+        let f = guarded_handler(f);
         let handlers: &mut Handlers = &mut self.ext().handlers;
         let next: crate::events::Handler = match handlers.get(class).cloned() {
             Some(prev) => Rc::new(move |e: &mut Event<'_>| {
@@ -645,6 +640,32 @@ impl El {
             None => f,
         };
         handlers.set(class, next);
+        self
+    }
+
+    /// The pointer moved over the node or a descendant (hover motion; a held button does not
+    /// matter). Bubbles. While a node holds the pointer capture it receives `Drag` instead.
+    /// `on_enter`/`on_leave` report the pointer joining or leaving the node's subtree once;
+    /// this reports every movement inside it.
+    pub fn on_mouse_move(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on_motion(crate::events::Motion::Move, f)
+    }
+
+    /// The pointer arrived on this node, or a descendant, coming from a different node (the DOM's
+    /// `mouseover`: it bubbles and fires again when the pointer crosses between children, unlike
+    /// `on_enter`).
+    pub fn on_mouse_over(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on_motion(crate::events::Motion::Over, f)
+    }
+
+    /// The pointer left this node, or a descendant, for a different node (the DOM's `mouseout`;
+    /// bubbles, unlike `on_leave`).
+    pub fn on_mouse_out(self, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.on_motion(crate::events::Motion::Out, f)
+    }
+
+    fn on_motion(mut self, class: crate::events::Motion, f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> Self {
+        self.motion.get_or_insert_with(Default::default).add(class, guarded_handler(f));
         self
     }
 
@@ -845,6 +866,17 @@ impl El {
     }
 }
 
+/// A handler as stored on a node: inside an error boundary a panicking handler is contained there
+/// (see `error`); with no boundary live it is stored as is.
+fn guarded_handler(f: impl for<'a> Fn(&mut Event<'a>) + 'static) -> crate::events::Handler {
+    match crate::error::guard_for_new_closure() {
+        None => Rc::new(f),
+        Some(b) => Rc::new(move |e: &mut Event<'_>| {
+            crate::error::guarded(&b, crate::error::Source::Update, || f(e));
+        }),
+    }
+}
+
 impl From<f32> for Dim {
     fn from(v: f32) -> Self {
         Dim::Px(v)
@@ -897,6 +929,9 @@ impl Tree {
         for child in el.children {
             let c = self.mount(child);
             self.append(id, c);
+        }
+        if let Some(motion) = el.motion {
+            self.motion.insert(id, motion);
         }
         for bind in el.binds {
             bind(id);

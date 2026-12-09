@@ -422,6 +422,9 @@ pub struct Tree {
     /// The overlay layer (full-frame, hit-transparent, last child of the root) once a portal needs it.
     overlay: u32,
     pub(crate) portals: Vec<(NodeId, PortalSpec)>,
+    /// `on_mouse_move` / `on_mouse_over` / `on_mouse_out` handlers: empty (and free) until an
+    /// element registers one.
+    pub(crate) motion: std::collections::HashMap<NodeId, Box<crate::events::MotionHandlers>>,
 }
 
 impl Default for Tree {
@@ -461,6 +464,7 @@ impl Tree {
             image_users: std::collections::HashMap::new(),
             overlay: NONE,
             portals: Vec::new(),
+            motion: std::collections::HashMap::new(),
         }
     }
 
@@ -798,6 +802,9 @@ impl Tree {
         stack.push(id.idx);
         while let Some(idx) = stack.pop() {
             let node = &mut self.nodes[idx as usize];
+            if !self.motion.is_empty() {
+                self.motion.remove(&NodeId { idx, gen: node.gen });
+            }
             stack.append(&mut node.children);
             node.alive = false;
             node.gen = node.gen.wrapping_add(1);
