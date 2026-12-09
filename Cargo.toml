@@ -19,7 +19,12 @@ unsafe_op_in_unsafe_fn = "deny"          # forces explicit unsafe blocks in unsa
 [profile.release]
 lto = "fat"         # single-binary; LTO is cheap on one crate and gives the most savings
 codegen-units = 1   # deterministic builds + best LTO; ~5% extra compile time is acceptable
-panic = "abort"     # panics in FFI are caught via catch_unwind; unwinding past FFI is UB anyway
+# Measured 2026-12-09 (counter/showcase examples, dashboard 1920x1080, 5 interleaved runs): "unwind" costs
+# +16% / +19% binary size (4.79 -> 5.57 MB, 5.54 -> 6.62 MB), no change in producer p50 (2.0 ms shm, 1.9 ms
+# direct), startup (0.07 s) or footprint (+0.1 MB). Kept as "abort" for size; the cost is that
+# `error_boundary` cannot contain panics and a worker panic ends the process in release builds
+# (`vexart_rs::error::CAN_CONTAIN_PANICS` is false). Switch with `panic = "unwind"` if that matters more.
+panic = "abort"
 opt-level = 3
 strip = "symbols"   # ship-size only; debug symbols stripped for dist builds
 
