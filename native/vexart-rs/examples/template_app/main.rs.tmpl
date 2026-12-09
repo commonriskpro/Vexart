@@ -1,11 +1,10 @@
-// Copy to src/main.rs. Two routes inside a shared layout, a theme from the preset.
+// Two routes inside a shared layout, a theme from the preset.
 use vexart_rs::framework::{mount, route, router, AppOptions};
-use vexart_rs::style::*;
 use vexart_rs::styled::{button, h2, p};
 use vexart_rs::{boxed, El};
 
 fn main() {
-    mount(AppOptions::new("my app"), |_| {
+    mount(AppOptions::new("{{name}}"), |_| {
         let r = router([
             route("/").view(|_| boxed().column().gap(8.0).children(vec![El::from(h2("Home")), p("Welcome").into()])),
             route("/about").view(|_| p("About this app").into()),
@@ -14,8 +13,8 @@ fn main() {
         let nav = r.clone();
         boxed().column().padding(16.0).gap(12.0).children(vec![
             boxed().row().gap(8.0).children(vec![
-                button("Home").on_press({ let r = r.clone(); move || r.push("/") }).build(),
-                button("About").on_press(move || nav.push("/about")).build(),
+                button("Home").on_press({ let r = r.clone(); move || { r.push("/"); } }).build(),
+                button("About").on_press(move || { nav.push("/about"); }).build(),
             ]),
             r.outlet(),
         ])

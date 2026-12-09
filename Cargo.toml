@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "native/vexart-core", # the engine (rlib)
   "native/vexart-rs",   # pure-Rust frontend (retained tree, taffy, signals) over vexart-core
+  "native/vexart-cli",  # the `vexart` command-line tool: new, dev, doctor
 ]
 
 [workspace.package]

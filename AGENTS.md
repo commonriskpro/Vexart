@@ -46,6 +46,7 @@ Rust app -> vexart-rs (tree, signals, taffy layout, events) -> vexart-core (in p
 - `VEXART_BLESS=1 cargo test --release -p vexart-rs --features gpu-tests --test scene_parity` — regenerate the snapshots (review the images in the diff).
 - `cargo clippy --release --workspace --all-features` — lints.
 - `cargo doc -p vexart-rs --all-features --no-deps` — rustdoc.
+- `cargo run --release -p vexart-cli -- <new NAME|dev|doctor>` — the `vexart` tool: scaffold an app, rebuild-and-restart on save, report terminal/GPU capabilities (`native/vexart-cli`; scope `(cli)`).
 - `cargo run --release -p vexart-rs --example <counter|hello|dashboard|interactive|gallery|showcase|app|memprobe|bench|scale|classbench>` — examples (most need a Kitty-graphics terminal and a GPU adapter). Use `--release`; debug builds are slow.
 
 Disk is tight: build into the existing `target/`, use `--release`, no extra target directories.
@@ -71,7 +72,7 @@ Disk is tight: build into the existing `target/`, use `--release`, no extra targ
 
 - **Conventional Commits** for all commits and PR titles: `<type>(<scope>): <description>`.
   - Types: `feat`, `fix`, `perf`, `refactor`, `chore`, `docs`, `style`, `test`, `build`, `ci`, `revert`.
-  - Scopes: `(rs)` for `native/vexart-rs`, `(engine)` for `native/vexart-core`; `(repo)` for repository-wide changes; `docs` and `ci` as types for documentation and workflows.
+  - Scopes: `(rs)` for `native/vexart-rs`, `(engine)` for `native/vexart-core`, `(cli)` for `native/vexart-cli`; `(repo)` for repository-wide changes; `docs` and `ci` as types for documentation and workflows.
   - Breaking changes: `!` before the colon (e.g. `feat(engine)!: ...`) and a `BREAKING CHANGE:` footer.
 - Releases are not automated: there is no Release Please, no npm package and no tagging workflow. Both crates are `publish = false`. Do not add release automation without an owner decision.
 - Do not push, open PRs, merge or tag unless the user asks.

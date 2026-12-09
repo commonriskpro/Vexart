@@ -1,16 +1,21 @@
-# Starting a vexart-rs app
+# The app template
 
-There is no `vexart new` command: Cargo is the project tool. Scaffold by copying this directory:
+`vexart new <name>` scaffolds a project from this directory: `Cargo.toml.tmpl` and `main.rs.tmpl` are
+embedded in the `vexart` binary (`native/vexart-cli`), and `{{name}}` and `{{vexart_rs}}` are
+substituted when it writes them. The `.tmpl` names keep Cargo from treating this directory as part
+of the workspace. The template is a sketch of the API shape; `examples/app.rs` is the compiled,
+tested reference.
 
-1. `cp -r native/vexart-rs/examples/template_app ../my-app && cd ../my-app`
-2. `mv Cargo.toml.tmpl Cargo.toml && mkdir src && mv main.rs.tmpl src/main.rs`
-3. Fix the `path` of the `vexart-rs` dependency, then `cargo run --release`.
+```sh
+cargo run --release -p vexart-cli -- new my-app    # from a checkout of the repository
+cd my-app && vexart dev                             # rebuild and restart on every save
+```
 
-The `.tmpl` names keep Cargo from treating this directory as part of the workspace. The
-template is a sketch of the API shape; `examples/app.rs` is the compiled, tested reference.
+To copy it by hand instead: copy the directory out of the repository, rename `Cargo.toml.tmpl` to
+`Cargo.toml`, `main.rs.tmpl` to `src/main.rs`, and replace the two placeholders.
 
 ## Hot reload
 
-`subsecond` (Dioxus hot-patching) was not evaluated: it needs a patchable host loop and a
-linker setup that is out of scope for this crate. Use `cargo watch -x 'run --release'` or
-the headless `--script` mode of the examples to iterate on layout without a terminal.
+`subsecond` (Dioxus hot-patching) was not evaluated: it needs a patchable host loop and a linker
+setup that is out of scope for this crate. `vexart dev` rebuilds and restarts the process; the
+headless `--script` mode of the examples iterates on layout without a terminal.

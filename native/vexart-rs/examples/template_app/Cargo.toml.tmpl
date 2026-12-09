@@ -1,12 +1,10 @@
-# Copy this directory out of the repository, rename this file to Cargo.toml, and fix the path.
 [package]
-name = "my-vexart-app"
+name = "{{name}}"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Until the crate is published, point at a checkout of the repository.
-vexart-rs = { path = "../Vexart/native/vexart-rs", features = ["styled", "framework"] }
+{{vexart_rs}}
 
 [profile.release]
 opt-level = 3

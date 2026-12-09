@@ -1,0 +1,25 @@
+[package]
+name = "vexart-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "The `vexart` command-line tool: scaffold an app (new), rebuild and restart it on save (dev), report terminal and GPU capabilities (doctor)"
+repository = "https://github.com/commonriskpro/Vexart"
+homepage = "https://github.com/commonriskpro/Vexart"
+
+[[bin]]
+name = "vexart"
+path = "src/main.rs"
+
+[dependencies]
+# `doctor` reports with the detection code the frontend itself uses (environment inference, DSR
+# round trip, terminal size). Only the framework feature: no markdown, no image formats.
+vexart-rs = { version = "0.1.0", path = "../vexart-rs", default-features = false, features = ["framework"] }
+# `doctor` asks the engine for the GPU adapter, a shared-memory segment and the partial-emission verdict.
+vexart-core = { version = "0.1.0", path = "../vexart-core" }
+# Process groups, controlling-terminal hand-over, termios and signals for `dev` and `doctor`. Already
+# in the graph (vexart-rs depends on it); std has no API for any of these.
+libc = "0.2"
