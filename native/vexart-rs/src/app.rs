@@ -33,6 +33,9 @@ struct DrawRun {
     stack: Vec<Parent>,
     /// Surfaces already composited, kept alive until their parent's pass is submitted.
     deferred: Vec<TargetId>,
+    /// Processed (filtered / masked) images the parent's open pass still samples; they go back
+    /// to the pool once that pass is submitted, or a later copy would overwrite them first.
+    images: Vec<vexart_core::ImageId>,
     glyphs: u32,
 }
 
@@ -377,7 +380,7 @@ impl App {
     fn draw(&mut self) -> Result<u32> {
         let main = self.ensure_target()?;
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
-        let mut run = DrawRun { target: main, scissor: None, size: (self.width, self.height), stack: Vec::new(), deferred: Vec::new(), glyphs: 0 };
+        let mut run = DrawRun { target: main, scissor: None, size: (self.width, self.height), stack: Vec::new(), deferred: Vec::new(), images: Vec::new(), glyphs: 0 };
         let mut result = Ok(());
         for i in 0..self.scratch.segments().len() {
             if let Err(e) = self.draw_segment(i, &mut run) {
@@ -401,6 +404,9 @@ impl App {
         // samples it, is submitted by the `end_layer` above.
         for t in run.deferred.drain(..) {
             let _ = self.core.destroy_target(t);
+        }
+        for i in run.images.drain(..) {
+            let _ = self.core.remove_image(i);
         }
         result?;
         ended?;
@@ -442,7 +448,7 @@ impl App {
                 run.scissor = None;
                 run.size = (w, h);
             }
-            Op::Pop { corners, radius, filter } => {
+            Op::Pop { corners, radii, filter } => {
                 let child = run.target;
                 self.core.end_layer(child)?;
                 let size = run.size;
@@ -454,15 +460,17 @@ impl App {
                 // The quad is in clip space of the parent, vertices ordered TL, TR, BL, BR.
                 let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
                 let ndc = |p: [f32; 2]| [p[0] / pw * 2.0 - 1.0, 1.0 - p[1] / ph * 2.0];
+                let uniform = radii.iter().all(|&r| r == radii[0]);
                 let quad = ImageQuad {
                     corners: [ndc(corners[0]), ndc(corners[1]), ndc(corners[3]), ndc(corners[2])],
                     opacity: 1.0,
                     fit: [0.0; 2],
-                    radius,
+                    radius: if uniform { radii[0] } else { 0.0 },
                 };
-                let composited = match filter {
-                    None => self.core.update_uniform(parent, child, &quad, Color::TRANSPARENT),
-                    Some(f) => self.composite_filtered(parent, child, size, &quad, f),
+                let mask = (!uniform).then_some(radii);
+                let composited = match (filter, mask) {
+                    (None, None) => self.core.update_uniform(parent, child, &quad, Color::TRANSPARENT),
+                    (f, m) => self.composite_processed(parent, child, size, &quad, f, m, &mut run.images),
                 };
                 run.deferred.push(child);
                 composited?;
@@ -471,6 +479,9 @@ impl App {
                     self.core.end_layer(parent)?;
                     for t in run.deferred.drain(..) {
                         self.core.destroy_target(t)?;
+                    }
+                    for i in run.images.drain(..) {
+                        self.core.remove_image(i)?;
                     }
                     self.core.begin_layer(parent, LoadMode::Load)?;
                     let scissor = run.scissor.take();
@@ -498,20 +509,28 @@ impl App {
         Ok(())
     }
 
-    /// Composite `child` onto `parent` after running `filter` on its pixels.
-    fn composite_filtered(&mut self, parent: TargetId, child: TargetId, size: (u32, u32), quad: &ImageQuad, filter: BackdropFilter) -> Result<()> {
+    /// Composite `child` onto `parent` after running `filter` on its pixels and rounding it with
+    /// per-corner `mask` radii (the pipeline's own radius is a single value).
+    fn composite_processed(&mut self, parent: TargetId, child: TargetId, size: (u32, u32), quad: &ImageQuad, filter: Option<BackdropFilter>, mask: Option<[f32; 4]>, keep: &mut Vec<vexart_core::ImageId>) -> Result<()> {
         let image = self.core.copy_region_to_image(child, 0, 0, size.0, size.1)?;
-        let filtered = self.core.filter_backdrop(image, filter);
-        let _ = self.core.remove_image(image);
-        match filtered {
-            Ok(f) => {
-                let drawn = self.core.render_image_transform_layer(parent, f, quad, Color::TRANSPARENT);
-                let _ = self.core.remove_image(f);
-                drawn
+        let mut current = image;
+        if let Some(f) = filter {
+            // A filter with nothing to apply leaves the image as it is.
+            if let Ok(filtered) = self.core.filter_backdrop(current, f) {
+                let _ = self.core.remove_image(current);
+                current = filtered;
             }
-            // A filter with nothing to apply: composite as is.
-            Err(_) => self.core.update_uniform(parent, child, quad, Color::TRANSPARENT),
         }
+        if let Some(r) = mask {
+            let corner = CornerRadii { tl: r[0], tr: r[1], br: r[2], bl: r[3] };
+            let masked = self.core.mask_rounded_rect(current, &RoundedMask { radii: Radii::PerCorner(corner), region: None });
+            let _ = self.core.remove_image(current);
+            current = masked?;
+        }
+        let drawn = self.core.render_image_transform_layer(parent, current, quad, Color::TRANSPARENT);
+        // The parent's pass is still open and samples `current`.
+        keep.push(current);
+        drawn
     }
 
     /// Filter the pixels behind a rectangle of the current surface and draw them back (rounded

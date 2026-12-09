@@ -49,7 +49,7 @@ pub enum Op {
     /// Finish the surface and composite it into the previous one as the quad `corners`
     /// (top-left, top-right, bottom-right, bottom-left, in that surface's pixels), optionally
     /// rounded by `radius` and filtered first.
-    Pop { corners: [[f32; 2]; 4], radius: f32, filter: Option<BackdropFilter> },
+    Pop { corners: [[f32; 2]; 4], radii: [f32; 4], filter: Option<BackdropFilter> },
     /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
     Backdrop { x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter },
     /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
@@ -419,14 +419,14 @@ impl PaintScratch {
         }
         let radii = clamp_radii(node.style.radius, w, h);
         let rounded = radii.iter().any(|&r| r > 0.0) && self.needs_rounded_surface(tree, idx, node, radii, w, h);
-        let radius = if rounded { self.begin_clip_surface(x, y, w, h, radii, window) } else { None };
-        self.clip = if radius.is_some() { self.clip } else { c };
+        let surface = if rounded { self.begin_clip_surface(x, y, w, h, radii, window) } else { None };
+        self.clip = if surface.is_some() { self.clip } else { c };
         let sc = self.scissor_of(self.clip);
         self.open_segment(sc);
         let s = tree.scroll_eff(idx);
         self.paint_children(tree, idx, node, x - s[0], y - s[1]);
         self.scrollbars(tree, idx, node, x, y, w, h, s);
-        match radius {
+        match surface {
             Some(r) => self.end_clip_surface(r, window),
             None => {
                 self.clip = window;
@@ -502,13 +502,13 @@ impl PaintScratch {
         self.leave_surface();
         self.clip = outer_clip;
         let sc = self.scissor_of(outer_clip);
-        self.push_op(Op::Pop { corners: e.corners, radius: 0.0, filter: e.filter }, sc, sc);
+        self.push_op(Op::Pop { corners: e.corners, radii: [0.0; 4], filter: e.filter }, sc, sc);
     }
 
     /// Open a surface for the content of a rounded clipping box (its own paint is already in the
-    /// parent). Returns the radius the surface is composited back with. A box that is only
+    /// parent). Returns the radii the surface is composited back with. A box that is only
     /// partly inside the window (or huge) falls back to the plain scissor.
-    fn begin_clip_surface(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], window: [f32; 4]) -> Option<f32> {
+    fn begin_clip_surface(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], window: [f32; 4]) -> Option<[f32; 4]> {
         if x < window[0] || y < window[1] || x + w > window[2] || y + h > window[3] {
             return None;
         }
@@ -521,18 +521,17 @@ impl PaintScratch {
         self.push_op(Op::Push { w: sw as u32, h: sh as u32 }, parent_scissor, None);
         self.enter_surface([x0, y0], sw, sh);
         self.clip = [x0, y0, x1, y1];
-        // One radius for the mask (the composite quad has a single corner radius).
-        Some(radii.iter().fold(0.0f32, |m, &r| m.max(r)))
+        Some(radii)
     }
 
-    fn end_clip_surface(&mut self, radius: f32, window: [f32; 4]) {
+    fn end_clip_surface(&mut self, radii: [f32; 4], window: [f32; 4]) {
         let s = self.surface();
         let child = [[s.org[0], s.org[1]], [s.org[0] + s.w, s.org[1]], [s.org[0] + s.w, s.org[1] + s.h], [s.org[0], s.org[1] + s.h]];
         let parent = self.leave_surface();
         self.clip = window;
         let corners = child.map(|p| [p[0] - parent.org[0], p[1] - parent.org[1]]);
         let sc = self.scissor_of(window);
-        self.push_op(Op::Pop { corners, radius, filter: None }, sc, sc);
+        self.push_op(Op::Pop { corners, radii, filter: None }, sc, sc);
     }
 
     /// The picture of an image or canvas node, fitted into its box.
@@ -701,11 +700,20 @@ impl PaintScratch {
         let rect = self.rect(x, y, w, h);
         let uniform = radii.iter().all(|&r| r == radii[0]);
         if let Some(g) = s.gradient {
-            // The gradient pipelines have one radius: per-corner radii fall back to the largest
-            // (they are exact for uniform radii).
-            let rad = radii.iter().fold(0.0f32, |m, &r| m.max(r));
             let (from, to) = (scale_alpha(g.from, alpha), scale_alpha(g.to, alpha));
             let size = Size { w, h };
+            // The gradient pipelines have one corner radius. Non-uniform radii draw the (square)
+            // gradient on a surface that is composited back through a per-corner mask.
+            let window = self.clip;
+            let masked = if uniform { None } else { self.begin_clip_surface(x, y, w, h, radii, window) };
+            let (rect, rad) = match masked {
+                Some(_) => {
+                    let c = self.clip;
+                    self.open_segment(self.scissor_of(c));
+                    (self.rect(x, y, w, h), 0.0)
+                }
+                None => (rect, radii.iter().fold(0.0f32, |m, &r| m.max(r))),
+            };
             let gradient = match g.kind {
                 GradientKind::Linear(angle) => {
                     let a = angle.to_radians();
@@ -715,6 +723,9 @@ impl PaintScratch {
                 GradientKind::Conic(start) => Gradient::Conic { rect, size, radius: rad, from, to, start_angle: start.to_radians() },
             };
             self.cur().commands.push_gradient(&gradient);
+            if let Some(r) = masked {
+                self.end_clip_surface(r, window);
+            }
         }
         let fill = if s.gradient.is_some() { Color::TRANSPARENT } else { bg };
         let stroke_all = has_border && uniform_border;

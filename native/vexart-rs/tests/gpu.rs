@@ -147,3 +147,27 @@ fn test_glow_gradients_and_opacity() {
     assert!(a != b, "conic varies around the centre ({a:?} {b:?})");
     assert!(near(pixel(&img, w, 185, 35), [127, 0, 0], 6), "half-opaque red over black: {:?}", pixel(&img, w, 185, 35));
 }
+
+#[test]
+fn test_per_corner_radii_apply_to_gradients_and_rounded_clips() {
+    let w = 120usize;
+    let img = shot(w as u32, 60, || {
+        boxed().row().gap(20.0).padding(10.0).bg(rgba(0x000000ff)).children((
+            // Round only the top-left corner (24) of a gradient box.
+            boxed()
+                .width(px(40.0))
+                .height(px(40.0))
+                .radii([24.0, 0.0, 0.0, 0.0])
+                .fill(Some(GradientFill::radial(rgba(0xff0000ff), rgba(0xff0000ff)))),
+            boxed().width(px(40.0)).height(px(40.0)).radii([24.0, 0.0, 0.0, 0.0]).clip().scroll_y().child(boxed().width(px(40.0)).height(px(200.0)).bg(rgba(0x00ff00ff))),
+        ))
+    });
+    // Box 1 at (10,10)-(50,50): the top-left corner is cut, the others are square.
+    assert!(near(pixel(&img, w, 11, 11), [0, 0, 0], 8), "rounded corner empty: {:?}", pixel(&img, w, 11, 11));
+    assert!(near(pixel(&img, w, 48, 11), [255, 0, 0], 8), "top-right stays square: {:?}", pixel(&img, w, 48, 11));
+    assert!(near(pixel(&img, w, 11, 48), [255, 0, 0], 8), "bottom-left stays square: {:?}", pixel(&img, w, 11, 48));
+    // Box 2 at (70,10)-(110,50).
+    assert!(near(pixel(&img, w, 71, 11), [0, 0, 0], 8), "clip corner empty: {:?}", pixel(&img, w, 71, 11));
+    assert!(near(pixel(&img, w, 108, 11), [0, 255, 0], 8), "clip top-right square: {:?}", pixel(&img, w, 108, 11));
+    assert!(near(pixel(&img, w, 71, 48), [0, 255, 0], 8), "clip bottom-left square: {:?}", pixel(&img, w, 71, 48));
+}
