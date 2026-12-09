@@ -176,3 +176,8 @@ path = "tests/text_wrap.rs"
 name = "selection"
 path = "tests/selection.rs"
 required-features = ["headless"]
+
+[[test]]
+name = "router_states"
+path = "tests/router_states.rs"
+required-features = ["framework"]

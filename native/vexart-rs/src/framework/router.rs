@@ -12,6 +12,20 @@
 //! Path syntax (same as the TypeScript matcher): static segments, `:name` (also `[name]`) for
 //! one segment, and `*name` (also `[...name]`) for the rest; static beats dynamic beats
 //! catch-all among siblings. A query string is ignored, like the TypeScript `normalizePath`.
+//!
+//! # Per-route loading, error and keep-alive
+//!
+//! * [`Route::load`] gives a route a *loader* that runs on a worker thread (see
+//!   [`crate::tasks`]) each time the route is entered or its params change. While it runs the
+//!   route's [`loading`](Route::loading) view is shown; when it returns `Ok(data)` the view gets
+//!   the data; an `Err` shows the [`error`](Route::error) view. A result that arrives after the
+//!   params changed again is discarded.
+//! * [`Route::error`] is the route's error boundary (see [`crate::error`]): it also catches a
+//!   view that returns an error or panics (where panics can be contained) and gets a `retry`
+//!   callback that rebuilds the route, running the loader again.
+//! * [`Route::keep_alive`] keeps the route's built tree, hidden, when the route is left, so its
+//!   state (scroll, input text, signals created in the view) is still there when you come back.
+//!   Without it a left route is disposed, as before.
 
 use crate::reactive::{batch, create_selector, create_signal, push_focus, FocusOp, ReadSignal, Signal};
 use crate::dynamic::each;
@@ -20,6 +34,7 @@ use crate::ui::{boxed, El};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Parameters captured by a matched path (`/users/:id` against `/users/7` gives `id = "7"`).
 pub type Params = HashMap<String, String>;
@@ -83,12 +98,32 @@ pub struct Route {
     redirect: Option<String>,
     guard: Option<GuardFn>,
     focus: bool,
+    keep_alive: bool,
+    loading: Option<View>,
+    error: Option<ErrorView>,
+    load: Option<Loader>,
 }
+
+type ErrorView = Rc<dyn Fn(RouteProps, &crate::error::ErrorInfo, crate::error::Retry) -> El>;
+/// A loader waiting for the route's loading view, to become the route's view.
+type Loader = Box<dyn FnOnce(Option<View>) -> View>;
 
 /// A route at `path` (relative to its parent; a leading `/` is allowed and ignored). `""` is
 /// the index route of its parent.
 pub fn route(path: &str) -> Route {
-    Route { pattern: path.to_owned(), view: None, layout: None, children: Vec::new(), redirect: None, guard: None, focus: true }
+    Route {
+        pattern: path.to_owned(),
+        view: None,
+        layout: None,
+        children: Vec::new(),
+        redirect: None,
+        guard: None,
+        focus: true,
+        keep_alive: false,
+        loading: None,
+        error: None,
+        load: None,
+    }
 }
 
 impl Route {
@@ -119,6 +154,39 @@ impl Route {
         self.guard = Some(Rc::new(f));
         self
     }
+    /// Load the route's data before showing its view. `loader` runs on a worker thread with the
+    /// matched params, on entry and whenever the params change; `view` builds the route once the
+    /// data is there. Use [`loading`](Self::loading) and [`error`](Self::error) for the other two
+    /// states. Replaces any [`view`](Self::view).
+    pub fn load<T: Send + 'static>(
+        mut self,
+        loader: impl Fn(&Params) -> Result<T, String> + Send + Sync + 'static,
+        view: impl Fn(RouteProps, Rc<T>) -> El + 'static,
+    ) -> Self {
+        let loader = Arc::new(loader);
+        let view = Rc::new(view);
+        self.view = None;
+        self.load = Some(Box::new(move |loading| loaded_view(loader, view, loading)));
+        self
+    }
+    /// What to show while a [`load`](Self::load)er runs (default: the text `Loading...`).
+    pub fn loading(mut self, f: impl Fn(RouteProps) -> El + 'static) -> Self {
+        self.loading = Some(Rc::new(f));
+        self
+    }
+    /// What to show when the route fails: its loader returned `Err`, or its view returned an
+    /// error or panicked inside it. `retry` rebuilds the route (and runs the loader again).
+    /// A route with a loader but no `error` view shows the message as plain text.
+    pub fn error(mut self, f: impl Fn(RouteProps, &crate::error::ErrorInfo, crate::error::Retry) -> El + 'static) -> Self {
+        self.error = Some(Rc::new(f));
+        self
+    }
+    /// Keep this route's tree, hidden, after it is left, instead of disposing it. Coming back
+    /// shows the same nodes with their state. Kept until the router's outlet is destroyed.
+    pub fn keep_alive(mut self, on: bool) -> Self {
+        self.keep_alive = on;
+        self
+    }
     /// Whether entering this route moves keyboard focus to its first focusable node (default
     /// true; the TypeScript router focuses `ROUTE_FOCUS_ID`).
     pub fn focus(mut self, on: bool) -> Self {
@@ -142,6 +210,7 @@ struct Flat {
     redirect: Option<String>,
     guard: Option<GuardFn>,
     focus: bool,
+    keep_alive: bool,
 }
 
 struct Table {
@@ -187,9 +256,93 @@ fn compile_segs(pattern: &str) -> Vec<(Seg, String)> {
         .collect()
 }
 
+/// The view of a loader route: the loading view until the worker thread answers, then `ready`.
+fn loaded_view<T: Send + 'static>(
+    loader: Arc<dyn Fn(&Params) -> Result<T, String> + Send + Sync>,
+    ready: Rc<dyn Fn(RouteProps, Rc<T>) -> El>,
+    loading: Option<View>,
+) -> View {
+    Rc::new(move |props: RouteProps| {
+        let data: Signal<Option<Rc<T>>> = create_signal(None);
+        let generation = Rc::new(Cell::new(0u64));
+        let handle = crate::error::error_handle();
+        {
+            let (loader, generation, props) = (loader.clone(), generation.clone(), props.clone());
+            crate::reactive::create_effect(move || {
+                // Tracked: the loader runs again when the params change under a mounted view.
+                let params = props.params();
+                let mine = generation.get() + 1;
+                generation.set(mine);
+                data.set(None);
+                let (loader, generation, handle) = (loader.clone(), generation.clone(), handle.clone());
+                crate::tasks::spawn_result(move || loader(&params), move |result| {
+                    if generation.get() != mine {
+                        return;
+                    }
+                    match result.and_then(|r| r) {
+                        Ok(v) => data.set(Some(Rc::new(v))),
+                        Err(message) => {
+                            if let Some(h) = &handle {
+                                h.fail(message);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        let (loading, ready, p1, p2) = (loading.clone(), ready.clone(), props.clone(), props);
+        boxed().column().width(grow()).height(grow()).children((
+            crate::dynamic::show(
+                move || data.with(Option::is_none),
+                move || match &loading {
+                    Some(v) => v(p1.clone()),
+                    None => crate::ui::text("Loading..."),
+                },
+            ),
+            crate::dynamic::show(move || data.with(Option::is_some), move || ready(p2.clone(), data.get_clone_untracked().expect("shown only with data"))),
+        ))
+    })
+}
+
+/// Wrap a route view in its error boundary.
+fn bounded_view(inner: View, error: Option<ErrorView>) -> View {
+    Rc::new(move |props: RouteProps| {
+        let (inner, error, p1) = (inner.clone(), error.clone(), props.clone());
+        let built = props.clone();
+        crate::error::error_boundary(
+            move || Ok::<_, std::convert::Infallible>(inner(built.clone())),
+            move |info, retry| match &error {
+                Some(f) => f(p1.clone(), info, retry),
+                None => crate::ui::text(format!("Error: {}", info.message)),
+            },
+        )
+        .width(grow())
+        .height(grow())
+    })
+}
+
 fn flatten(r: Route, nodes: &mut Vec<Flat>) -> usize {
     let at = nodes.len();
-    nodes.push(Flat { segs: compile_segs(&r.pattern), view: r.view, layout: r.layout, children: Vec::new(), redirect: r.redirect, guard: r.guard, focus: r.focus });
+    let has_loader = r.load.is_some();
+    let view = match r.load {
+        Some(load) => Some(load(r.loading.clone())),
+        None => r.view,
+    };
+    // A route that can fail by itself (a loader) or asked for an error view is its own boundary.
+    let view = match (view, has_loader || r.error.is_some()) {
+        (Some(inner), true) => Some(bounded_view(inner, r.error)),
+        (view, _) => view,
+    };
+    nodes.push(Flat {
+        segs: compile_segs(&r.pattern),
+        view,
+        layout: r.layout,
+        children: Vec::new(),
+        redirect: r.redirect,
+        guard: r.guard,
+        focus: r.focus,
+        keep_alive: r.keep_alive,
+    });
     let kids: Vec<usize> = r.children.into_iter().map(|c| flatten(c, nodes)).collect();
     nodes[at].children = kids;
     at
@@ -548,22 +701,63 @@ impl Router {
 
     fn outlet_at(&self, depth: usize) -> El {
         let me = self.clone();
-        let items = {
+        // What this level shows: the matched node at this depth (and whether it is the leaf), or
+        // the not-found view at depth 0 when nothing matched. A params-only change keeps the
+        // built view, which reads the params reactively.
+        let current = {
             let me = self.clone();
-            // What this level shows: the matched node at this depth (and whether it is the leaf),
-            // or the not-found view at depth 0 when nothing matched. A params-only change keeps
-            // the built view, which reads the params reactively.
-            let sel = create_selector(move || {
+            create_selector(move || {
                 let cur = me.current.get_clone();
                 match cur.chain.get(depth) {
                     Some(&i) => Some(i << 1 | usize::from(cur.chain.len() == depth + 1)),
                     None if depth == 0 && !me.found.get() => Some(usize::MAX),
                     None => None,
                 }
-            });
-            move || sel.get().into_iter().collect::<Vec<usize>>()
+            })
         };
-        each(items, |k| *k, move |k| me.build_level(depth, k)).column().flex(1.0).width(grow()).height(grow())
+        // Keys of `keep_alive` routes shown at this level so far, in the order first shown: they
+        // stay in the list (hidden) after being left, which is what keeps their rows alive.
+        let kept: Rc<RefCell<Vec<usize>>> = Rc::default();
+        let items = {
+            let (me, kept) = (self.clone(), kept.clone());
+            move || {
+                let shown = current.get();
+                let mut list = kept.borrow().clone();
+                if let Some(k) = shown {
+                    if k != usize::MAX && me.table.nodes[k >> 1].keep_alive {
+                        if !list.contains(&k) {
+                            kept.borrow_mut().push(k);
+                            list.push(k);
+                        }
+                    } else if !list.contains(&k) {
+                        list.push(k);
+                    }
+                }
+                list
+            }
+        };
+        each(items, |k| *k, move |k| {
+            let row = me.build_level(depth, k);
+            if k != usize::MAX && me.table.nodes[k >> 1].keep_alive {
+                // Hidden while another route is current; focus follows when it comes back.
+                let first = Rc::new(Cell::new(true));
+                let (cell, request) = (Rc::new(Cell::new(None)), me.clone());
+                let (c2, node_focus) = (cell.clone(), me.table.nodes[k >> 1].focus);
+                crate::reactive::create_effect(move || {
+                    let on = current.get() == Some(k);
+                    if on && !first.replace(false) && request.take_focus_request() && node_focus {
+                        push_focus(FocusOp::FirstIn(c2.clone()));
+                    }
+                    first.set(false);
+                });
+                return row.hidden(move || current.get() != Some(k)).on_mount(move |id| cell.set(Some(id)));
+            }
+            row
+        })
+        .column()
+        .flex(1.0)
+        .width(grow())
+        .height(grow())
     }
 
     fn build_level(&self, depth: usize, key: usize) -> El {

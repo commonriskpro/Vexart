@@ -937,12 +937,6 @@ impl App {
         self.publish_dimensions();
     }
 
-    /// Character index in the text node `node` nearest to frame x `x` (on its first line).
-    pub(crate) fn text_index(&mut self, node: NodeId, x: f32) -> Option<usize> {
-        let core = &mut self.core;
-        self.tree.char_index_in(node, x, &mut |n, families, text, wrap| text_extent(core, n, families, text, wrap))
-    }
-
     /// The selection point in the text of `root` (its text nodes, in tree order) nearest to the
     /// frame point `(x, y)`: the node under it (else the nearest one, rows before columns), then
     /// the character on the wrapped line under `y` nearest to `x`. A pointer above a node's
