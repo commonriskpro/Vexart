@@ -40,8 +40,8 @@ Other examples (`hello`, `gallery`, `memprobe`, `bench`, `scale`, `classbench`) 
 
 ```bash
 cargo build --release --workspace
-cargo test --release --workspace
-cargo test --release -p vexart-rs --features gpu-tests    # needs a GPU adapter
+cargo test --profile fast --workspace    # `fast` = release without fat LTO: quick to build
+cargo test --profile fast -p vexart-rs --features gpu-tests    # needs a GPU adapter
 cargo clippy --release --workspace --all-features
 ```
 

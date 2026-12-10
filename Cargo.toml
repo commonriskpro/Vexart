@@ -33,3 +33,14 @@ strip = "symbols"   # ship-size only; debug symbols stripped for dist builds
 
 [profile.dev]
 opt-level = 1       # wgpu debug builds at opt-level 0 are painfully slow
+
+# Test profile: release codegen (same opt-level and panic strategy, so behaviour matches release) without the fat LTO
+# and single codegen unit that make every one of the ~45 integration-test binaries slow to link. Use
+# `cargo test --profile fast`; keep `--release` for shipping binaries, examples and benchmarks.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false
+incremental = false
+strip = "none"
