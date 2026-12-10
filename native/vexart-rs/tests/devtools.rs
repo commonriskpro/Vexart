@@ -267,8 +267,10 @@ mod process {
         BUILD.call_once(|| {
             let mut cargo = Command::new(env!("CARGO"));
             cargo.args(["build", "-p", "vexart-rs", "--features", "devtools", "--example", "devtools_app"]);
-            if profile.file_name().is_some_and(|n| n == "release") {
-                cargo.arg("--release");
+            // The profile this test binary was built with (`release`, `fast`), so the example lands next to it.
+            let name = profile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if name != "debug" {
+                cargo.args(["--profile", &name]);
             }
             assert!(cargo.status().unwrap().success(), "building the fixture");
         });
