@@ -642,6 +642,18 @@ fn kinds(run: &Run, k: Recomposed) -> usize {
     run.kinds.iter().filter(|&&x| x == Some(k)).count()
 }
 
+thread_local! {
+    /// The image path signal of the scene under test and the path to set (each scenario runs on a
+    /// thread of its own).
+    static IMAGE_SRC: std::cell::RefCell<Option<(Signal<String>, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The image arrives between two frames, whichever way the decode thread is scheduled. Pointing
+/// the image at its file only after the first frame, and applying the change, requesting the
+/// decode and waiting for it without painting in between, makes the order a fact of the script:
+/// the old form of this test requested the decode during the first frame, and a decode that
+/// finished before that frame's own poll (a descheduled main thread under load) landed in the
+/// first frame, leaving no later frame to recompose.
 #[test]
 fn test_async_image_decode_completing_repaints_its_box() {
     use vexart_rs::style::*;
@@ -657,18 +669,25 @@ fn test_async_image_decode_completing_repaints_its_box() {
         "async-image",
         (200, 120),
         move || {
-            let path = path.clone();
-            boxed().row().width(px(200.0)).height(px(120.0)).bg(rgba(0x101820ff)).padding(10.0).child(image(path).width(px(48.0)).height(px(32.0)).align_self(Align::Start))
+            let src = create_signal(String::new());
+            IMAGE_SRC.with(|c| *c.borrow_mut() = Some((src, path.clone())));
+            boxed().row().width(px(200.0)).height(px(120.0)).bg(rgba(0x101820ff)).padding(10.0).child(image(move || src.get_clone()).width(px(48.0)).height(px(32.0)).align_self(Align::Start))
         },
         |app, run| {
-            // The decode lands between two frames, and the image replaces nothing visible before
-            // it: only the footprint's handle changes.
-            assert!(app.wait_media(5000), "decode finished");
+            // Settle the empty image first, then point it at the file.
+            assert!(app.wait_media(5000), "nothing outstanding before the change");
+            run.step(app);
+            let (src, path) = IMAGE_SRC.with(|c| c.borrow().clone()).expect("scene built");
+            app.in_root(|| src.set(path));
+            app.update();
+            // Waits on the decode itself (no wall-clock sleep); 30 s only bounds a hang.
+            assert!(app.wait_media(30_000), "decode finished");
             run.step(app);
             run.step(app);
         },
     );
-    assert!(kinds(&part, Recomposed::Damaged) >= 1, "the arrival of the image recomposes only its box: {:?}", part.kinds);
+    let arrival = part.kinds.len() - 2;
+    assert_eq!(part.kinds[arrival], Some(Recomposed::Damaged), "the arrival of the image recomposes only its box: {:?}", part.kinds);
     let last = part.frames.last().unwrap();
     let o = (20 * 200 + 20) * 4;
     assert_eq!(&last[o..o + 4], &[255, 0, 0, 255], "the image is on screen");
