@@ -76,6 +76,8 @@ enum Op {
     Flex1,
     Grow(f32),
     Shrink(f32),
+    /// `flex-auto`, `flex-initial`, `flex-none`: grow and shrink together.
+    Flex(f32, f32),
     Pad([f32; 4]),
     Margin([f32; 4]),
     Gap(f32),
@@ -156,6 +158,7 @@ fn bracket(v: &str) -> Option<f32> {
 fn size(v: &str) -> Option<crate::style::Dim> {
     match v {
         "full" => Some(pct(100.0)),
+        "grow" => Some(crate::style::grow()),
         "auto" | "fit" => Some(crate::style::Dim::Auto),
         _ => {
             if let Some(inner) = v.strip_prefix('[').and_then(|x| x.strip_suffix("]")).and_then(|x| x.strip_suffix('%')) {
@@ -247,6 +250,8 @@ fn token_color(name: &str) -> Option<fn(&crate::theme::Theme) -> Color> {
         "border" => |t: &Theme| t.border,
         "input" => |t: &Theme| t.input,
         "ring" => |t: &Theme| t.ring,
+        "primary-hover" => |t: &Theme| t.primary_hover,
+        "ring-subtle" => |t: &Theme| t.ring_subtle,
         _ => return None,
     })
 }
@@ -313,7 +318,10 @@ fn parse_token(raw: &str) -> Option<Op> {
         }
         return match v {
             "0" => Some(Op::BorderWidth(0.0)),
+            "1" => Some(Op::BorderWidth(1.0)),
             "2" => Some(Op::BorderWidth(2.0)),
+            "4" => Some(Op::BorderWidth(4.0)),
+            "8" => Some(Op::BorderWidth(8.0)),
             _ => bracket(v).map(Op::BorderWidth),
         };
     }
@@ -325,7 +333,11 @@ fn parse_token(raw: &str) -> Option<Op> {
         "flex-row" => Op::Row,
         "flex-wrap" => Op::Wrap,
         "flex-1" => Op::Flex1,
-        "flex-none" => Op::Grow(0.0),
+        "flex-none" => Op::Flex(0.0, 0.0),
+        "flex-auto" => Op::Flex(1.0, 1.0),
+        "flex-initial" => Op::Flex(0.0, 1.0),
+        "grow-0" => Op::Grow(0.0),
+        "shrink" => Op::Shrink(1.0),
         "grow" => Op::Grow(1.0),
         "shrink-0" => Op::Shrink(0.0),
         "items-start" => Op::Items(Align::Start),
@@ -471,6 +483,7 @@ fn apply(el: El, op: Op) -> El {
         Op::Flex1 => el.flex(1.0),
         Op::Grow(v) => el.grow(v),
         Op::Shrink(v) => el.shrink(v),
+        Op::Flex(g, sh) => el.grow(g).shrink(sh),
         Op::Pad(p) => el.padding_sides(p),
         Op::Margin(m) => el.margins(m),
         Op::Gap(g) => el.gap(g),
