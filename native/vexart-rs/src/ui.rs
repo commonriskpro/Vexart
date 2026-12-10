@@ -513,7 +513,9 @@ impl El {
         self.prop(v, |e, v| e.tstyle.word_break = v, Change::TextWordBreak)
     }
 
-    /// Line height in pixels (default `1.2 * size`).
+    /// Line height in pixels (default `1.2 * size`). The TypeScript `lineHeight` read values up to 4
+    /// as a multiple of the font size; here a multiple is `size * 1.5` worked out by the caller
+    /// (`class("leading-normal")` does it for you).
     pub fn line_height(self, v: impl IntoReactive<f32>) -> Self {
         self.prop(v, |e, v| e.tstyle.line_height = v, Change::TextLineHeight)
     }

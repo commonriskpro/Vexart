@@ -116,6 +116,24 @@ fn test_class_parses_once_and_resolves_the_scales() {
     assert_eq!(diagnostics("p-4 frobnicate bg-nothing").iter().map(|d| d.token.as_str()).collect::<Vec<_>>(), vec!["frobnicate", "bg-nothing"]);
 }
 
+/// `leading-*` named values are multiples of the font size (the TypeScript `lineHeight` took up to 4 as a
+/// multiple), the numeric scale and brackets are pixels, and the order of `text-*` does not matter.
+#[test]
+fn test_class_leading_is_a_multiple_of_the_font_size() {
+    let height = |classes: &'static str| {
+        let mut app = common::app(400, 300, move || boxed().child(text("hi").class(classes)));
+        app.build_only();
+        let node = app.tree().children(common::scene_root(&app)).next().unwrap();
+        app.tree().rect(node).unwrap()[3]
+    };
+    assert_eq!(height("text-[20px] leading-normal"), 30.0, "1.5 x 20");
+    assert_eq!(height("leading-normal text-[20px]"), 30.0, "order does not matter");
+    assert_eq!(height("text-[20px] leading-none"), 20.0);
+    assert_eq!(height("text-[20px] leading-6"), 24.0, "numeric scale is pixels");
+    assert_eq!(height("text-[20px] leading-[40px]"), 40.0, "bracket px");
+    assert_eq!(height("text-[20px] leading-[2]"), 40.0, "bracket multiple");
+}
+
 #[cfg(feature = "styled")]
 #[test]
 fn test_class_theme_tokens_follow_a_theme_switch() {
