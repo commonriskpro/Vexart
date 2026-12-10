@@ -3,21 +3,53 @@ use vexart_rs::framework::{mount, route, router, AppOptions};
 use vexart_rs::styled::{button, h2, p};
 use vexart_rs::{boxed, El};
 
+fn view() -> El {
+    let r = router([
+        route("/").view(|_| boxed().column().gap(8.0).children(vec![El::from(h2("Home")), p("Welcome").into()])),
+        route("/about").view(|_| p("About this app").into()),
+    ])
+    .build();
+    let nav = r.clone();
+    boxed().column().padding(16.0).gap(12.0).children(vec![
+        boxed().row().gap(8.0).children(vec![
+            button("Home").on_press({ let r = r.clone(); move || { r.push("/"); } }).build(),
+            button("About").on_press(move || { nav.push("/about"); }).build(),
+        ]),
+        r.outlet(),
+    ])
+}
+
 fn main() {
-    mount(AppOptions::new("{{name}}"), |_| {
-        let r = router([
-            route("/").view(|_| boxed().column().gap(8.0).children(vec![El::from(h2("Home")), p("Welcome").into()])),
-            route("/about").view(|_| p("About this app").into()),
-        ])
-        .build();
-        let nav = r.clone();
-        boxed().column().padding(16.0).gap(12.0).children(vec![
-            boxed().row().gap(8.0).children(vec![
-                button("Home").on_press({ let r = r.clone(); move || { r.push("/"); } }).build(),
-                button("About").on_press(move || { nav.push("/about"); }).build(),
-            ]),
-            r.outlet(),
-        ])
-    })
-    .expect("mount");
+    mount(AppOptions::new("{{name}}"), |_| view()).expect("mount");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vexart_rs::{App, AppConfig, NodeId};
+
+    fn texts(app: &App) -> Vec<String> {
+        fn walk(app: &App, id: NodeId, out: &mut Vec<String>) {
+            if let Some(node) = app.tree().node(id) {
+                if !node.text.is_empty() {
+                    out.push(node.text.clone());
+                }
+            }
+            for child in app.tree().children(id) {
+                walk(app, child, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(app, app.frame_root(), &mut out);
+        out
+    }
+
+    // `AppConfig::headless` builds the view without a terminal or a GPU: layout, focus and input
+    // all work, so a view can be tested like any other function.
+    #[test]
+    fn the_home_route_greets() {
+        let mut app = App::new(AppConfig::headless(480, 240), view).expect("build the app");
+        app.frame().expect("frame");
+        assert!(texts(&app).iter().any(|t| t == "Welcome"), "{:?}", texts(&app));
+    }
 }
