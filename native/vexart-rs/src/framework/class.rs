@@ -407,7 +407,12 @@ fn parse_valued(t: &str) -> Option<Op> {
             "normal" => Some(Op::LineHeight(1.5)),
             "relaxed" => Some(Op::LineHeight(1.625)),
             "loose" => Some(Op::LineHeight(2.0)),
-            _ => bracket(v).filter(|n| *n > 0.0).map(Op::LineHeight),
+            _ => match v.parse::<u32>() {
+                // Tailwind's numeric scale: `leading-6` is 24 px.
+                Ok(n) if (3..=10).contains(&n) => Some(Op::LineHeight(n as f32 * 4.0)),
+                Ok(_) => None,
+                Err(_) => bracket(v).filter(|n| *n > 0.0).map(Op::LineHeight),
+            },
         };
     }
     if let Some(v) = t.strip_prefix("opacity-") {
@@ -481,7 +486,7 @@ fn apply(el: El, op: Op) -> El {
         Op::TextColor(Target::Active, p) => el.active_color(p.now()),
         Op::Size(s) => el.size(s),
         Op::Weight(w) => el.weight(w),
-        Op::LineHeight(l) => el.line_height(l),
+        Op::LineHeight(_) => el, // resolved after the whole list, against the final font size
         Op::Italic(i) => el.italic(i),
         Op::TextAlign(a) => el.text_align(a),
         Op::NoWrap => el.nowrap(true),
@@ -498,6 +503,17 @@ impl El {
     pub fn class(self, classes: &str) -> El {
         let p = parsed(classes);
         let el = p.ops.iter().fold(self, |el, op| apply(el, *op));
+        // Line height: up to 4 is a multiple of the font size, above it pixels (what the TypeScript
+        // engine did with `lineHeight`; `El::line_height` itself takes pixels). A multiple needs the
+        // final size, so it waits for the whole list: `leading-normal text-sm` equals `text-sm leading-normal`.
+        let el = match p.ops.iter().rev().find_map(|o| if let Op::LineHeight(l) = o { Some(*l) } else { None }) {
+            Some(l) if l <= 4.0 => {
+                let px = (el.tstyle.size * l).ceil();
+                el.line_height(px)
+            }
+            Some(l) => el.line_height(l.ceil()),
+            None => el,
+        };
         // Border width and colour are one engine property: resolve the last of each together.
         let width = p.ops.iter().rev().find_map(|o| if let Op::BorderWidth(w) = o { Some(*w) } else { None });
         let paint = p.ops.iter().rev().find_map(|o| if let Op::BorderColor(Target::Base, c) = o { Some(*c) } else { None });
