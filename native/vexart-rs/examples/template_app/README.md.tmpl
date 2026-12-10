@@ -1,0 +1,15 @@
+# {{name}}
+
+An app built with [Vexart](https://github.com/commonriskpro/Vexart) (`vexart-rs`): two routes inside a
+shared layout, drawn with the themed components. It needs a terminal that speaks the Kitty graphics
+protocol (Kitty, Ghostty, WezTerm) and a GPU adapter.
+
+```sh
+cargo run --release        # run it
+vexart dev                 # rebuild and restart on every save (from the `vexart` tool)
+cargo test                 # the headless test in src/main.rs: no terminal and no GPU needed
+cargo build --release      # the shipping binary
+```
+
+`src/main.rs` holds the view (`view()`) and one test that builds it with `AppConfig::headless` and
+checks the text on screen. Add routes in `view()`, and a test next to each behaviour you care about.

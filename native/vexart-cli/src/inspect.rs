@@ -35,6 +35,10 @@ Options:
   --socket <path>   the app's socket (default: the only running app; VEXART_DEVTOOLS_SOCKET)
   --json            print the raw JSON answer
   --no-wait         key, type, click and scroll return at once instead of waiting for idle
+
+Exit status: 0 on success; 1 when the request could not be carried out (no app to inspect, the
+socket does not answer, no node matches, the app refused the request); 2 when the command line is
+wrong (unknown command or option, missing or malformed argument).
 ";
 
 /// A request to make, parsed from the command line.
@@ -45,37 +49,60 @@ struct Plan {
     settle: bool,
 }
 
+/// Why a command did not complete: a wrong command line (exit 2, like every other subcommand) or a
+/// request that could not be carried out (exit 1).
+enum Fail {
+    Usage(String),
+    Failed(String),
+}
+
+impl From<String> for Fail {
+    fn from(message: String) -> Self {
+        Fail::Failed(message)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(message: &str) -> Self {
+        Fail::Failed(message.to_owned())
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     match go(args) {
         Ok(()) => 0,
-        Err(message) => {
+        Err(Fail::Usage(message)) => {
+            eprintln!("vexart inspect: {message}");
+            2
+        }
+        Err(Fail::Failed(message)) => {
             eprintln!("vexart inspect: {message}");
             1
         }
     }
 }
 
-fn go(args: &[String]) -> Result<(), String> {
+fn go(args: &[String]) -> Result<(), Fail> {
     let mut socket = std::env::var_os("VEXART_DEVTOOLS_SOCKET").map(PathBuf::from);
     let (mut json, mut wait) = (false, true);
     let mut rest: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--socket" => socket = Some(PathBuf::from(it.next().ok_or("--socket needs a path")?)),
+            "--socket" => socket = Some(PathBuf::from(it.next().ok_or_else(|| Fail::Usage("--socket needs a path".to_owned()))?)),
             "--json" => json = true,
             "--no-wait" => wait = false,
             _ => rest.push(a.clone()),
         }
     }
-    let Some((command, rest)) = rest.split_first() else { return Err(format!("missing command\n\n{USAGE}")) };
+    let Some((command, rest)) = rest.split_first() else { return Err(Fail::Usage(format!("missing command\n\n{USAGE}"))) };
     if command == "sockets" {
         for path in discover() {
             println!("{}", path.display());
         }
         return Ok(());
     }
-    let plan = plan(command, rest)?;
+    let plan = plan(command, rest).map_err(Fail::Usage)?;
     let socket = match socket {
         Some(s) => s,
         None => pick()?,

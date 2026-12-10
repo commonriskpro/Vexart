@@ -22,6 +22,9 @@ fn a_scaffolded_app_depends_on_the_local_crate_and_compiles() {
     assert!(manifest.contains("#   vexart-rs = { version = "), "the way back to crates.io is shown:\n{manifest}");
     assert!(std::fs::read_to_string(app.join("src/main.rs")).unwrap().contains("AppOptions::new(\"demo-app\")"));
     assert_eq!(std::fs::read_to_string(app.join(".gitignore")).unwrap(), "/target\n");
+    let readme = std::fs::read_to_string(app.join("README.md")).unwrap();
+    assert!(readme.starts_with("# demo-app") && readme.contains("vexart dev") && readme.contains("cargo test") && !readme.contains("{{"), "{readme}");
+    assert!(std::fs::read_to_string(app.join("src/main.rs")).unwrap().contains("AppConfig::headless"), "the project ships a headless test");
 
     // Resolve with the workspace's lock file so the check needs no network, and build into the
     // repository's own target directory (the dependencies are already compiled there).
@@ -31,11 +34,28 @@ fn a_scaffolded_app_depends_on_the_local_crate_and_compiles() {
     let profile_dir = exe.parent().and_then(|d| d.parent()).unwrap().to_path_buf();
     let mut check = Command::new(env!("CARGO"));
     check.args(["check", "--offline"]).current_dir(&app).env("CARGO_TARGET_DIR", profile_dir.parent().unwrap());
-    if profile_dir.file_name().is_some_and(|n| n == "release") {
-        check.arg("--release");
+    // The same profile as this test binary (`release`, `fast`), so the compiled dependencies are reused.
+    let profile = profile_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if profile == "fast" {
+        // A custom profile exists per workspace: define the same one in the scaffolded project.
+        let mut text = std::fs::read_to_string(app.join("Cargo.toml")).unwrap();
+        text.push_str("\n[profile.fast]\ninherits = \"release\"\nlto = false\ncodegen-units = 16\ndebug = false\nincremental = false\nstrip = \"none\"\n");
+        std::fs::write(app.join("Cargo.toml"), text).unwrap();
+    }
+    if profile != "debug" {
+        check.args(["--profile", &profile]);
     }
     let out = check.output().expect("cargo check");
     assert!(out.status.success(), "the scaffolded app does not compile:\n{}", String::from_utf8_lossy(&out.stderr));
+
+    // And its own test passes: a new user starts from a green `cargo test`.
+    let mut test = Command::new(env!("CARGO"));
+    test.args(["test", "--offline"]).current_dir(&app).env("CARGO_TARGET_DIR", profile_dir.parent().unwrap());
+    if profile != "debug" {
+        test.args(["--profile", &profile]);
+    }
+    let out = test.output().expect("cargo test");
+    assert!(out.status.success(), "the scaffolded app's test fails:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

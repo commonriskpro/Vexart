@@ -40,7 +40,9 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
 `native/vexart-cli` builds the `vexart` binary (`cargo run --release -p vexart-cli -- <command>`, or
 `cargo install --path native/vexart-cli`):
 
-- `vexart new <name>` (alias `create`) writes a project from `examples/template_app` whose `Cargo.toml` depends on
+- `vexart new <name>` (alias `create`) writes a project from the copy of `examples/template_app` embedded in the binary
+  (`Cargo.toml`, `src/main.rs` with a headless test, a README with the dev commands, `.gitignore`), so `cargo test`
+  passes in a new project. Its `Cargo.toml` depends on
   `vexart-rs` by path (the checkout `vexart` was built from), or `--path <checkout>`, `--git <url> [--branch b]`,
   `--version <req>`. The dependency line carries a comment with the crates.io form to switch to once published.
 - `vexart dev [cargo options] [-- app args]` runs the project and, whenever a `.rs` or `.toml` file of the workspace
@@ -56,6 +58,10 @@ This is `examples/counter.rs`; `tests/example_counter.rs` compiles it and clicks
   SGR-pixel mouse, shared memory, GPU adapter): paste it into bug reports.
 
 There is no `vexart build`: use `cargo build --release`.
+
+Exit codes, the same for every subcommand: `0` success; `1` the work could not be done (an inspect request that
+failed, `doctor` found something missing); `2` the command line is wrong (unknown
+command or option, missing argument). `vexart dev` ends with the app's own exit code when it quits.
 
 ## Devtools (feature `devtools`, off by default)
 

@@ -119,13 +119,29 @@ fn errors_exit_nonzero_with_a_message() {
     assert_eq!((code, err.contains("no node matches")), (1, true), "{err}");
     let (code, _, err) = app.inspect(&["key", "hyper+nope"]);
     assert_eq!((code, err.contains("unknown key")), (1, true), "{err}");
+    // A wrong command line exits 2, like every other subcommand.
     let (code, _, err) = app.inspect(&["frobnicate"]);
-    assert_eq!((code, err.contains("unknown command")), (1, true), "{err}");
+    assert_eq!((code, err.contains("unknown command")), (2, true), "{err}");
+    let (code, _, err) = app.inspect(&["tree", "--bogus"]);
+    assert_eq!((code, err.contains("unknown option")), (2, true), "{err}");
+    let (code, _, _) = app.inspect(&["resize", "wide", "10"]);
+    assert_eq!(code, 2);
+    let missing = Command::new(VEXART).arg("inspect").output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
     let (code, _, err) = app.inspect(&["state", "missing"]);
     assert!(code == 1 && err.contains("no exposed state"), "{err}");
     let out = Command::new(VEXART).args(["inspect", "--socket", "/nonexistent/x.sock", "tree"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot connect"));
+}
+
+#[test]
+fn inspect_help_documents_the_exit_codes() {
+    let out = Command::new(VEXART).args(["inspect", "--help"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Exit status: 0 on success; 1 ") && text.contains("wrong (unknown command or option"), "{text}");
+    let top = Command::new(VEXART).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&top.stdout).contains("Exit status"));
 }
 
 #[test]

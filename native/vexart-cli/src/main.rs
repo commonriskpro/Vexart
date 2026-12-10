@@ -27,6 +27,10 @@ Options:
   -h, --help     show this help, or help for a command (`vexart dev --help`)
   -V, --version  show the version
 
+Exit status: 0 on success; 1 when the work could not be done (a failed request, a missing GPU, the
+app's own failure); 2 when the command line is wrong (unknown command or option, missing argument).
+`vexart dev` ends with the app's exit code on a normal quit.
+
 There is no `build` command: Cargo is the build tool. Build an app for release with
 `cargo build --release`.
 ";

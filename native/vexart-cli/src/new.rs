@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 const CARGO_TOML: &str = include_str!("../../vexart-rs/examples/template_app/Cargo.toml.tmpl");
 const MAIN_RS: &str = include_str!("../../vexart-rs/examples/template_app/main.rs.tmpl");
+const README: &str = include_str!("../../vexart-rs/examples/template_app/README.md.tmpl");
 const GITIGNORE: &str = "/target\n";
 const FEATURES: &str = "features = [\"styled\", \"framework\"]";
 const REPOSITORY: &str = "https://github.com/commonriskpro/Vexart";
@@ -18,7 +19,8 @@ pub const USAGE: &str = "\
 Usage: vexart new <name> [--path <checkout> | --git <url> [--branch <name>] | --version <req>]
 
 Create the project <name> (a directory, created here) from the app template: a Cargo package with
-one `src/main.rs`, two routes inside a shared layout, the themed components.
+`src/main.rs` (two routes inside a shared layout, the themed components, and one headless test, so
+`cargo test` passes from the start), a README with the dev commands, and a `.gitignore`.
 
 Where `vexart-rs` comes from (it is not on crates.io yet):
   --path <dir>      a checkout of the Vexart repository (or its native/vexart-rs directory)
@@ -160,6 +162,7 @@ pub fn create(target: &Path, source: Option<&Source>) -> Result<PathBuf, String>
     };
     write("Cargo.toml", render(CARGO_TOML, &name, &dependency))?;
     write("src/main.rs", render(MAIN_RS, &name, &dependency))?;
+    write("README.md", render(README, &name, &dependency))?;
     write(".gitignore", GITIGNORE.into())?;
     fs::canonicalize(target).map_err(|e| e.to_string())
 }
