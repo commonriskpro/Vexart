@@ -41,9 +41,9 @@ Rust app -> vexart-rs (tree, signals, taffy layout, events) -> vexart-core (in p
 ## Commands
 
 - `cargo build --release --workspace` — build everything.
-- `cargo test --release --workspace` — all tests.
-- `cargo test --release -p vexart-rs --features gpu-tests` — tests that need a GPU adapter (includes `scene_parity`).
-- `VEXART_BLESS=1 cargo test --release -p vexart-rs --features gpu-tests --test scene_parity` — regenerate the snapshots (review the images in the diff).
+- `cargo test --profile fast --workspace` — all tests. The `fast` profile is `release` without fat LTO and with 16 codegen units (same opt-level and panic strategy), so the ~45 test binaries link in seconds instead of minutes; use `--release` only for shipping binaries, examples and benchmarks.
+- `cargo test --profile fast -p vexart-rs --features gpu-tests` — tests that need a GPU adapter (includes `scene_parity`).
+- `VEXART_BLESS=1 cargo test --profile fast -p vexart-rs --features gpu-tests --test scene_parity` — regenerate the snapshots (review the images in the diff).
 - `cargo clippy --release --workspace --all-features` — lints.
 - `cargo doc -p vexart-rs --all-features --no-deps` — rustdoc.
 - `cargo run --release -p vexart-cli -- <new NAME|dev|doctor>` — the `vexart` tool: scaffold an app, rebuild-and-restart on save, report terminal/GPU capabilities (`native/vexart-cli`; scope `(cli)`).
