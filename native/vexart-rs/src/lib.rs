@@ -47,6 +47,31 @@
 //! assert_eq!(app.tree().node(label).expect("live").text, "clicked 1");
 //! ```
 //!
+//! # Context
+//!
+//! Solid's `createContext` / `useContext` are [`reactive::provide_context`] and
+//! [`reactive::use_context`]: a value provided in a scope is visible to the view code of every
+//! scope below it, including the children built by [`show`] and [`each`].
+//!
+//! ```
+//! use vexart_rs::reactive::{create_signal, provide_context, use_context};
+//! use vexart_rs::{boxed, show, text, App, AppConfig};
+//!
+//! #[derive(Clone)]
+//! struct Greeting(&'static str);
+//!
+//! let mut app = App::new(AppConfig::headless(200, 80), || {
+//!     provide_context(Greeting("hello"));
+//!     let on = create_signal(true);
+//!     // The child is built later, in its own scope, and still finds the context.
+//!     boxed().child(show(move || on.get(), || text(use_context::<Greeting>().0)))
+//! })
+//! .unwrap();
+//! app.frame().unwrap();
+//! let shown = app.tree().children(app.frame_root()).flat_map(|n| app.tree().children(n)).flat_map(|n| app.tree().children(n)).any(|n| app.tree().node(n).is_some_and(|n| n.text == "hello"));
+//! assert!(shown);
+//! ```
+//!
 //! # Component layers and the module-versus-crate decision
 //!
 //! The component library lives in this crate as two feature-gated modules, mirroring the

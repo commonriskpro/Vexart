@@ -10,8 +10,9 @@ use crate::tree::{Change, NodeId};
 use std::cell::RefCell;
 
 pub use sycamore_reactive::{
-    create_child_scope, create_memo, create_root, create_selector, create_signal, on_cleanup, use_current_scope, NodeHandle, ReadSignal,
-    RootHandle, Signal,
+    create_child_scope, create_memo, create_reducer, create_root, create_selector, create_signal, on_cleanup, provide_context,
+    provide_context_in_new_scope, try_use_context, use_context, use_context_or_else, use_current_scope, NodeHandle, ReadSignal, RootHandle,
+    Signal,
 };
 
 /// Run `f` with the runtime's batch open: signal writes inside it propagate once, at the end.
