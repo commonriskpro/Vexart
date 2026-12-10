@@ -154,6 +154,40 @@ fn test_class_z_and_shadow_tokens() {
     assert!(vexart_rs::framework::class::diagnostics("z-5 shadow-sm shadow-huge").iter().any(|d| d.token == "shadow-huge"));
 }
 
+/// The flex shorthands, `w-grow` and the wider border scale of the TypeScript resolver.
+#[test]
+fn test_class_flex_shorthands_grow_and_border_widths() {
+    use vexart_rs::style::Dim;
+    let node = |classes: &'static str| {
+        let mut app = common::app(400, 300, move || boxed().child(boxed().class(classes)));
+        app.build_only();
+        let id = app.tree().children(common::scene_root(&app)).next().unwrap();
+        let s = app.tree().node(id).unwrap().style;
+        (s.grow, s.shrink, s.width, s.border.width)
+    };
+    assert_eq!((node("flex-none").0, node("flex-none").1), (0.0, Some(0.0)));
+    assert_eq!((node("flex-auto").0, node("flex-auto").1), (1.0, Some(1.0)));
+    assert_eq!((node("flex-initial").0, node("flex-initial").1), (0.0, Some(1.0)));
+    assert_eq!(node("flex-1 grow-0").0, 0.0);
+    assert_eq!(node("shrink").1, Some(1.0));
+    assert_eq!(node("w-grow").2, Dim::Grow);
+    assert_eq!((node("border-1").3, node("border-4").3, node("border-8").3), (1.0, 4.0, 8.0));
+    assert!(vexart_rs::framework::class::diagnostics("border-3").iter().any(|d| d.token == "border-3"));
+}
+
+#[cfg(feature = "styled")]
+#[test]
+fn test_class_primary_hover_and_ring_subtle_tokens() {
+    use vexart_rs::theme::{self, Theme};
+    let mut app = common::app(400, 300, || boxed().child(boxed().class("bg-primary-hover border-ring-subtle")));
+    app.build_only();
+    let id = app.tree().children(common::scene_root(&app)).next().unwrap();
+    let s = app.tree().node(id).unwrap().style;
+    let t = app.in_root(theme::now);
+    assert_eq!((s.bg, s.border.color), (t.primary_hover, t.ring_subtle));
+    assert_ne!(Theme::dark().primary_hover, Theme::dark().primary, "the token is not just the base colour");
+}
+
 #[cfg(feature = "styled")]
 #[test]
 fn test_class_theme_tokens_follow_a_theme_switch() {
