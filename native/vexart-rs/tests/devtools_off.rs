@@ -13,8 +13,10 @@ fn build(example: &str, features: Option<&str>) -> Vec<u8> {
     if let Some(f) = features {
         cargo.args(["--features", f]);
     }
-    if profile.file_name().is_some_and(|n| n == "release") {
-        cargo.arg("--release");
+    // The profile this test binary was built with (`release`, `fast`), so the example lands next to it.
+    let name = profile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name != "debug" {
+        cargo.args(["--profile", &name]);
     }
     assert!(cargo.status().unwrap().success(), "building {example}");
     std::fs::read(profile.join("examples").join(example)).unwrap()
