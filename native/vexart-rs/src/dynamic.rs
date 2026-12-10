@@ -172,6 +172,51 @@ pub fn show(when: impl Fn() -> bool + 'static, then: impl Fn() -> El + 'static) 
 /// once per key, in their own reactive scope, and moved (not rebuilt) when the order changes;
 /// a key that disappears destroys its child. Per-item changing state belongs in signals the
 /// view closes over: a same-key item is not rebuilt when its value changes.
+///
+/// # A `<Switch>`
+///
+/// A list of one item keyed by the state is Solid's `Switch`/`Match`: the arm is rebuilt (and the
+/// old one destroyed) whenever the key changes.
+///
+/// ```
+/// use vexart_rs::reactive::create_signal;
+/// use vexart_rs::{boxed, each, text, App, AppConfig};
+///
+/// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// enum Page {
+///     Home,
+///     About,
+/// }
+///
+/// let mut shown = None;
+/// let mut app = App::new(AppConfig::headless(200, 80), || {
+///     let page = create_signal(Page::Home);
+///     shown = Some(page);
+///     boxed().child(each(
+///         move || vec![page.get()],
+///         |p| *p,
+///         |p| match p {
+///             Page::Home => text("home"),
+///             Page::About => text("about"),
+///         },
+///     ))
+/// })
+/// .unwrap();
+/// let labels = |app: &App| {
+///     let mut stack = vec![app.frame_root()];
+///     let mut out = Vec::new();
+///     while let Some(n) = stack.pop() {
+///         stack.extend(app.tree().children(n));
+///         out.extend(app.tree().node(n).map(|n| n.text.clone()).filter(|t| !t.is_empty()));
+///     }
+///     out
+/// };
+/// app.frame().unwrap();
+/// assert_eq!(labels(&app), ["home"]);
+/// app.in_root(|| shown.unwrap().set(Page::About));
+/// app.frame().unwrap();
+/// assert_eq!(labels(&app), ["about"]);
+/// ```
 pub fn each<T, K>(items: impl Fn() -> Vec<T> + 'static, key: impl Fn(&T) -> K + 'static, view: impl Fn(T) -> El + 'static) -> El
 where
     T: 'static,
