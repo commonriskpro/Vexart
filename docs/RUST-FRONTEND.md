@@ -15,6 +15,7 @@ SHM/direct transport) sits below it. For reference, what it replaced:
 Status, usage and the measured
 numbers are in [native/vexart-rs/README.md](../native/vexart-rs/README.md); the historical export-by-export
 checklist against the removed TypeScript API is in [native/vexart-rs/PARITY.md](../native/vexart-rs/PARITY.md).
+Migrating an app from the TypeScript API: [MIGRATING-FROM-TYPESCRIPT.md](MIGRATING-FROM-TYPESCRIPT.md).
 
 Direction (owner decisions of 2026-12-09, recorded in
 [DEC-016](decisions/DEC-016-pure-rust-frontend.md) and

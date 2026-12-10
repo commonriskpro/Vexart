@@ -16,6 +16,8 @@ mod e_router;
 mod f_theme;
 #[path = "../examples/migration/g_async.rs"]
 mod g_async;
+#[path = "../examples/migration/harness.rs"]
+mod harness;
 
 use common::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -231,4 +233,40 @@ fn test_g_async_error_then_retry_then_data() {
     settle(&mut a);
     assert!(has(&a, "Weather: 21 C, clear"), "{:?}", texts(&a));
     assert!(!has(&a, "Retry"));
+}
+
+/// The helpers the guide tells a ported app to copy (`examples/migration/harness.rs`) work: find by text, click, type.
+#[test]
+fn test_guide_harness_finds_clicks_and_types() {
+    let mut a = harness::app(400, 300, a_counter::view);
+    a.update();
+    assert!(harness::find_text(&a, "clicked 0 times").is_some());
+    let button = harness::find_text(&a, "Click me").expect("the button label");
+    harness::click(&mut a, button);
+    assert!(harness::find_text(&a, "clicked 1 times").is_some());
+    let mut b = harness::app(400, 300, b_form::view);
+    b.update();
+    harness::press(&mut b, b"\t");
+    harness::press(&mut b, b"Ada\r");
+    assert!(harness::find_text(&b, "Hello, Ada!").is_some(), "typing then Enter submits the form");
+}
+
+/// `docs/MIGRATING-FROM-TYPESCRIPT.md` embeds every example (and the harness) verbatim, so the guide cannot drift from the
+/// code that is compiled and driven above.
+#[test]
+fn test_the_guide_embeds_the_examples_verbatim() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let guide = std::fs::read_to_string(dir.join("../../docs/MIGRATING-FROM-TYPESCRIPT.md")).expect("the migration guide");
+    let mut files: Vec<_> = std::fs::read_dir(dir.join("examples/migration"))
+        .expect("examples")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8 name"))
+        .filter(|n| n.ends_with(".rs"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 8, "seven examples and the harness: {files:?}");
+    for name in files {
+        let code = std::fs::read_to_string(dir.join("examples/migration").join(&name)).expect("example");
+        let block = format!("<!-- example:{name} -->\n````rust\n{code}````\n<!-- /example -->\n");
+        assert!(guide.contains(&block), "the guide's copy of {name} differs from the file: regenerate the guide section");
+    }
 }

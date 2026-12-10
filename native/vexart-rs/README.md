@@ -7,7 +7,7 @@ signals, [taffy](https://crates.io/crates/taffy) flex and grid layout, no JavaSc
 **Status: experimental; it covers the surface of the TypeScript frontend it replaced (removed in DEC-017).** It runs the
 examples below and passes its test suite, but the API is not yet reviewed for stability and the
 crate is not published (`publish = false`; it needs `vexart-core` published first and a licence
-decision for crates.io, see `docs/decisions/DEC-016-pure-rust-frontend.md`). See [PARITY.md](PARITY.md) for the historical
+decision for crates.io, see `docs/decisions/DEC-016-pure-rust-frontend.md`). Porting an application written against the removed TypeScript API: [docs/MIGRATING-FROM-TYPESCRIPT.md](../../docs/MIGRATING-FROM-TYPESCRIPT.md) (examples in `examples/migration/`, compiled by `tests/migration.rs`). See [PARITY.md](PARITY.md) for the historical
 surface checklist against the removed TypeScript packages.
 
 ## Hello world

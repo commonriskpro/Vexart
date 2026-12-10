@@ -52,6 +52,7 @@ cargo clippy --release --workspace --all-features
 | `native/vexart-core` | the engine: paint, composite, text, Kitty transport |
 | `native/vexart-rs` | the frontend: tree, signals, layout, components, router |
 | [native/vexart-rs/README.md](native/vexart-rs/README.md) | usage, features, measurements |
+| [docs/MIGRATING-FROM-TYPESCRIPT.md](docs/MIGRATING-FROM-TYPESCRIPT.md) | porting an app written against the removed TypeScript/JSX API: setup, mental model, mapping tables, compiled examples, checklist |
 | [native/vexart-rs/PARITY.md](native/vexart-rs/PARITY.md) | historical checklist against the removed TypeScript API |
 | [docs/RUST-FRONTEND.md](docs/RUST-FRONTEND.md) | overview of the frontend |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/NATIVE-ENGINE.md](docs/NATIVE-ENGINE.md) | architecture and engine details |
