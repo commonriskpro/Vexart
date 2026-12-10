@@ -134,6 +134,26 @@ fn test_class_leading_is_a_multiple_of_the_font_size() {
     assert_eq!(height("text-[20px] leading-[2]"), 40.0, "bracket multiple");
 }
 
+/// `z-N` and the `shadow` scale (the theme's `SHADOW_*` sets) resolve; `shadow-none` clears them.
+#[cfg(feature = "styled")]
+#[test]
+fn test_class_z_and_shadow_tokens() {
+    use vexart_rs::theme::{SHADOW_LG, SHADOW_MD};
+    let node = |classes: &'static str| {
+        let mut app = common::app(400, 300, move || boxed().child(boxed().class(classes)));
+        app.build_only();
+        let id = app.tree().children(common::scene_root(&app)).next().unwrap();
+        let n = app.tree().node(id).unwrap();
+        (n.style.z, n.fx().shadows.iter().flatten().count(), n.fx().shadows[0])
+    };
+    let (z, count, first) = node("z-5 shadow-lg");
+    assert_eq!((z, count), (5, SHADOW_LG.len()));
+    assert_eq!(first, Some(SHADOW_LG[0]));
+    assert_eq!(node("shadow").2, Some(SHADOW_MD[0]), "bare `shadow` is the md set");
+    assert_eq!(node("shadow-lg shadow-none").1, 0, "later tokens override earlier ones");
+    assert!(vexart_rs::framework::class::diagnostics("z-5 shadow-sm shadow-huge").iter().any(|d| d.token == "shadow-huge"));
+}
+
 #[cfg(feature = "styled")]
 #[test]
 fn test_class_theme_tokens_follow_a_theme_switch() {

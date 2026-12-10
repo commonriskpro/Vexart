@@ -102,6 +102,9 @@ enum Op {
     Overflow([Overflow; 2]),
     Hidden,
     Truncate,
+    Z(i32),
+    #[cfg(feature = "styled")]
+    Shadow(&'static [crate::style::BoxShadow]),
 }
 
 /// A class string that did not resolve.
@@ -415,6 +418,22 @@ fn parse_valued(t: &str) -> Option<Op> {
             },
         };
     }
+    if let Some(v) = t.strip_prefix("z-") {
+        return v.parse::<i32>().ok().map(Op::Z);
+    }
+    #[cfg(feature = "styled")]
+    if let Some(v) = t.strip_prefix("shadow") {
+        use crate::theme::{SHADOW_LG, SHADOW_MD, SHADOW_SM, SHADOW_XL, SHADOW_XS};
+        return match v {
+            "" | "-md" => Some(Op::Shadow(&SHADOW_MD)),
+            "-xs" => Some(Op::Shadow(&SHADOW_XS)),
+            "-sm" => Some(Op::Shadow(&SHADOW_SM)),
+            "-lg" => Some(Op::Shadow(&SHADOW_LG)),
+            "-xl" => Some(Op::Shadow(&SHADOW_XL)),
+            "-none" => Some(Op::Shadow(&[])),
+            _ => None,
+        };
+    }
     if let Some(v) = t.strip_prefix("opacity-") {
         return v.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| Op::Opacity((n / 100.0).clamp(0.0, 1.0)));
     }
@@ -494,6 +513,9 @@ fn apply(el: El, op: Op) -> El {
         Op::Overflow(o) => el.overflow(o),
         Op::Hidden => el.hidden(true),
         Op::Truncate => el.nowrap(true).ellipsis(true),
+        Op::Z(z) => el.z(z),
+        #[cfg(feature = "styled")]
+        Op::Shadow(list) => el.shadows(list),
     }
 }
 
