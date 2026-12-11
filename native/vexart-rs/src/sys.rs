@@ -10,6 +10,18 @@ pub fn peak_rss() -> u64 {
     if cfg!(target_os = "macos") { raw } else { raw * 1024 }
 }
 
+/// CPU time this process has consumed so far, as `(user, system)` seconds summed over all its
+/// threads (`getrusage`). Two readings bracket a run: the difference over the wall time is the
+/// number of cores the process kept busy, which exposes a thread that spins while it waits.
+pub fn cpu_times() -> (f64, f64) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return (0.0, 0.0);
+    }
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (secs(usage.ru_utime), secs(usage.ru_stime))
+}
+
 /// `(resident_size, phys_footprint)` of this process in bytes via mach `task_info`.
 #[cfg(target_os = "macos")]
 pub fn memory() -> (u64, u64) {

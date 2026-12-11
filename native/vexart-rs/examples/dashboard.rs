@@ -2,9 +2,19 @@
 //!
 //! cargo run --release -p vexart-rs --example dashboard -- --frames 200 --transport shm --output discard
 //!
-//! Flags: --scene dashboard|text-heavy  --frames N  --warmup N  --transport shm|direct
-//!        --output discard|stdout  --dsr (wait for the consumer's status reply after each frame)
+//! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions  --frames N  --warmup N  --transport shm|direct
+//!        --output discard|stdout|ring-sim  --dsr (wait for the consumer's status reply after each frame)
 //!        --size WxH|auto  --png PATH [--png-scale N] [--png-tick N]  --json PATH
+//!
+//! `--output ring-sim` runs the real 3-slot SHM ring (what an app uses) into a sink that emulates the
+//! terminal: the sink parses each `t=s` escape and hands the segment name to a child process of this
+//! binary (`--shm-consumer`) that maps the segment read-only, copies it out, unmaps and `shm_unlink`s it,
+//! as a Kitty terminal does. The child's CPU is kept out of the process figures and printed on stderr.
+//!
+//! Besides the phase times of `FrameTimes`, the JSON reports the engine's breakdown of the present
+//! phase (`presentMs`: GPU readback wait, encode, SHM copy, write) and the CPU time the whole
+//! process consumed per frame (`cpu`). `--startup` and `--memcpy` run the probes for the font
+//! system's start-up cost and for the cost of copying one frame into shared memory, and exit.
 
 use std::time::Instant;
 use vexart_core::TransportMode;
@@ -158,6 +168,59 @@ pub(crate) fn heavy_bg(width: u32, height: u32, tick: Signal<u32>) -> El {
     stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cards.collect::<Vec<_>>()).child(mover)
 }
 
+/// `count` boxes on a grid, each with a soft drop shadow: the cost of the shadow pipeline alone.
+pub(crate) fn shadows(width: u32, height: u32, tick: Signal<u32>, count: usize) -> El {
+    let cols = ((count as f32 * width as f32 / height as f32).sqrt().ceil() as usize).max(1);
+    let rows = count.div_ceil(cols);
+    let cell_w = width as f32 / cols as f32;
+    let cell_h = height as f32 / rows as f32;
+    let boxes = (0..count).map(|i| {
+        stretching()
+            .absolute((i % cols) as f32 * cell_w + cell_w * 0.15, (i / cols) as f32 * cell_h + cell_h * 0.15)
+            .width(cell_w * 0.7)
+            .height(cell_h * 0.7)
+            .radius(10.0)
+            .bg(rgba(0x2a2a40ff))
+            .shadow(Some(BoxShadow { dx: 0.0, dy: 6.0, blur: 16.0, color: rgba(0x000000a0) }))
+    });
+    let mover = stretching().absolute(0.0, 0.0).width(40.0).height(40.0).radius(8.0).bg(rgba(0xf97316ff)).transform(move || Some(Transform { translate: [(tick.get() % 900) as f32 * 2.0, 20.0], ..Transform::default() }));
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(boxes.collect::<Vec<_>>()).child(mover)
+}
+
+/// A static gradient grid with `panels` translucent panels over it, each blurring what is behind
+/// it by `radius` pixels (glassmorphism): the cost of the backdrop-blur path.
+pub(crate) fn blur(width: u32, height: u32, tick: Signal<u32>, radius: f32, panels: usize) -> El {
+    let (cols, rows) = (16usize, 12usize);
+    let cell_w = width as f32 / cols as f32;
+    let cell_h = height as f32 / rows as f32;
+    let cells = (0..cols * rows).map(|i| {
+        let from = [0xe11d48ffu32, 0x2563ebff, 0x16a34aff, 0xf59e0bff][(i + i / cols) % 4];
+        stretching()
+            .absolute((i % cols) as f32 * cell_w, (i / cols) as f32 * cell_h)
+            .width(cell_w)
+            .height(cell_h)
+            .gradient(Some(LinearGradient { from: rgba(from), to: rgba(0x111827ff), angle: 45.0 }))
+            .child(text(format!("cell {i}")).size(13.0).color(rgba(0xfafafaff)))
+    });
+    // Panels on a grid of at most 4 columns, sized so the biggest set still fits the screen.
+    let pcols = panels.clamp(1, 4);
+    let prows = panels.div_ceil(pcols);
+    let (pw, ph) = (width as f32 / pcols as f32 * 0.8, height as f32 / prows as f32 * 0.8);
+    let glass = (0..panels).map(|i| {
+        stretching()
+            .absolute((i % pcols) as f32 * width as f32 / pcols as f32 + pw * 0.125, (i / pcols) as f32 * height as f32 / prows as f32 + ph * 0.125)
+            .width(pw)
+            .height(ph)
+            .radius(16.0)
+            .bg(rgba(0xffffff22))
+            .backdrop_blur(radius)
+            .padding(16.0)
+            .child(text(format!("glass {i}")).size(16.0).color(rgba(0xfafafaff)))
+    });
+    let mover = stretching().absolute(0.0, 0.0).width(60.0).height(40.0).radius(8.0).bg(rgba(0xf97316ff)).transform(move || Some(Transform { translate: [(tick.get() % 900) as f32 * 2.0, 8.0], ..Transform::default() }));
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cells.collect::<Vec<_>>()).child(mover).children(glass.collect::<Vec<_>>())
+}
+
 /// A 1000-row list scrolled a few pixels per frame.
 pub(crate) fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
     stretching()
@@ -255,7 +318,162 @@ fn png(path: &str, rgba: &[u8], w: usize, h: usize, scale: usize) {
     std::fs::write(path, out).unwrap();
 }
 
+/// Cost of building the font system: `Context::new`, the first text measure (which scans the
+/// system fonts into the font database), and a second measure of other text (warm). Run it in a
+/// fresh process per sample. Pipeline warm-up happens on a background thread after `Context::new`.
+fn startup_probe_json() -> String {
+    use vexart_core::{Context, ContextConfig, Output};
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let mut core = Context::new(ContextConfig { transport: TransportMode::Direct, output: Output::Discard, ..ContextConfig::default() }).expect("an adapter");
+    let context_new = ms(t);
+    let t = Instant::now();
+    let _ = core.measure_text("hello", &["sans-serif"], 14.0, 400, false);
+    let first_measure = ms(t);
+    let t = Instant::now();
+    let _ = core.measure_text("a second, different string", &["sans-serif"], 16.0, 700, false);
+    let second_measure = ms(t);
+    format!("{{\"contextNewMs\":{context_new:.2},\"firstMeasureTextMs\":{first_measure:.2},\"secondMeasureTextMs\":{second_measure:.2}}}")
+}
+
+/// Cost of copying one `width` x `height` RGBA frame (what the mapped GPU buffer -> SHM step does),
+/// `frames` times each: heap to heap, into one reused shared-memory mapping, and into a fresh
+/// segment per frame (shm_open, ftruncate, mmap, copy, munmap, unlink).
+fn memcpy_probe_json(width: u32, height: u32, frames: usize) -> String {
+    let len = width as usize * height as usize * 4;
+    let src = vec![0xABu8; len];
+    let stat = |f: &mut dyn FnMut()| {
+        let mut s = Stat::new(frames);
+        (0..frames + 5).for_each(|i| {
+            let t = Instant::now();
+            f();
+            if i >= 5 {
+                s.v.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        });
+        s.json()
+    };
+    let mut heap = vec![0u8; len];
+    let heap_json = stat(&mut || heap.copy_from_slice(&src));
+    let name = std::ffi::CString::new(format!("/vexart-memcpy-{}", std::process::id())).expect("no NUL");
+    // SAFETY: plain POSIX calls on a segment this function creates, sizes, maps for `len` bytes and unlinks.
+    let map = |name: &std::ffi::CStr| unsafe {
+        let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
+        assert!(fd >= 0 && libc::ftruncate(fd, len as libc::off_t) == 0, "shm segment");
+        let ptr = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+        assert!(ptr != libc::MAP_FAILED, "mmap");
+        libc::close(fd);
+        ptr as *mut u8
+    };
+    let ptr = map(&name);
+    // SAFETY: `ptr` maps `len` writable bytes until the munmap below.
+    let reused_json = stat(&mut || unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len) });
+    // SAFETY: unmaps the mapping created above, once, and removes the segment (a segment can be
+    // sized only once on macOS, so the fresh runs below need the name free).
+    unsafe {
+        libc::munmap(ptr as *mut _, len);
+        libc::shm_unlink(name.as_ptr());
+    }
+    let fresh_json = stat(&mut || {
+        let ptr = map(&name);
+        // SAFETY: `ptr` maps `len` writable bytes until the munmap that follows.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len);
+            libc::munmap(ptr as *mut _, len);
+            libc::shm_unlink(name.as_ptr());
+        }
+    });
+    format!("{{\"bytes\":{len},\"frames\":{frames},\"heapToHeapMs\":{heap_json},\"reusedShmMs\":{reused_json},\"freshShmMs\":{fresh_json}}}")
+}
+
+/// The terminal's side of a `t=s` transfer, run as `--shm-consumer`: for each segment name read
+/// from stdin, map it read-only, copy its bytes out, unmap, close and unlink it.
+pub(crate) fn shm_consumer() {
+    use std::io::BufRead;
+    let mut copy = Vec::<u8>::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(name) = line else { return };
+        let Ok(name) = std::ffi::CString::new(name) else { continue };
+        // SAFETY: plain POSIX calls on a descriptor and a mapping this loop owns and releases
+        // before the next iteration; the copy stays within the `fstat` size of the mapping.
+        unsafe {
+            let fd = libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0);
+            if fd < 0 {
+                continue;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 && st.st_size > 0 {
+                let len = st.st_size as usize;
+                let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+                if map != libc::MAP_FAILED {
+                    copy.resize(len, 0);
+                    std::ptr::copy_nonoverlapping(map.cast::<u8>(), copy.as_mut_ptr(), len);
+                    libc::munmap(map, len);
+                }
+            }
+            libc::close(fd);
+            libc::shm_unlink(name.as_ptr());
+        }
+    }
+}
+
+/// A `Write` sink standing in for the terminal: it finds the `t=s` Kitty escapes in what the
+/// engine writes and forwards each segment name to the consumer process.
+pub(crate) struct RingSimSink {
+    pub(crate) pending: Vec<u8>,
+    pub(crate) consumer: std::process::ChildStdin,
+}
+
+fn b64_decode(text: &[u8]) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
+    for v in text.iter().filter_map(|&c| val(c)) {
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+impl std::io::Write for RingSimSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(start) = self.pending.windows(3).position(|w| w == b"\x1b_G") {
+            let Some(end) = self.pending[start..].windows(2).position(|w| w == b"\x1b\\").map(|e| start + e) else { break };
+            let body = &self.pending[start + 3..end];
+            if let Some(semi) = body.iter().position(|&c| c == b';') {
+                let (header, payload) = (&body[..semi], &body[semi + 1..]);
+                if header.split(|&c| c == b',').any(|kv| kv == b"t=s") {
+                    let mut name = b64_decode(payload);
+                    name.push(b'\n');
+                    self.consumer.write_all(&name)?;
+                }
+            }
+            self.pending.drain(..end + 2);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--shm-consumer") {
+        return shm_consumer();
+    }
     let t_start = Instant::now();
     let mut args = std::env::args().skip(1);
     let (mut frames, mut warmup) = (300usize, 10usize);
@@ -264,6 +482,7 @@ fn main() {
     let (mut png_path, mut json_path, mut png_scale) = (None, None, 2usize);
     let mut dsr = false;
     let mut png_tick = None::<u32>;
+    let (mut startup_probe, mut memcpy_probe_flag) = (false, false);
     while let Some(a) = args.next() {
         let mut val = || args.next().expect("flag needs a value");
         match a.as_str() {
@@ -278,10 +497,18 @@ fn main() {
             "--json" => json_path = Some(val()),
             "--png-tick" => png_tick = Some(val().parse().unwrap()),
             "--dsr" => dsr = true,
+            "--startup" => startup_probe = true,
+            "--memcpy" => memcpy_probe_flag = true,
             other => panic!("unknown flag {other}"),
         }
     }
     let stdout_mode = output == "stdout";
+    if startup_probe || memcpy_probe_flag {
+        let (w, h) = size.split_once('x').expect("--size WxH");
+        let (w, h): (u32, u32) = (w.parse().expect("width"), h.parse().expect("height"));
+        println!("{}", if startup_probe { startup_probe_json() } else { memcpy_probe_json(w, h, frames) });
+        return;
+    }
     let (width, height) = if size == "auto" {
         let s = term::size().expect("no terminal size");
         (s.px_width.max(1), s.px_height.max(1))
@@ -290,6 +517,21 @@ fn main() {
         (w.parse().unwrap(), h.parse().unwrap())
     };
     let _guard = stdout_mode.then(TermGuard::enter);
+    let mut consumer_child = None;
+    let presentation = if stdout_mode {
+        Presentation::Stdout
+    } else if output == "ring-sim" {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .arg("--shm-consumer")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the shm consumer");
+        let consumer = child.stdin.take().expect("consumer stdin");
+        consumer_child = Some(child);
+        Presentation::Writer(Box::new(RingSimSink { pending: Vec::new(), consumer }))
+    } else {
+        Presentation::Discard
+    };
 
     let tick_cell = std::cell::Cell::new(None::<Signal<u32>>);
     let lines_cell = std::cell::RefCell::new(Vec::<Signal<String>>::new());
@@ -298,7 +540,7 @@ fn main() {
             width,
             height,
             transport: if transport == "direct" { TransportMode::Direct } else { TransportMode::Shm },
-            presentation: if stdout_mode { Presentation::Stdout } else { Presentation::Discard },
+            presentation,
             // Partial emission follows VEXART_PARTIAL_EMIT: on by default, 0|false|off opt out, force skips the probe.
             ..AppConfig::from_env()
         },
@@ -309,10 +551,18 @@ fn main() {
                 *lines_cell.borrow_mut() = sigs;
                 el
             }
-            "heavy-bg" | "long-list" => {
+            "heavy-bg" | "long-list" | "shadows" | "blur-small" | "blur-medium" | "blur-large" | "blur-regions" => {
                 let tick = create_signal(0u32);
                 tick_cell.set(Some(tick));
-                if scene == "heavy-bg" { heavy_bg(width, height, tick) } else { long_list(width, height, tick) }
+                match scene.as_str() {
+                    "heavy-bg" => heavy_bg(width, height, tick),
+                    "long-list" => long_list(width, height, tick),
+                    "shadows" => shadows(width, height, tick, 400),
+                    "blur-small" => blur(width, height, tick, 4.0, 4),
+                    "blur-medium" => blur(width, height, tick, 16.0, 4),
+                    "blur-large" => blur(width, height, tick, 48.0, 4),
+                    _ => blur(width, height, tick, 16.0, 12),
+                }
             }
             _ => {
                 let tick = (scene != "dashboard-static").then(|| create_signal(0u32));
@@ -343,6 +593,7 @@ fn main() {
         app.core().observe_terminal_input(&input);
     };
     let ring = app.uses_shm_ring();
+    let sim = output == "ring-sim";
     let drain = |app: &App| {
         if !ring {
             return;
@@ -350,7 +601,13 @@ fn main() {
         let deadline = Instant::now();
         while !app.shm_ring_drained() {
             assert!(deadline.elapsed().as_secs() < 10, "shm ring did not drain");
-            std::thread::yield_now();
+            // A consumer in another process unlinks on its own schedule; sleeping keeps this wait
+            // from burning the CPU the figures count.
+            if sim {
+                std::thread::sleep(std::time::Duration::from_micros(20));
+            } else {
+                std::thread::yield_now();
+            }
         }
     };
 
@@ -375,6 +632,7 @@ fn main() {
 
     let (mut s_total, mut s_layout, mut s_build, mut s_submit, mut s_present, mut s_e2e) =
         (Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames));
+    let (mut s_readback, mut s_encode, mut s_shm, mut s_write) = (Stat::new(frames), Stat::new(frames), Stat::new(frames), Stat::new(frames));
     let (mut batches, mut glyphs, mut payload) = (0u32, 0u32, 0u64);
     let mut segments = 0u32;
     let mut phase_allocs = [0u64; 4];
@@ -384,6 +642,7 @@ fn main() {
     let trace = std::env::var_os("VEXART_ALLOC_TRACE").is_some();
     #[cfg(feature = "count-alloc")]
     vexart_rs::alloc_count::trace_arm(trace);
+    let (cpu0, wall0) = (sys::cpu_times(), Instant::now());
     for n in 0..frames {
         let t = Instant::now();
         mutate(&app, warmup + 1 + n);
@@ -396,6 +655,11 @@ fn main() {
                 s_build.v.push(ft.build_ns as f64 / 1e6);
                 s_submit.v.push(ft.submit_ns as f64 / 1e6);
                 s_present.v.push(ft.present_ns as f64 / 1e6);
+                let stats = app.last_present_stats();
+                s_readback.v.push(stats.readback_us as f64 / 1e3);
+                s_encode.v.push(stats.encode_us as f64 / 1e3);
+                s_shm.v.push(stats.shm_prepare_us as f64 / 1e3);
+                s_write.v.push(stats.write_us as f64 / 1e3);
                 (batches, glyphs, payload) = (ft.batches, ft.glyphs, ft.payload_bytes);
                 segments = ft.segments;
                 for (acc, a) in phase_allocs.iter_mut().zip(ft.allocs) {
@@ -410,6 +674,8 @@ fn main() {
         }
         drain(&app);
     }
+    let (cpu1, wall) = (sys::cpu_times(), wall0.elapsed().as_secs_f64());
+    let (cpu_user, cpu_sys) = (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1);
     let allocs_per_frame = (allocs() - allocs_before) as f64 / frames as f64;
     #[cfg(feature = "count-alloc")]
     if trace {
@@ -441,6 +707,8 @@ fn main() {
 \"scope\":\"{}\",\"frames\":{frames},\"warmup\":{warmup},\"framesEmitted\":{emitted},\"framesSkipped\":{skipped},\"nodes\":{nodes},\
 \"startupToFirstFrameMs\":{startup_ms:.1},\"firstFrameMs\":{{\"layout\":{:.2},\"build\":{:.2},\"submit\":{:.2},\"present\":{:.2}}},\
 \"frameMs\":{{\"total\":{},\"layout\":{},\"build\":{},\"submit\":{},\"present\":{},\"e2e\":{}}},\
+\"presentMs\":{{\"readback\":{},\"encode\":{},\"shmPrepare\":{},\"write\":{}}},\
+\"cpu\":{{\"msPerFrame\":{:.3},\"userMsPerFrame\":{:.3},\"sysMsPerFrame\":{:.3},\"wallMsPerFrame\":{:.3},\"cores\":{:.3}}},\
 \"batches\":{batches},\"segments\":{segments},\"glyphs\":{glyphs},\"payloadBytes\":{payload},\
 \"allocsPerFrame\":{allocs_per_frame:.1},\"allocsPerFramePhases\":{{\"layout\":{:.1},\"build\":{:.1},\"submit\":{:.1},\"present\":{:.1}}},\
 \"rssMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0},\"peak\":{:.0}}},\
@@ -449,11 +717,24 @@ fn main() {
         if dsr { "end-to-end (consumer status reply)" } else { "producer-only (no consumer)" },
         first.layout_ns as f64 / 1e6, first.build_ns as f64 / 1e6, first.submit_ns as f64 / 1e6, first.present_ns as f64 / 1e6,
         s_total.json(), s_layout.json(), s_build.json(), s_submit.json(), s_present.json(), s_e2e.json(),
+        s_readback.json(), s_encode.json(), s_shm.json(), s_write.json(),
+        (cpu_user + cpu_sys) * 1e3 / frames as f64, cpu_user * 1e3 / frames as f64, cpu_sys * 1e3 / frames as f64, wall * 1e3 / frames as f64, (cpu_user + cpu_sys) / wall,
         phase_allocs[0] as f64 / frames as f64, phase_allocs[1] as f64 / frames as f64, phase_allocs[2] as f64 / frames as f64, phase_allocs[3] as f64 / frames as f64,
         mb(mem_init.0), mb(mem_first.0), mb(mem_warm.0), mb(mem_end.0), mb(peak),
         mb(mem_init.1), mb(mem_first.1), mb(mem_warm.1), mb(mem_end.1),
     );
     drop(app);
+    if let Some(mut child) = consumer_child {
+        let _ = child.wait();
+        // SAFETY: `getrusage` fills the zeroed struct it is given.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage);
+            usage
+        };
+        let ms = |t: libc::timeval| (t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3) / (frames + warmup + 1) as f64;
+        eprintln!("consumer (emulated terminal) cpu per frame: user {:.3} ms, sys {:.3} ms", ms(usage.ru_utime), ms(usage.ru_stime));
+    }
     match json_path {
         Some(p) => std::fs::write(p, json).unwrap(),
         None if stdout_mode => eprintln!("VEXART_RS_JSON {json}"),
