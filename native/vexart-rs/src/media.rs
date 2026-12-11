@@ -381,6 +381,7 @@ impl Loader {
             .name("vexart-image-decode".into())
             .stack_size(512 * 1024)
             .spawn(move || {
+                crate::qos::set_current_thread_utility();
                 while let Ok(job) = jrx.recv() {
                     let result = decode_contained(&job.src, decode);
                     if rtx.send(Reply { src: job.src, result }).is_err() {

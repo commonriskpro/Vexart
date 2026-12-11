@@ -8,6 +8,7 @@
 // layout (`5065e84`) impossible by construction.
 
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use super::{Context, FontHandle, TargetId};
 use crate::error::{Error, Result};
@@ -26,9 +27,17 @@ const BATCH_VERSION: u32 = 1;
 const BATCH_HEADER_BYTES: usize = 16;
 const BATCH_ITEM_BYTES: usize = 32;
 
-/// Font database (created on first use: scanning system fonts is expensive) and MSDF atlas.
+/// Font database and MSDF atlas.
+///
+/// Scanning the system fonts costs ~10 ms, so `new` starts the scan on its own thread (the
+/// caller goes on to create the GPU device and pipelines meanwhile) and the first consumer of
+/// `fonts()` joins it, waiting only for what has not finished yet. `TextState` owns that
+/// thread: `Drop` joins it, so no scan outlives the context that started it.
 pub(crate) struct TextState {
     fonts: Option<FontSystem>,
+    /// The scan in flight; `None` once adopted into `fonts` (or if the spawn failed, in
+    /// which case the scan simply runs on first use, as it always did).
+    scan: Option<JoinHandle<FontSystem>>,
     atlas: MsdfAtlasManager,
     /// Glyph instances of the last `render_text_batch`, kept so a steady frame reuses the
     /// allocation instead of growing a new `Vec`.
@@ -37,20 +46,38 @@ pub(crate) struct TextState {
 
 impl TextState {
     pub(crate) fn new() -> Self {
+        // If the thread cannot be spawned the scan stays lazy: correct, only without the head start.
+        let scan = std::thread::Builder::new()
+            .name("vexart-font-scan".into())
+            .spawn(|| {
+                crate::qos::set_current_thread_utility();
+                FontSystem::new()
+            })
+            .ok();
         Self {
             fonts: None,
+            scan,
             atlas: MsdfAtlasManager::new(),
             glyph_scratch: Vec::new(),
         }
     }
 
-    /// The font system, scanning the system fonts the first time.
+    /// The font system: waits for the background scan if it is still running.
     fn fonts(&mut self) -> &mut FontSystem {
+        self.adopt_scan();
         self.fonts.get_or_insert_with(FontSystem::new)
+    }
+
+    /// Take the result of the background scan. A panic on that thread already surfaced
+    /// there; the scan is then redone on the caller's thread, which reports it again.
+    fn adopt_scan(&mut self) {
+        let Some(scan) = self.scan.take() else { return };
+        self.fonts = scan.join().ok();
     }
 
     /// Both halves at once, for code that lends one to layout while filling the other.
     fn split(&mut self) -> (&mut FontSystem, &mut MsdfAtlasManager) {
+        self.adopt_scan();
         (self.fonts.get_or_insert_with(FontSystem::new), &mut self.atlas)
     }
 
@@ -239,6 +266,15 @@ fn target_dims(pctx: &PaintContext, target: TargetId, fallback_when_missing: boo
         (if w <= 0.0 { 1920.0 } else { w }, if h <= 0.0 { 1080.0 } else { h })
     } else {
         (w, h)
+    }
+}
+
+impl Drop for TextState {
+    fn drop(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            // The result is not wanted; a panic on the thread already surfaced there.
+            let _ = scan.join();
+        }
     }
 }
 
