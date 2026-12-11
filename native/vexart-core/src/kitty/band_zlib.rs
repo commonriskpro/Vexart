@@ -66,6 +66,16 @@ const MAX_WORKERS: usize = 3;
 /// this the wake-up latency of a parked thread costs more than the serial pass.
 const PARALLEL_MIN_BYTES: usize = 1024 * 1024;
 
+/// Pool threads that help the caller with a copy into a freshly created SHM segment. The
+/// copy is bound by first-touch page faults (one per 16 KiB page, about 500 per 1080p
+/// frame), and the kernel serializes those on the segment's one VM object: a second thread
+/// still shortens the copy, the third and fourth only spin on the lock. Measured on the
+/// 1080p dashboard (8-core Apple silicon, 1500 frames, SHM present): with the caller and
+/// three helpers the copy took 0.52 ms and the process 2.5 ms of CPU per frame (1.8 ms of
+/// it system time); with one helper 0.60 ms and 1.7 ms (1.1 ms system); serially 0.82 ms
+/// and 1.4 ms. One helper keeps nearly all the latency gain for little of the CPU.
+const COPY_HELPERS: usize = 1;
+
 /// Granularity of a parallel copy.
 const COPY_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -487,6 +497,12 @@ impl BandCompressor {
     /// has finished. Without workers (a single core, or no thread could be spawned) the
     /// caller runs them all.
     pub(crate) fn for_each(&mut self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.for_each_with(count, usize::MAX, f);
+    }
+
+    /// `for_each` waking at most `max_helpers` pool threads: the caller and those helpers
+    /// share the items.
+    pub(crate) fn for_each_with(&mut self, count: usize, max_helpers: usize, f: &(dyn Fn(usize) + Sync)) {
         if count == 0 {
             return;
         }
@@ -508,7 +524,7 @@ impl BandCompressor {
             panicked: AtomicBool::new(false),
         });
         // The caller takes a share of the work, so wake at most `count - 1` workers.
-        self.pool.dispatch(&job, count - 1);
+        self.pool.dispatch(&job, (count - 1).min(max_helpers));
         job.work(&mut self.deflater);
         job.wait();
         if job.panicked.load(Ordering::Relaxed) {
@@ -706,7 +722,7 @@ impl BandZlib {
         }
         let base = dst.as_mut_ptr() as usize;
         let chunks = src.len().div_ceil(COPY_CHUNK_BYTES);
-        self.compressor().for_each(chunks, &|index| {
+        self.compressor().for_each_with(chunks, COPY_HELPERS, &|index| {
             let start = index * COPY_CHUNK_BYTES;
             let end = (start + COPY_CHUNK_BYTES).min(src.len());
             // SAFETY: chunks are disjoint ranges of `dst`, which `for_each` keeps

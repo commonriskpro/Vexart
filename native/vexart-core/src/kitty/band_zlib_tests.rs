@@ -371,6 +371,24 @@ fn for_each_runs_every_item_once_and_surfaces_a_panicking_item() {
 }
 
 #[test]
+fn for_each_with_wakes_no_more_helpers_than_asked_and_still_runs_every_item_once() {
+    let mut compressor = BandCompressor::with_workers(3);
+    for max_helpers in [0usize, 1, 2] {
+        let hits: Vec<AtomicUsize> = (0..32).map(|_| AtomicUsize::new(0)).collect();
+        let threads = Mutex::new(HashSet::new());
+        compressor.for_each_with(hits.len(), max_helpers, &|index| {
+            hits[index].fetch_add(1, Ordering::Relaxed);
+            threads.lock().unwrap().insert(std::thread::current().id());
+            // Long enough for every woken helper to claim an item.
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        });
+        assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1), "{max_helpers} helpers");
+        let used = threads.lock().unwrap().len();
+        assert!(used <= max_helpers + 1, "{used} threads ran items with {max_helpers} helpers allowed");
+    }
+}
+
+#[test]
 fn a_band_mixing_flat_and_incompressible_data_keeps_its_sync_flush() {
     // Regression: a band whose compressed size outgrew the first output buffer, after the
     // compressor had consumed all its input, used to come back without the sync marker, which
