@@ -58,12 +58,12 @@ Vexart implements exactly 21 GPU pipeline command kinds indexed in `native/vexar
 | **12** | `gradient_linear` | `gradient_linear.wgsl` | **80B** (`BridgeLinearGradientInstance`) | 2-stop arbitrary angle linear gradients |
 | **13** | `gradient_radial` | `gradient_radial.wgsl` | **80B** (`BridgeRadialGradientInstance`) | 2-stop centered radial gradients |
 | **14** | `gradient_conic` | `gradient_conic.wgsl` | **48B** (`ConicGradientInstance`) | Angular sweep / conic gradients |
-| **15** | `backdrop_blur` | `backdrop_blur.wgsl` | **32B** (`BackdropBlurInstance`) | Separable Gaussian blur sampling backdrop |
+| **15** | `backdrop_blur` | `backdrop_blur.wgsl` | **32B** (`BackdropBlurInstance`) | Separable Gaussian blur pass (several modes, see 5) |
 | **16** | `backdrop_filter` | `backdrop_filter.wgsl`| **48B** (`BackdropFilterInstance`) | Color matrix filters (brightness/contrast) |
 | **17** | `image_mask` | `image_mask.wgsl` | **64B** (`ImageMaskInstance`) | Alpha masking texture with rounded shapes |
 | **18** | `glyph` | `msdf_text.wgsl` | **64B** (`MsdfGlyphInstance`) | MSDF vector font typography |
 | **19** | `self_filter` | `self_filter.wgsl` | **48B** (`SelfFilterInstance`) | Element-level CSS self-filters |
-| **20** | `shadow` | `shadow.wgsl` | **80B** (`BridgeShadowInstance`) | Analytic Gaussian drop and inset shadows |
+| **20** | `shadow` | `shadow.wgsl` | **80B** (`BridgeShadowInstance`) | Loop-free closed-form Gaussian-blurred rounded-rect drop shadow (see 3.4) |
 
 > **Prohibition Invariant (`cmd_kind` 9 & 10)**:
 > In `paint::dispatch` (`native/vexart-core/src/paint/mod.rs`), `cmd_kind` 9 (`image`) and 10 (`image_transform`) are **strictly prohibited** in the direct render graph buffer. If encountered, dispatch immediately aborts with an error. Image layers are managed exclusively through the compositing operations (`Context::composite_*` image layer methods) to preserve correct z-ordering and target lifecycle.
@@ -112,13 +112,19 @@ Instance structures are marked `#[repr(C)]` and implement `bytemuck::Pod`:
 - **`BridgeGlowInstance` (48 Bytes)**:
   `x, y, w, h` (16B), `r, g, b, a` (16B), `radius` (4B), `intensity` (4B), `_pad` (8B).
 - **`BridgeShadowInstance` (80 Bytes)**:
-  `x, y, w, h` (16B), `color_r, color_g, color_b, color_a` (16B), `offset_x, offset_y, blur, spread` (16B), `corner_radius` (4B), `inset_flag` (4B), `_pad` (8B).
+  `x, y, w, h` (16B, the padded quad), `color_r, color_g, color_b, color_a` (16B), `radius_tl, radius_tr, radius_br, radius_bl` (16B), `box_w, box_h, offset_x, offset_y` (16B), `blur` (4B), `_pad` (12B). There is no spread and no inset shadow.
 - **`BridgeLinearGradientInstance` (80 Bytes)**:
   `x, y, w, h` (16B), `from_r, from_g, from_b, from_a` (16B), `to_r, to_g, to_b, to_a` (16B), `angle_degrees` (4B), `_pad` (28B).
 - **`BridgeRadialGradientInstance` (80 Bytes)**:
   `x, y, w, h` (16B), `from_r, from_g, from_b, from_a` (16B), `to_r, to_g, to_b, to_a` (16B), `radius_fraction` (4B), `_pad` (28B).
 - **`BridgeImageTransformInstance` (48 Bytes)**:
   `x, y, w, h` (16B), `image_handle` (8B), `m00..m22` packed 3x3 transform (24B).
+
+### 3.4 Box shadows
+
+`shadow.wgsl` evaluates a closed form of the Gaussian blur of the (per-corner) rounded rectangle, with no loops, instead of feeding an SDF distance to a Gaussian. `blur` is the CSS blur radius and the standard deviation is `sigma = blur / 2`: the shadow is 50 % of its colour on the box edge, 16 % one sigma outside and 2 % two sigma outside, and the inside of a box wider than about `4 sigma` is fully opaque. The result is the product of two terms. The blur of the plain rectangle is separable, two differences of error functions (Abramowitz-Stegun 7.1.27, error under 5e-4): exact for any box size, including a box thinner than the blur, and for a sharp corner. Inside a corner's `radius x radius` square that value is scaled by the fraction of the sharp corner's blur that survives the rounding, `halfplane(sd_rounded) / halfplane(sd_sharp)` with `halfplane(d) = 0.5 * erfc(d / (sigma * sqrt(2)))` the blur of a half-plane at signed distance `d` (the ratio is 1 away from the corners and for `radius = 0`, and exact where the corner is wide next to the blur and the edge is locally straight). Each pixel uses the radius of its quadrant's corner. This replaces an exact row-integral version (error function per row, 4 to 8 midpoint samples per corner band, after Evan Wallace's "fast rounded rectangle shadows"), which was within 3 levels of the true blur but made the 400-box `shadows` scene 76 % slower than the original falloff; the closed form is within about 3 % of it on that scene and on the dashboard it is unmeasurable. The price is accuracy at rounded corners only: 10 to 14 levels at most on ordinary rounded boxes and about 21 on a pill whose corners are as wide as the box (mean error 0.2 to 3 levels), against 150 to 204 (mean 29 to 63) for the Gaussian-of-SDF falloff it also replaced; a sharp box is within 0.7 level.
+
+A pixel is a box filter, about a Gaussian of `0.3` px, and that is added to sigma in quadrature: a zero blur is a one-pixel anti-aliased copy of the shape with no division by zero, and an 8 px blur changes by 0.1 %. The quad extends `ceil(1.5 * blur) + 1` px beyond the box and offset (`3 sigma` plus the anti-aliased fringe); the frontend (`shadow_pad` in `vexart-rs/src/paint.rs`) and the shader compute it from `blur` independently and must change together. Accuracy is measured against a supersampled CPU blur of the exact mask by `native/vexart-core/tests/shadow_accuracy.rs` (`--features gpu-tests`), with the original falloff replayed alongside. Glow is a separate, stylised falloff and unchanged.
 
 ---
 
@@ -143,6 +149,81 @@ To prevent high-water mark bloat from permanently hoarding VRAM:
    - Rust frees the oversized buffer.
    - Reallocates the base 2 MB vertex buffer.
    - Returns unused VRAM to the host OS.
+
+---
+
+## 5. Backdrop Blur & Effect Intermediates
+
+`Context::filter_backdrop` (`composite/effects.rs`, `render_effect_chain`) and `Context::capture_backdrops`
+(see "Backdrop sets" below) blur a region and optionally colour-filter it, in one command encoder and one
+submit; both run `composite/filter_batch.rs`. The region is the box's own rectangle, so the blur never reads
+or writes outside it; texels beyond its edge repeat the edge texel.
+
+**Kernel.** A separable Gaussian, `sigma = max(radius / 2, 0.75)` px, truncated at about `radius`
+(2 sigma), radius clamped to 32, always two render passes of `shaders/backdrop_blur_core.wgsl` (one
+pipeline per instance layout; the instance's `mode` selects the pass; `backdrop_blur.wgsl` is the 32-byte wire
+kind 15 entry, `backdrop_blur_atlas.wgsl` the 64-byte batched one). It is evaluated on a grid `factor` times coarser
+than the image (`BlurPlan`): `factor` is 1 up to 8 px, then `max(2, radius / 6, radius / 8.5 + 1)`
+(2 at 9-16 px, 5 at 30-32 px), which keeps `sigma` at 2.8 grid texels or more and the taps per side
+at 8 or fewer.
+
+| radius | pass 1 | pass 2 |
+|---|---|---|
+| <= 8 | horizontal, one texel load per tap (colour is weighted by alpha, so it is premultiplied per texel), full size, premultiplied output | vertical over that image, two taps per bilinear fetch, straight alpha |
+| > 8 | horizontal and downsample: each tap is the box average of `factor` x `factor` source texels, output `ceil(w / factor)` x `ceil(h / factor) + 2` (a border row above and below holds the repeated edge rows) | the same vertical pass, drawn at full size: the bilinear fetch is the upsample |
+
+The weights and offsets (and the merging of tap pairs into one bilinear fetch,
+`(p a + q b) / (a + b)`) are computed in the vertex stage (6 invocations per pass), not per pixel,
+and reach the fragment stage as flat values: no `exp()` per tap per pixel. Edge texels repeat beyond
+the region, as before; translucent edges keep their colour. Accuracy against the former
+full-resolution kernel is checked by `vexart-rs/tests/blur_accuracy.rs` (`--features gpu-tests`):
+<= 1.6 levels for whole-texel radii up to 8 px, <= 8 levels max / 0.6 mean for the reduced ones on an
+adversarial pattern (a hard truncation at 2 sigma rings; the engine is about as far from the 4-sigma
+Gaussian as that truncated kernel is).
+
+**Intermediates** (the blur's temporary, the filter's output) come from the texture pool and go
+back to it once the submission that reads them is recorded; the horizontal pass of a reduced blur
+writes a texture `1 / factor^2` the size of the region.
+
+**Backdrop sets** (`composite/backdrop.rs`, `composite/filter_batch.rs`). The Metal driver keeps ~2 MB of
+its own memory per render pass until the GPU retires it, whatever the size of the pass, and a backdrop box
+used to cost about six passes (end the layer, copy, two blur passes, mask, composite) plus a submit of the
+whole target: 12 blurred panels were ~75 passes and ~250 MB. Boxes that see the same pixels now share
+everything:
+
+1. `Context::capture_backdrops(target, &[BackdropBox])` submits the target's open layer (so the snapshot
+   holds everything drawn so far), copies every box's region to straight alpha into one atlas (the snapshot,
+   one pass), filters all the boxes in the same passes (`FilterJob`s: one instanced draw per stage, each
+   instance reads its own region of the source and writes its own region of the destination, edge texels
+   repeating inside the region so neighbours never mix) and reopens the layer (`LoadMode::Load`, same
+   scissor). Stages no box needs are not recorded: a blur-only set is three passes however many boxes it has
+   (snapshot, horizontal, vertical), a set with a colour filter four. Atlases are packed in rows
+   (`shelf_pack`), split in more than one set of textures only when they exceed the device's texture limit.
+2. `Context::draw_backdrop(target, set, index)` draws one box as a quad in the layer's open pass
+   (`backdrop_composite.wgsl`: texel-for-texel copy, corners rounded by the SDF of `image_mask.wgsl`, the blend
+   of the image pipeline). It records no pass of its own, so the box lands in paint order among the draws
+   before and after it.
+3. `Context::release_backdrops(set)` returns the atlases to the pool. A layer that drew the set holds them
+   until it is submitted (`ActiveLayerRecord::backdrop_sets`, as `retained_sources` does for targets), so a
+   set may be released right after its last box was drawn, and a pooled atlas can never be overwritten before
+   the pass that samples it ran. This replaced `composite/in_flight.rs` (a hard bound of 16 passes in
+   flight): with the pass count small there is nothing to bound.
+
+**The invariant** (documented on `capture_backdrops`, kept by the frontend): the snapshot is the target as it
+was at capture, so a box may share a set only if nothing drawn to the target between the capture and the
+moment the box is drawn touches the box's region. The frontend's plan builder (`vexart-rs/src/paint.rs`,
+`OpenGroup`) keeps, per surface, the regions painted since the group's first box (every shape through
+`order`, text with its glyph overhang, images, composited surfaces, and the boxes' own regions) and puts a
+box in the group only if its region intersects none of them; otherwise it starts a new group, whose
+snapshot includes what was painted. A box inside an offscreen surface (opacity group, transform, rounded
+clip) groups on that surface's target, and the parent's group resumes after the surface is composited,
+with the composited quad counted as painted. `vexart-rs/tests/backdrop_groups.rs` pins the rule down
+(no GPU); `src/app.rs` renders scenes with the rule, with sharing disabled, and with sharing forced past
+what it allows, and compares pixels (equal, equal, different). `BackdropStats` (captures, snapshots,
+passes, draws; `Context::backdrop_stats`) exposes the counters.
+
+The old per-image entry points (`copy_region_to_image`, `filter_backdrop`, `mask_rounded_rect`) remain for
+surface filters and other callers; `filter_backdrop` is the same batch machinery with one image.
 
 ---
 

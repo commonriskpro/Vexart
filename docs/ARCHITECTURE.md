@@ -17,7 +17,8 @@ commands into a typed `CommandBuffer` and submits them to a render target.
 
 - **Paint**: WGPU pipelines (rounded rectangles, shadows, gradients, glow, backdrop blur and filters, transforms,
   polygons, curves), MSDF text, image and canvas textures. Headless: offscreen `Rgba8Unorm` targets, no window.
-- **Composite**: layer targets, damage planning, readback.
+- **Composite**: layer targets, damage planning, readback, backdrop sets (boxes that see the same pixels share
+  one snapshot and a few filter passes; the frontend decides which boxes may, see NATIVE-ENGINE.md section 5).
 - **Kitty transport**: frame encoding, shared-memory ring and direct (zlib, banded) payloads, partial
   (dirty-region) emission behind a runtime capability probe.
 - **Public surface**: `Context`, `Error`, handle types, `CommandBuffer` and `wire`; everything else is crate-private.
@@ -40,6 +41,9 @@ Usage and measurements: [native/vexart-rs/README.md](../native/vexart-rs/README.
 ## Boundaries
 
 - `vexart-rs` depends on the public API of `vexart-core` only.
+- Backdrop filters split the work along that line: the frontend knows rects and paint order and groups boxes
+  that may share a snapshot (`paint.rs`); the engine snapshots, filters and draws a group
+  (`capture_backdrops`, `draw_backdrop`, `release_backdrops`) and does not check the grouping.
 - Both crates depend on nothing outside `native/` except the root `LICENSE` (`license-file`).
 - Both are `publish = false`.
 
