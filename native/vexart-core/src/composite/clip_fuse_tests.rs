@@ -46,7 +46,7 @@ fn read_tex(pctx: &PaintContext, target: u64, w: u32, h: u32) -> Vec<u8> {
     slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
     let _ = pctx.wgpu.device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv().unwrap().unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h { let s = (y * bpr) as usize; out.extend_from_slice(&data[s..s + (w * 4) as usize]); }
     drop(data);

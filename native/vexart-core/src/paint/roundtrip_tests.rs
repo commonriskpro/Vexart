@@ -90,6 +90,7 @@ fn test_paint_dispatch_single_rect() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let graph = build_single_rect_graph(0.0, 0.0, 64.0, 64.0, 1.0, 0.0, 0.0, 1.0);

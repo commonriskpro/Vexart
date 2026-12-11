@@ -98,7 +98,7 @@ fn read_texture(pctx: &PaintContext, texture: &wgpu::Texture) -> Option<Vec<u8>>
     });
     let _ = pctx.wgpu.device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv().ok()?.ok()?;
-    let data = slice.get_mapped_range().to_vec();
+    let data = slice.get_mapped_range().unwrap().to_vec();
     buf.unmap();
     Some(data)
 }

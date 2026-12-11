@@ -18,7 +18,7 @@ categories = ["command-line-interface", "graphics", "rendering"]
 name = "vexart_core"            # rlib
 
 [dependencies]
-wgpu   = "29.0.1"   # GPU rendering — upgrade from bridge's pinned 26
+wgpu   = "31.0.1"   # GPU rendering
 pollster = "0.4"    # minimal sync executor to block on wgpu async — kept from old bridge
 bytemuck = { version = "1.25", features = ["derive"] } # Pod/Zeroable for instance buffers
 nix    = { version = "0.29", default-features = false, features = ["mman", "fs"] } # POSIX SHM only
@@ -44,6 +44,9 @@ required-features = ["bench-internals"]
 [features]
 gpu-tests = [] # gated tests requiring a real WGPU adapter (run with --features gpu-tests)
 bench-internals = [] # exposes `bench_support` so benches can reach encoder internals; never enabled in release builds
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2" # QoS class of the background threads (`qos.rs`)
 
 [dev-dependencies]
 libc = "0.2" # the present_probe example's mach task_info call

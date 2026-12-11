@@ -151,9 +151,9 @@ fn test_dispatch_backdrop_blur_returns_ok() {
         w: 2.0,
         h: 2.0,
         blur_radius: 4.0,
-        _pad0: 0.0,
-        _pad1: 0.0,
-        _pad2: 0.0,
+        mode: 0.0,
+        scale: 1.0,
+        _pad: 0.0,
     };
     let payload = bytemuck::bytes_of(&instance).to_vec();
     let buf = make_graph_buf(15, &payload);

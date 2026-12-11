@@ -84,6 +84,7 @@ fn test_registry_create_real_target() {
         power_preference: wgpu::PowerPreference::default(),
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("no adapter");
     let (device, _queue) =
@@ -94,6 +95,7 @@ fn test_registry_create_real_target() {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: Default::default(),
+            default_queue: Default::default(),
         }))
         .expect("device");
 
@@ -132,6 +134,7 @@ fn test_begin_layer_nested_error() {
         power_preference: wgpu::PowerPreference::default(),
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("no adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -141,6 +144,7 @@ fn test_begin_layer_nested_error() {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: Default::default(),
+        default_queue: Default::default(),
     }))
     .expect("device");
 
@@ -174,6 +178,7 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
         power_preference: wgpu::PowerPreference::default(),
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("no adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -183,6 +188,7 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: Default::default(),
+        default_queue: Default::default(),
     }))
     .expect("device");
 
@@ -260,6 +266,7 @@ fn test_invalid_handle_errors() {
         power_preference: wgpu::PowerPreference::default(),
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("no adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -269,6 +276,7 @@ fn test_invalid_handle_errors() {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: Default::default(),
+        default_queue: Default::default(),
     }))
     .expect("device");
 
@@ -292,6 +300,7 @@ fn test_create_target_limits() {
         power_preference: wgpu::PowerPreference::default(),
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("no adapter");
     let (device, _queue) =
@@ -302,6 +311,7 @@ fn test_create_target_limits() {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: Default::default(),
+            default_queue: Default::default(),
         }))
         .expect("device");
 

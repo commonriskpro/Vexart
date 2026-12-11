@@ -61,6 +61,7 @@ impl WgpuContext {
                     power_preference: wgpu::PowerPreference::default(),
                     compatible_surface: None,
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 })
                 .await
             {
@@ -71,6 +72,7 @@ impl WgpuContext {
                         power_preference: wgpu::PowerPreference::default(),
                         compatible_surface: None,
                         force_fallback_adapter: true,
+                        apply_limit_buckets: false,
                     })
                     .await
             }
@@ -96,6 +98,7 @@ impl WgpuContext {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: Default::default(),
+            default_queue: Default::default(),
         }))
         .map_err(|e| Error::GpuInit(format!("failed to create WGPU device: {e:?}")))?;
 

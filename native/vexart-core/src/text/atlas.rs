@@ -53,6 +53,7 @@ impl AtlasRegistry {
                 // Tests read atlases back; release builds never do.
                 | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -355,6 +356,7 @@ mod tests {
                     power_preference: wgpu::PowerPreference::default(),
                     compatible_surface: None,
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 })
                 .await
             {
@@ -365,6 +367,7 @@ mod tests {
                         power_preference: wgpu::PowerPreference::default(),
                         compatible_surface: None,
                         force_fallback_adapter: true,
+                        apply_limit_buckets: false,
                     })
                     .await
             }
@@ -379,6 +382,7 @@ mod tests {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: Default::default(),
+            default_queue: Default::default(),
         })) {
             Ok(pair) => pair,
             Err(_) => return,
@@ -502,6 +506,7 @@ mod tests {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: Default::default(),
+            default_queue: Default::default(),
         })) else {
             return;
         };
@@ -564,7 +569,7 @@ mod tests {
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         rx.recv().unwrap().unwrap();
-        let texels = buffer.slice(..).get_mapped_range().to_vec();
+        let texels = buffer.slice(..).get_mapped_range().unwrap().to_vec();
 
         let mut expected: Vec<u8> = [0u8, 0, 0, 255].repeat((w * h) as usize);
         for row in 0..3usize {

@@ -43,7 +43,7 @@ pub(crate) fn create(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: stride,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
@@ -72,7 +72,7 @@ pub(crate) fn create(
                         format: wgpu::VertexFormat::Uint32x4,
                     },
                 ],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,

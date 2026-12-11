@@ -94,7 +94,7 @@ fn create_with_blend(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<
                     crate::paint::instances::BridgeImageTransformInstance,
                 >() as u64,
@@ -132,7 +132,7 @@ fn create_with_blend(
                         format: wgpu::VertexFormat::Float32,
                     },
                 ],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,

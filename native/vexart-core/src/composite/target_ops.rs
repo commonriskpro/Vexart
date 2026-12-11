@@ -74,12 +74,17 @@ pub(crate) fn target_end_layer(pctx: &mut PaintContext, handle: u64) -> Result<(
     // Extract queue pointer before borrowing pctx.targets.
     // SAFETY: pctx.wgpu.queue is stable; the raw pointer is valid for this call.
     let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue as *const wgpu::Queue;
-    let res = pctx.targets.end_layer(unsafe { &*queue_ptr }, handle).map(|retained| {
+    let res = pctx.targets.end_layer(unsafe { &*queue_ptr }, handle).map(|ended| {
         let current_frame = pctx.frame;
-        for rec in retained {
+        for rec in ended.retained {
             let (texture, view, width, height) = rec.into_texture_and_view();
             pctx.texture_pool
                 .release(texture, view, width, height, current_frame);
+        }
+        // The submission samples the atlases of the backdrop sets it drew: a release that
+        // asked to wait for it completes now.
+        for set in ended.backdrop_sets {
+            crate::composite::backdrop::layer_ended(pctx, set);
         }
     });
     pctx.on_frame_complete();

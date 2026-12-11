@@ -31,7 +31,7 @@ pub(crate) fn create(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<crate::paint::instances::BackdropFilterInstance>()
                     as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
@@ -55,7 +55,7 @@ pub(crate) fn create(
                         format: wgpu::VertexFormat::Float32x4,
                     },
                 ],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
