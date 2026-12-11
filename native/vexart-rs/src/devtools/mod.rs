@@ -273,7 +273,8 @@ impl Devtools {
     }
 
     /// Account for a frame (or the absence of one) the loop just ran and answer the waits it satisfies.
-    pub fn after_frame(&mut self, app: &App, frame: Option<FrameTimes>) {
+    /// `deferred` is a dirty frame that frame pacing is holding back: the app is not idle.
+    pub fn after_frame(&mut self, app: &App, frame: Option<FrameTimes>, deferred: bool) {
         self.record(frame);
         self.recheck = false;
         if self.waiters.is_empty() {
@@ -281,6 +282,7 @@ impl Devtools {
         }
         let now = Instant::now();
         let busy = frame.is_some()
+            || deferred
             || app.next_timer_in(now).is_some_and(|d| d.is_zero())
             || app.next_animation_in(now).is_some_and(|d| d.is_zero());
         let mut done = Vec::new();

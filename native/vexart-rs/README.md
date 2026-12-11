@@ -131,6 +131,18 @@ for WGPU. Local terminals use shared-memory transport, SSH uses direct. Inside t
 direct (the tmux placeholder transport is not wired here, and tmux is out of scope, DEC-017). Non-TTY stdout is refused unless
 `AppOptions::allow_non_tty`.
 
+## Frame pacing
+
+`runtime::run` (and `run_headless`) start at most 60 frames per second by default: an app that stays dirty (an
+animation, a timer that writes a signal every tick, a flood of input) no longer renders back to back, far faster than the
+display refreshes. Choose another rate with `AppConfig::frame_pacing` / `AppOptions::frame_pacing(FramePacing::fps(n))`
+(`n` is a `NonZeroU32`), or `FramePacing::Uncapped` for benchmarks. A frame starts no earlier than the previous start plus
+one interval; the first frame after idle starts at once; a frame that overran is followed by one that starts at once,
+never by a burst. While a dirty frame waits, the wait joins the `poll(2)` timeout, so input, resizes and task results keep
+being drained and coalesced. `App::frame()` itself is never paced. Animation (`anim`, animated images) is time-based,
+so a cap changes smoothness, not speed. `cargo run --release -p vexart-rs --example pacebench -- --pacing uncapped|N`
+measures it through the real loop.
+
 ## Performance and memory
 
 Measured on an Apple Silicon Mac (Metal), release build with fat LTO, 1920x1080, `--output discard`

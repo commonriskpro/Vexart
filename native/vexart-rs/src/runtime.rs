@@ -5,9 +5,16 @@
 //! (coalescing bursts such as mouse motion into one frame), dispatches it, runs due timers,
 //! and runs a frame only if something became dirty. With no input and no timers the process
 //! sleeps in the kernel and uses no CPU.
+//!
+//! Frames are paced (see [`FramePacing`](crate::FramePacing)): the loop settles the app on every wake, so it knows
+//! exactly when a frame is wanted, and paints only when the previous frame's start plus one
+//! interval has passed. A dirty app that is too early does not sleep blindly: the remaining wait
+//! joins the `poll(2)` timeout, so input, resizes and task results keep being drained (and
+//! coalesced into the frame) while it waits, and nothing spins.
 
 use crate::app::App;
 use crate::input::MouseCoords;
+use crate::pacing::Pacer;
 use crate::term::{self, MouseMode, TermGuard, TermOptions};
 use crate::timers;
 use std::time::Instant;
@@ -53,16 +60,39 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
     let state_fd = crate::persist::activate();
     let mut buf = vec![0u8; 64 * 1024];
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(8);
+    let mut pacer = Pacer::new(app.frame_pacing());
+    // A frame is wanted and pacing holds it back until this instant.
+    let mut held_until: Option<Instant> = None;
     loop {
-        #[cfg(feature = "devtools")]
-        {
-            let frame = app.frame()?;
-            if let Some(d) = dev.as_mut() {
-                d.after_frame(app, frame);
+        let now = Instant::now();
+        // While a frame is held there is nothing to find out: the app is dirty and stays dirty
+        // until it is painted, so settling (applying changes, running layout) on every wake of a
+        // flood of timers or input would only repeat work the frame at the deadline does once.
+        let holding = held_until.is_some_and(|t| now < t);
+        let frame = if holding {
+            None
+        } else {
+            held_until = None;
+            match app.settle() {
+                None => None,
+                Some(settled) => {
+                    let wait = pacer.wait(now);
+                    if wait.is_zero() {
+                        pacer.frame_started(now);
+                        Some(app.paint_settled(settled)?)
+                    } else {
+                        held_until = Some(now + wait);
+                        None
+                    }
+                }
             }
+        };
+        #[cfg(feature = "devtools")]
+        if let Some(d) = dev.as_mut() {
+            d.after_frame(app, frame, held_until.is_some());
         }
         #[cfg(not(feature = "devtools"))]
-        app.frame()?;
+        let _ = frame;
         if terminal.is_some() {
             app.flush_host();
         } else {
@@ -72,8 +102,9 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             return Ok(());
         }
         let now = Instant::now();
-        // The nearer of the next timer and the next animation frame (and the devtools waits).
-        let due = [app.next_timer_in(now), app.next_animation_in(now)].into_iter().flatten().min();
+        // The nearest of the next timer, the next animation frame, the moment pacing allows the
+        // frame that is waiting (and the devtools waits).
+        let due = [app.next_timer_in(now), app.next_animation_in(now), held_until.map(|t| t.saturating_duration_since(now))].into_iter().flatten().min();
         #[cfg(feature = "devtools")]
         let due = [due, dev.as_ref().and_then(|d| d.timeout_hint(now))].into_iter().flatten().min();
         let timeout = match due {
@@ -81,12 +112,14 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             Some(d) => (d.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32,
             None => -1,
         };
-        // A negative fd is ignored by poll(2), so unused slots cost nothing.
+        // A negative fd is ignored by poll(2), so unused slots cost nothing. A finished image decode
+        // is picked up by the next `settle`, which also drains its pipe: while a frame is held that
+        // is not for a while, and a readable pipe nobody drains would make `poll` return at once.
         fds.clear();
         fds.extend([
             libc::pollfd { fd: stdin, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: winch, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: app.media_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if held_until.is_some() { -1 } else { app.media_fd() }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: app.tasks_wake_fd(), events: libc::POLLIN, revents: 0 },
         ]);
         #[cfg(feature = "hot-restart")]

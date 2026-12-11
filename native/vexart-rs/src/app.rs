@@ -5,6 +5,7 @@
 
 use crate::events::Input;
 use crate::input::{MouseCoords, Parser};
+use crate::pacing::FramePacing;
 use crate::paint::{Op, PaintScratch};
 use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
@@ -14,8 +15,8 @@ use std::rc::Rc;
 use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
-    BackdropFilter, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LoadMode, Output, PartialEmit,
-    PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode,
+    BackdropFilter, BackdropSetId, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LoadMode, Output, PartialEmit,
+    NativePresentationStats, PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode,
 };
 
 /// What `draw` returns to when a surface closes.
@@ -37,6 +38,9 @@ struct DrawRun {
     /// Processed (filtered / masked) images the parent's open pass still samples; they go back
     /// to the pool once that pass is submitted, or a later copy would overwrite them first.
     images: Vec<vexart_core::ImageId>,
+    /// The capture of each backdrop group of the frame (by group number), once its first box was
+    /// reached and until its last was drawn.
+    sets: Vec<Option<BackdropSetId>>,
     glyphs: u32,
 }
 
@@ -46,6 +50,7 @@ struct DrawSpare {
     stack: Vec<Parent>,
     deferred: Vec<TargetId>,
     images: Vec<vexart_core::ImageId>,
+    sets: Vec<Option<BackdropSetId>>,
 }
 
 /// Where Kitty bytes go.
@@ -101,6 +106,11 @@ pub struct AppConfig {
     /// image the terminal holds is patched in place. [`AppConfig::from_env`] sets it from the
     /// environment; the framework sets it from the terminal capabilities. `false` by default.
     pub full_frames_only: bool,
+    /// How the run loop paces the frames of an app that stays dirty (default: capped at 60 fps).
+    /// Only [`runtime::run`](crate::runtime::run) and
+    /// [`runtime::run_headless`](crate::runtime::run_headless) pace; [`App::frame`] runs when
+    /// called.
+    pub frame_pacing: FramePacing,
 }
 
 impl AppConfig {
@@ -145,6 +155,7 @@ impl Default for AppConfig {
             scroll_speed: None,
             partial_emit: None,
             full_frames_only: false,
+            frame_pacing: FramePacing::default(),
         }
     }
 }
@@ -193,6 +204,13 @@ fn allocs() -> u64 {
     0
 }
 
+/// A frame whose layout is done and whose painting is still to run (see `App::settle`).
+pub(crate) struct Settled {
+    layout_ns: u64,
+    applied: u32,
+    layout_allocs: u32,
+}
+
 /// The application: reactive UI tree, layout, input state, GPU context and presentation.
 pub struct App {
     pub(crate) core: Context,
@@ -231,6 +249,10 @@ pub struct App {
     /// The selection the painted highlight was computed for, and whether a layout ran since.
     sel_cache: Option<crate::hooks::TextSelection>,
     sel_stale: bool,
+    /// What the engine reported for the most recent presented frame (readback wait, encode, SHM
+    /// copy, write).
+    last_present: NativePresentationStats,
+    frame_pacing: FramePacing,
 }
 
 impl App {
@@ -305,9 +327,11 @@ impl App {
             wheel_step: config.wheel_step,
             sel_cache: None,
             sel_stale: false,
+            last_present: NativePresentationStats::default(),
             scroll_speed: config.scroll_speed,
             loader: Default::default(),
             cell: (9.0, 18.0),
+            frame_pacing: config.frame_pacing,
         })
     }
 
@@ -684,6 +708,7 @@ impl App {
             stack: std::mem::take(&mut spare.stack),
             deferred: std::mem::take(&mut spare.deferred),
             images: std::mem::take(&mut spare.images),
+            sets: std::mem::take(&mut spare.sets),
             glyphs: 0,
         };
         let mut result = Ok(());
@@ -713,9 +738,13 @@ impl App {
         for i in run.images.drain(..) {
             let _ = self.core.remove_image(i);
         }
+        // Sets whose boxes were not all drawn (an error stopped the frame).
+        for set in run.sets.drain(..).flatten() {
+            let _ = self.core.release_backdrops(set);
+        }
         let glyphs = run.glyphs;
         run.stack.clear();
-        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images };
+        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images, sets: run.sets };
         result?;
         ended?;
         Ok(glyphs)
@@ -796,9 +825,9 @@ impl App {
                     self.set_scissor_to(run, scissor)?;
                 }
             }
-            Op::Backdrop { x, y, w, h, radii, filter } => {
+            Op::Backdrop { group, index } => {
                 self.set_scissor_to(run, scissor)?;
-                self.draw_backdrop(run, x, y, w, h, radii, filter)?;
+                self.draw_backdrop(run, group, index)?;
             }
             Op::Image { rect, image, fit, radius, opacity } => {
                 self.set_scissor_to(run, scissor)?;
@@ -842,36 +871,61 @@ impl App {
         drawn
     }
 
-    /// Filter the pixels behind a rectangle of the current surface and draw them back (rounded
-    /// to `radii`). The surface's pending draws are submitted first, so the copy sees them.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_backdrop(&mut self, run: &mut DrawRun, x: u32, y: u32, w: u32, h: u32, radii: [f32; 4], filter: BackdropFilter) -> Result<()> {
-        let target = run.target;
-        self.core.end_layer(target)?;
-        let scissor = run.scissor;
-        let copied = self.core.copy_region_to_image(target, x, y, w, h);
-        // The pass is reopened whatever happened, to keep the layer balanced.
-        self.core.begin_layer(target, LoadMode::Load)?;
-        run.scissor = None;
-        self.set_scissor_to(run, scissor)?;
-        let image = copied?;
-        let filtered = self.core.filter_backdrop(image, filter);
-        let _ = self.core.remove_image(image);
-        let Ok(mut f) = filtered else { return Ok(()) };
-        if radii.iter().any(|&r| r > 0.0) {
-            let corner = CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] };
-            let mask = RoundedMask { radii: Radii::PerCorner(corner), region: None };
-            let masked = self.core.mask_rounded_rect(f, &mask);
-            let _ = self.core.remove_image(f);
-            f = masked?;
+    /// Draw box `index` of backdrop group `group`: the pixels behind it, filtered and rounded to
+    /// its corners, over the current surface.
+    ///
+    /// The group's boxes are captured together when its first box is reached (the surface's
+    /// pending draws are submitted, one snapshot of it is filtered for all of them) and each box
+    /// is then drawn in its own place in paint order, in the surface's open pass. The plan builder
+    /// only puts boxes in a group when nothing painted after the first one touches them.
+    fn draw_backdrop(&mut self, run: &mut DrawRun, group: u32, index: u32) -> Result<()> {
+        let slot = group as usize;
+        if run.sets.len() <= slot {
+            run.sets.resize(slot + 1, None);
         }
-        let drawn = self.core.render_image_layer(target, f, x as f32, y as f32, w as f32, h as f32, 0, Color::TRANSPARENT);
-        let _ = self.core.remove_image(f);
+        let set = match run.sets[slot] {
+            Some(set) => set,
+            None => {
+                let set = self.core.capture_backdrops(run.target, self.scratch.backdrop_group(group))?;
+                run.sets[slot] = Some(set);
+                set
+            }
+        };
+        let drawn = self.core.draw_backdrop(run.target, set, index as usize);
+        // The last box of the group: the layer keeps the textures until it is submitted.
+        if index as usize + 1 == self.scratch.backdrop_group(group).len() {
+            run.sets[slot] = None;
+            self.core.release_backdrops(set)?;
+        }
         drawn
     }
 
     /// Run one frame. `None` when nothing was dirty (no GPU or terminal work happened).
+    ///
+    /// Not paced: the frame runs now. The run loop paces frames around this call (see
+    /// [`FramePacing`]); code that drives `frame` itself (tests, benchmarks) decides the rate.
     pub fn frame(&mut self) -> Result<Option<FrameTimes>> {
+        match self.settle() {
+            None => Ok(None),
+            Some(settled) => self.paint_settled(settled).map(Some),
+        }
+    }
+
+    /// How the run loop paces this app's frames.
+    pub fn frame_pacing(&self) -> FramePacing {
+        self.frame_pacing
+    }
+
+    /// Change how the run loop paces this app's frames; takes effect when the loop is next started.
+    pub fn set_frame_pacing(&mut self, pacing: FramePacing) {
+        self.frame_pacing = pacing;
+    }
+
+    /// The first half of a frame: apply what changed and lay it out. `None` when nothing needs
+    /// painting. The run loop settles on every wake and paints only when pacing allows, so it
+    /// always knows exactly whether a frame is wanted, whatever made the app dirty (a signal, a
+    /// finished image decode, an animated image frame).
+    pub(crate) fn settle(&mut self) -> Option<Settled> {
         let _entered = self.enter();
         let t0 = Instant::now();
         let a0 = allocs();
@@ -879,8 +933,14 @@ impl App {
         self.sync_selection();
         self.in_root(|| crate::scroll::publish(&self.tree));
         if !self.tree.needs_paint() {
-            return Ok(None);
+            return None;
         }
+        Some(Settled { layout_ns: (Instant::now() - t0).as_nanos() as u64, applied, layout_allocs: (allocs() - a0) as u32 })
+    }
+
+    /// The second half of a frame: build, paint and present what `settle` found dirty.
+    pub(crate) fn paint_settled(&mut self, settled: Settled) -> Result<FrameTimes> {
+        let _entered = self.enter();
         let t1 = Instant::now();
         let a1 = allocs();
         self.scratch.build(&self.tree, self.width as f32, self.height as f32);
@@ -900,20 +960,20 @@ impl App {
         };
         let t4 = Instant::now();
         let a4 = allocs();
-        Ok(Some(FrameTimes {
-            layout_ns: (t1 - t0).as_nanos() as u64,
+        Ok(FrameTimes {
+            layout_ns: settled.layout_ns,
             build_ns: (t2 - t1).as_nanos() as u64,
             submit_ns: (t3 - t2).as_nanos() as u64,
             present_ns: (t4 - t3).as_nanos() as u64,
-            applied,
+            applied: settled.applied,
             batches: self.scratch.batch_count() as u32,
             segments: self.scratch.segments().len() as u32,
             glyphs,
             payload_bytes: payload,
             recomposed,
             damaged_px,
-            allocs: [(a1 - a0) as u32, (a2 - a1) as u32, (a3 - a2) as u32, (a4 - a3) as u32],
-        }))
+            allocs: [settled.layout_allocs, (a2 - a1) as u32, (a3 - a2) as u32, (a4 - a3) as u32],
+        })
     }
 
     /// Paint the built frame. Without partial emission that is `draw` onto the presented
@@ -996,16 +1056,26 @@ impl App {
     fn present(&mut self) -> Result<u64> {
         let id = self.image_id;
         let target = self.ensure_target()?;
-        match self.transport {
-            TransportMode::Direct => Ok(self.core.emit_frame(target, id)?.payload_bytes),
+        let stats = match self.transport {
+            TransportMode::Direct => self.core.emit_frame(target, id)?,
             TransportMode::Shm if self.discard => {
                 // No consumer will unlink ring slots: use a private segment and release it.
                 let (handle, stats): (ShmHandle, _) = self.core.emit_frame_shm_owned(target, id)?;
                 self.core.shm_release(handle, true)?;
-                Ok(stats.payload_bytes)
+                stats
             }
-            TransportMode::Shm => Ok(self.core.emit_frame_shm_ring(target, id)?.payload_bytes),
-        }
+            TransportMode::Shm => self.core.emit_frame_shm_ring(target, id)?,
+        };
+        self.last_present = stats;
+        Ok(stats.payload_bytes)
+    }
+
+    /// The engine's timing of the most recent presented frame: GPU readback wait
+    /// (`readback_us`, which includes waiting for the frame's GPU work), encode and SHM copy
+    /// (`encode_us`, `shm_prepare_us`) and the write to the terminal (`write_us`). All zero before
+    /// the first frame.
+    pub fn last_present_stats(&self) -> NativePresentationStats {
+        self.last_present
     }
 
     /// Resize the target to `width` x `height` pixels: the old target is destroyed (its GPU
@@ -1472,5 +1542,132 @@ mod tests {
         })
         .join()
         .expect("scenario thread");
+    }
+
+    // ── Backdrop groups: sharing a snapshot must change the cost and nothing else ─────────────
+
+    use crate::paint::Sharing;
+    use crate::{text, El};
+    use vexart_core::BackdropStats;
+
+    const SCENE_W: u32 = 320;
+    const SCENE_H: u32 = 200;
+
+    /// A grid of coloured cells with a label each: something a blur visibly changes.
+    fn backdrop_cells() -> Vec<El> {
+        (0..40usize)
+            .map(|i| {
+                let from = [0xe11d48ffu32, 0x2563ebff, 0x16a34aff, 0xf59e0bff][(i + i / 8) % 4];
+                boxed()
+                    .absolute((i % 8) as f32 * 40.0, (i / 8) as f32 * 40.0)
+                    .width(40.0)
+                    .height(40.0)
+                    .gradient(Some(crate::LinearGradient { from: rgba(from), to: rgba(0x111827ff), angle: 45.0 }))
+                    .child(text(format!("c{i}")).size(11.0).color(rgba(0xfafafaff)))
+            })
+            .collect()
+    }
+
+    fn glass(x: f32, y: f32, w: f32, h: f32, radius: f32) -> El {
+        boxed().absolute(x, y).width(w).height(h).radius(radius).bg(rgba(0xffffff22)).backdrop_blur(radius.max(6.0)).child(text("glass").size(12.0).color(rgba(0xffffffff)))
+    }
+
+    fn backdrop_root(children: Vec<El>) -> El {
+        boxed().width(px(SCENE_W as f32)).height(px(SCENE_H as f32)).bg(rgba(0x0b0b10ff)).children(backdrop_cells()).children(children)
+    }
+
+    /// Render `scene` under `sharing`: the pixels, the engine's backdrop counters and the number
+    /// of groups the plan had.
+    fn render_sharing(sharing: Sharing, scene: fn() -> El) -> (Vec<u8>, BackdropStats, usize) {
+        std::thread::spawn(move || {
+            let config = AppConfig { width: SCENE_W, height: SCENE_H, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() };
+            let mut app = App::new(config, scene).expect("adapter");
+            app.scratch.sharing = sharing;
+            let pixels = app.render_rgba().expect("render");
+            (pixels, app.core.backdrop_stats(), app.scratch.backdrop_groups())
+        })
+        .join()
+        .expect("scene thread")
+    }
+
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    }
+
+    /// Panels that overlap nothing share one snapshot and one set of passes, and look exactly as
+    /// they do when each takes its own.
+    #[test]
+    fn test_panels_that_overlap_nothing_share_one_snapshot() {
+        let scene: fn() -> El = || backdrop_root((0..6).map(|i| glass(10.0 + (i % 3) as f32 * 105.0, 12.0 + (i / 3) as f32 * 95.0, 90.0, 80.0, 14.0)).collect());
+        let (shared, stats, groups) = render_sharing(Sharing::Exact, scene);
+        assert_eq!((groups, stats.captures, stats.snapshots, stats.draws), (1, 1, 1, 6), "{stats:?}");
+        // Snapshot, horizontal and vertical blur: three passes for the six panels.
+        assert_eq!(stats.passes, 3);
+        let (alone, apart, groups) = render_sharing(Sharing::Never, scene);
+        assert_eq!((groups, apart.snapshots), (6, 6));
+        assert!(worst(&shared, &alone) <= 1, "shared and separate snapshots differ by {} levels", worst(&shared, &alone));
+    }
+
+    /// A panel that overlaps an earlier one must see it blurred: it cannot use the snapshot taken
+    /// before that one was drawn. Forcing the share shows what the pixels would be.
+    #[test]
+    fn test_a_panel_over_an_earlier_panel_sees_it() {
+        let scene: fn() -> El = || backdrop_root(vec![glass(20.0, 20.0, 150.0, 120.0, 16.0), glass(100.0, 70.0, 150.0, 110.0, 16.0)]);
+        let (exact, stats, groups) = render_sharing(Sharing::Exact, scene);
+        assert_eq!((groups, stats.snapshots), (2, 2), "the second panel overlaps the first: {stats:?}");
+        let (alone, ..) = render_sharing(Sharing::Never, scene);
+        assert_eq!(worst(&exact, &alone), 0, "the rule makes the same choice as never sharing");
+        let (wrong, wrong_stats, _) = render_sharing(Sharing::Always, scene);
+        assert_eq!(wrong_stats.snapshots, 1);
+        assert!(worst(&exact, &wrong) > 8, "sharing across the overlap would show: the check can fail");
+    }
+
+    /// Anything painted between two panels that reaches the second one forces a new snapshot: a
+    /// shape, a line of text, a picture composited from a surface.
+    #[test]
+    fn test_content_painted_between_panels_forces_a_new_snapshot_only_where_it_reaches() {
+        let cases: [(&str, fn() -> El, usize); 6] = [
+            ("shape on the second panel", || backdrop_root(vec![glass(10.0, 10.0, 90.0, 80.0, 12.0), boxed().absolute(210.0, 60.0).width(50.0).height(50.0).bg(rgba(0xfacc15ff)), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 2),
+            ("shape clear of the second panel", || backdrop_root(vec![glass(10.0, 10.0, 90.0, 80.0, 12.0), boxed().absolute(120.0, 150.0).width(50.0).height(30.0).bg(rgba(0xfacc15ff)), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 1),
+            ("text on the second panel", || backdrop_root(vec![glass(10.0, 10.0, 90.0, 80.0, 12.0), text("between the panels").size(14.0).absolute(205.0, 60.0).color(rgba(0xffffffff)), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 2),
+            ("surface on the second panel", || backdrop_root(vec![glass(10.0, 10.0, 90.0, 80.0, 12.0), boxed().absolute(210.0, 60.0).width(50.0).height(50.0).opacity(0.5).bg(rgba(0x22d3eeff)).child(boxed().width(20.0).height(20.0).bg(rgba(0xffffffff))), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 2),
+            ("surface clear of the second panel", || backdrop_root(vec![glass(10.0, 10.0, 90.0, 80.0, 12.0), boxed().absolute(120.0, 150.0).width(50.0).height(30.0).opacity(0.5).bg(rgba(0x22d3eeff)).child(boxed().width(10.0).height(10.0).bg(rgba(0xffffffff))), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 1),
+            // The panel's own content lies inside it: the next panel, clear of it, still shares.
+            ("a panel's own content", || backdrop_root(vec![boxed().absolute(10.0, 10.0).width(90.0).height(80.0).radius(12.0).bg(rgba(0xffffff22)).backdrop_blur(10.0).children((boxed().width(30.0).height(30.0).bg(rgba(0x0ea5e9ff)), text("inside").size(14.0).color(rgba(0xffffffff)))), glass(200.0, 10.0, 100.0, 120.0, 12.0)]), 1),
+        ];
+        for (name, scene, groups) in cases {
+            let (exact, stats, found) = render_sharing(Sharing::Exact, scene);
+            assert_eq!((found as usize, stats.snapshots as usize), (groups, groups), "{name}: {stats:?}");
+            let (alone, ..) = render_sharing(Sharing::Never, scene);
+            assert!(worst(&exact, &alone) <= 1, "{name}: shared and separate snapshots differ by {} levels", worst(&exact, &alone));
+            if groups == 2 {
+                let (wrong, ..) = render_sharing(Sharing::Always, scene);
+                assert!(worst(&exact, &wrong) > 8, "{name}: sharing past it would show");
+            }
+        }
+    }
+
+    /// A panel inside an offscreen surface (a group opacity) snapshots that surface; the panels
+    /// outside it keep their own group, and what the surface was composited as counts as painted.
+    #[test]
+    fn test_panels_inside_a_surface_snapshot_the_surface_and_the_composite_counts_as_painted() {
+        let scene: fn() -> El = || {
+            backdrop_root(vec![
+                glass(10.0, 150.0, 100.0, 40.0, 10.0),
+                boxed().absolute(20.0, 10.0).width(260.0).height(120.0).opacity(0.8).bg(rgba(0x1e293bff)).children((
+                    glass(10.0, 10.0, 90.0, 100.0, 12.0),
+                    glass(150.0, 10.0, 90.0, 100.0, 12.0),
+                )),
+                // After the surface was composited over it, and overlapping it: a new snapshot.
+                glass(200.0, 100.0, 100.0, 90.0, 12.0),
+                // Clear of everything painted since the first panel: it shares that one's snapshot.
+                glass(120.0, 150.0, 70.0, 40.0, 10.0),
+            ])
+        };
+        let (exact, stats, groups) = render_sharing(Sharing::Exact, scene);
+        // Outside the surface: {first, last} share, the third panel starts a new group; inside: one.
+        assert_eq!((groups, stats.snapshots), (3, 3), "{stats:?}");
+        let (alone, ..) = render_sharing(Sharing::Never, scene);
+        assert!(worst(&exact, &alone) <= 1, "differ by {} levels", worst(&exact, &alone));
     }
 }

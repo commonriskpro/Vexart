@@ -117,8 +117,10 @@ pub mod particles;
 pub mod interact;
 pub mod media;
 pub mod overlay;
+pub mod pacing;
 #[cfg(feature = "hot-restart")]
 pub mod persist;
+mod qos;
 pub mod paint;
 pub mod portal;
 pub mod reactive;
@@ -149,6 +151,7 @@ pub use style::*;
 pub use vexart_core::{BackdropFilter, Color};
 pub use tree::{Change, NodeId, Tree};
 pub use media::{Fit, Pixmap};
+pub use pacing::{FramePacing, FrameRate};
 pub use portal::{Alignment, Anchor, Placement};
 pub use ui::{boxed, canvas, canvas_ctx, image, text, El};
 pub use widgets::{button, text_input, tooltip};

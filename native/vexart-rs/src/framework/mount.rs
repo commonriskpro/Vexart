@@ -15,7 +15,7 @@ use super::terminal::{infer_caps, process_env, Caps, Transmission};
 use crate::events::{Event, EventKind, Key};
 use crate::term::{MouseMode, TermOptions};
 use crate::ui::El;
-use crate::{runtime, App, AppConfig, Presentation};
+use crate::{runtime, App, AppConfig, FramePacing, Presentation};
 use std::rc::Rc;
 use vexart_core::{Gpu, TransportMode};
 
@@ -74,6 +74,8 @@ pub struct AppOptions {
     /// environment says, and `None` (the default) follows `VEXART_PARTIAL_EMIT`, like the
     /// TypeScript engine.
     pub partial_emission: Option<bool>,
+    /// The frame rate cap of the run loop (default: 60 fps); see [`FramePacing`].
+    pub frame_pacing: FramePacing,
 }
 
 impl AppOptions {
@@ -91,11 +93,17 @@ impl AppOptions {
             allow_non_tty: false,
             probe: false,
             partial_emission: None,
+            frame_pacing: FramePacing::default(),
         }
     }
     /// Choose the transport.
     pub fn transport(mut self, t: Transport) -> Self {
         self.transport = t;
+        self
+    }
+    /// Choose the frame rate cap of the run loop.
+    pub fn frame_pacing(mut self, p: FramePacing) -> Self {
+        self.frame_pacing = p;
         self
     }
     /// Choose the theme preset.
@@ -247,7 +255,7 @@ pub fn build_app(
         Some(false) => None,
         None => vexart_core::PartialEmit::from_env(),
     };
-    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, partial_emit, full_frames_only: caps.tmux, ..AppConfig::default() };
+    let cfg = AppConfig { width: size.0, height: size.1, transport, presentation, gpu, partial_emit, full_frames_only: caps.tmux, frame_pacing: options.frame_pacing, ..AppConfig::default() };
     let theme = options.theme;
     let quit: Rc<Vec<String>> = Rc::new(options.quit.clone());
     let app = App::new(cfg, move || {

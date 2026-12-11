@@ -42,7 +42,7 @@ impl Served {
             while !flag.load(Ordering::Relaxed) {
                 app.update();
                 server.service(&mut app);
-                server.after_frame(&app, None);
+                server.after_frame(&app, None, false);
                 std::thread::sleep(Duration::from_millis(2));
             }
         });

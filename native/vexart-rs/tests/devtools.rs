@@ -220,12 +220,12 @@ fn idle_and_frame_waits_are_answered_when_their_condition_holds() {
     assert_eq!(server.timeout_hint(Instant::now()), Some(Duration::ZERO));
     // A frame ran: that answers `frame`, but the app was busy, so `idle` keeps waiting.
     let busy = Some(vexart_rs::FrameTimes::default());
-    server.after_frame(&a, busy);
+    server.after_frame(&a, busy, false);
     let first = c.read();
     assert_eq!(first.get("id").and_then(Value::as_f64), Some(2.0));
     assert_eq!(first.get("ok").and_then(Value::as_bool), Some(true));
     // The next iteration had nothing to do: idle.
-    server.after_frame(&a, None);
+    server.after_frame(&a, None, false);
     let second = c.read();
     assert_eq!(second.get("id").and_then(Value::as_f64), Some(1.0));
     assert_eq!(second.get("ok").and_then(Value::as_bool), Some(true));
@@ -237,7 +237,7 @@ fn idle_and_frame_waits_are_answered_when_their_condition_holds() {
         server.service(&mut a);
     }
     std::thread::sleep(Duration::from_millis(40));
-    server.after_frame(&a, None);
+    server.after_frame(&a, None, false);
     let timeout = c.read();
     assert_eq!(timeout.get("ok").and_then(Value::as_bool), Some(false));
     assert!(timeout.get("error").and_then(Value::as_str).unwrap().contains("timed out"));
