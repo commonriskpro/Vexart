@@ -25,6 +25,7 @@ fn full_callback_and_region_readback_should_return_straight_alpha() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     ctx.queue.write_texture(
         texture.as_image_copy(), &pixels,
@@ -373,6 +374,7 @@ fn readback_region_gpu_unpremultiply_accurate() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     pctx.wgpu.queue.write_texture(
         texture.as_image_copy(), &pixels,
@@ -462,6 +464,7 @@ fn test_async_double_buffered_submit_and_consume() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     pctx.wgpu.queue.write_texture(
         texture.as_image_copy(), &pixels,
@@ -559,6 +562,7 @@ fn gpu_fixture(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     ctx.queue.write_texture(
         wgpu::TexelCopyTextureInfo {
