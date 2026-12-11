@@ -25,9 +25,9 @@ fn at(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
 }
 
 /// A shadow of the box at (`x`, `y`) sized `w` x `h`, offset and blurred, in a 64x64 target.
-/// The quad is padded by `ceil(blur) * 2` like the frontend does.
+/// The quad is padded by `ceil(1.5 * blur) + 1` like the frontend does.
 fn cast(x: f32, y: f32, w: f32, h: f32, offset: [f32; 2], blur: f32, radii: [f32; 4], color: [u8; 4]) -> Shadow {
-    let pad = blur.max(0.0).ceil() * 2.0;
+    let pad = (blur.max(0.0) * 1.5).ceil() + 1.0;
     let left = x + offset[0].min(0.0) - pad;
     let top = y + offset[1].min(0.0) - pad;
     let right = x + w + offset[0].max(0.0) + pad;
@@ -48,16 +48,9 @@ fn cast(x: f32, y: f32, w: f32, h: f32, offset: [f32; 2], blur: f32, radii: [f32
     }
 }
 
-/// A 16x12 box whose clip-space rect starts at pixel row `top` and is `height` rows tall.
-fn vertical(color: [u8; 4], top: f32, height: f32, offset_y: f32) -> Shadow {
-    Shadow {
-        rect: Rect { x: -0.25, y: 1.0 - top / SIZE as f32 * 2.0, w: 0.5, h: -height / SIZE as f32 * 2.0 },
-        color: Color::rgba(color[0], color[1], color[2], color[3]),
-        radii: CornerRadii::default(),
-        size: Size { w: 16.0, h: 12.0 },
-        offset: [0.0, offset_y],
-        blur: 0.0,
-    }
+/// A 16x12 box at x = 24 whose shadow, offset by `offset_y`, starts at pixel row `top`.
+fn vertical(color: [u8; 4], top: f32, offset_y: f32) -> Shadow {
+    cast(24.0, top - offset_y.min(0.0), 16.0, 12.0, [0.0, offset_y], 0.0, [0.0; 4], color)
 }
 
 fn is_red(px: [u8; 4]) -> bool {
@@ -67,11 +60,11 @@ fn is_red(px: [u8; 4]) -> bool {
 #[test]
 fn signed_y_offsets_follow_screen_direction() {
     let Some(mut context) = gpu() else { return };
-    let positive = render(&mut context, &[vertical(RED, 20.0, 20.0, 8.0)]);
+    let positive = render(&mut context, &[vertical(RED, 20.0, 8.0)]);
     assert_eq!(at(&positive, 32, 16), BACKGROUND, "+y must not paint above its source");
     assert!(is_red(at(&positive, 32, 32)));
 
-    let both = render(&mut context, &[vertical(RED, 20.0, 20.0, 8.0), vertical(BLUE, 12.0, 20.0, -8.0)]);
+    let both = render(&mut context, &[vertical(RED, 20.0, 8.0), vertical(BLUE, 12.0, -8.0)]);
     let above = at(&both, 32, 12);
     assert!(above[2] > 200 && above[0] < 20, "-y must paint above its source");
     assert!(is_red(at(&both, 32, 32)), "+y must paint below its source");
@@ -113,7 +106,7 @@ fn blur_falls_off_and_is_bounded_by_its_padded_quad() {
     assert!(red(46) >= BACKGROUND[0]);
     assert_eq!(at(&blurred, 58, 32), BACKGROUND, "nothing beyond the padding");
 
-    // A fractional blur pads by ceil(2.5) * 2 and must not leak past that quad.
+    // A fractional blur pads by ceil(3.75) + 1 and must not leak past that quad.
     let fractional = render(&mut context, &[cast(24.0, 24.0, 16.0, 16.0, [-4.0, -4.0], 2.5, [0.0; 4], RED)]);
     assert!(at(&fractional, 28, 28)[0] > 200);
     assert_eq!(at(&fractional, 4, 4), BACKGROUND);
