@@ -3,9 +3,11 @@
 // Decomposed into focused deep modules for target management, image blitting,
 // region extraction, and visual effect chains.
 
+pub(crate) mod backdrop;
 pub(crate) mod copy;
 pub(crate) mod damage;
 pub(crate) mod effects;
+pub(crate) mod filter_batch;
 pub(crate) mod image_layer;
 pub(crate) mod ops;
 pub(crate) mod pool;
@@ -26,6 +28,7 @@ pub(crate) use image_layer::{
     composite_render_image_transform_layer, composite_update_uniform,
 };
 pub(crate) use image_layer::BridgeLayerBatchItem;
+pub use backdrop::{BackdropBox, BackdropStats};
 pub use damage::{DamagePolicy, PixelRect};
 pub use ops::{BackdropFilter, ClippedRegion, ImageQuad, LayerQuad, RoundedMask};
 

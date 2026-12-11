@@ -2,7 +2,8 @@
 // Backdrop filter passes, blur downsampling/upsampling, and rounded rect clipping.
 
 use crate::error::{Error, Result};
-use crate::paint::instances::{BackdropBlurInstance, BackdropFilterInstance, ImageMaskInstance};
+use crate::composite::filter_batch::{self, FilterJob};
+use crate::paint::instances::ImageMaskInstance;
 use crate::composite::ops::{BackdropFilter, RoundedMask};
 use crate::paint::{PaintContext, Radii};
 use bytemuck::bytes_of;
@@ -94,7 +95,7 @@ pub(crate) fn remove_temp_image(pctx: &mut PaintContext, handle: u64) {
 }
 
 /// Parameters of the 7-op color filter pass, already NaN-resolved.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ColorFilterParams {
     pub(crate) brightness: f32,
     pub(crate) contrast: f32,
@@ -105,7 +106,7 @@ pub(crate) struct ColorFilterParams {
     pub(crate) hue_rotate_deg: f32,
 }
 
-fn create_image_bind_group(
+pub(crate) fn create_image_bind_group(
     pctx: &PaintContext,
     label: &'static str,
     view: &wgpu::TextureView,
@@ -131,7 +132,7 @@ fn create_image_bind_group(
 /// Begin a full-target pass that clears to transparent and draws one
 /// full-NDC instance. Every effect pass overwrites its whole destination, so a
 /// pooled (previously used) texture never exposes stale texels.
-fn begin_effect_pass<'e>(
+pub(crate) fn begin_effect_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &'static str,
     view: &'e wgpu::TextureView,
@@ -154,175 +155,91 @@ fn begin_effect_pass<'e>(
     })
 }
 
-/// Render `[blur H -> blur V] -> [color filter]` for `image` with ONE command
-/// encoder and ONE `queue.submit`, returning the new image handle.
+/// The largest blur radius in pixels; larger requests are clamped to it.
+pub(crate) const MAX_BLUR_RADIUS: f32 = 32.0;
+/// Up to this radius the blur runs at full resolution.
+const FULL_RESOLUTION_MAX_RADIUS: f32 = 8.0;
+/// Radius per unit of the downsample factor above `FULL_RESOLUTION_MAX_RADIUS`: the grid is
+/// `radius / 6` pixels (at least 2), which keeps `sigma = radius / 2` at 3 grid texels or more
+/// (above 16 px: at least 2.8, where the taps per side would run out first).
+const RADIUS_PER_FACTOR: f32 = 6.0;
+/// Taps per side the blur shader holds (`MAX_TAPS` in `backdrop_blur.wgsl`).
+const MAX_TAPS_PER_SIDE: u32 = 8;
+
+// Pass modes of `backdrop_blur.wgsl`.
+const MODE_HORIZONTAL_DIRECT: f32 = 0.0;
+const MODE_DOWNSAMPLE_HORIZONTAL: f32 = 1.0;
+pub(crate) const MODE_VERTICAL_UPSAMPLE: f32 = 2.0;
+
+/// How a blur of one radius is evaluated: the Gaussian runs on a grid `factor` times coarser than
+/// the image, with the factor growing with the radius.
 ///
-/// The passes, their order, targets, clear ops and instance data are the same
-/// as running the stages separately; only the intermediate submit, the
-/// temporary image record for the blur result and its handle are gone.
-/// The horizontal intermediate is last read by the vertical pass, so when a
-/// color filter follows, its output reuses that texture (matching the pool
-/// state the separate-stage path produced).
+/// The factor keeps the Gaussian well sampled on its own grid (`sigma = radius / 2` is at least 2.8
+/// grid texels above the full-resolution threshold, where the kernel stays at full resolution) and
+/// the taps per side within the shader's `MAX_TAPS` (`round(radius / factor) <= 8`). It also keeps
+/// the work per image pixel of the downsampling horizontal pass bounded (one texel load per tap and
+/// per texel of the box: `2 * round(radius / factor) + 1` loads per pixel, at most 17).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlurPlan {
+    /// The radius in pixels, clamped to `0..=MAX_BLUR_RADIUS`.
+    pub(crate) radius: f32,
+    /// Texels of the image per texel of the blur grid: 1 up to 8 px, then 2 to 5.
+    pub(crate) factor: u32,
+}
+
+impl BlurPlan {
+    pub(crate) fn new(radius: f32) -> Self {
+        let radius = if radius.is_finite() { radius.clamp(0.0, MAX_BLUR_RADIUS) } else { 0.0 };
+        let factor = if radius <= FULL_RESOLUTION_MAX_RADIUS {
+            1
+        } else {
+            let sampled = (radius / RADIUS_PER_FACTOR).floor() as u32;
+            // Few enough taps: `round(radius / factor) <= MAX_TAPS_PER_SIDE`.
+            let reaching = (radius / (MAX_TAPS_PER_SIDE as f32 + 0.5)).floor() as u32 + 1;
+            sampled.max(reaching).max(2)
+        };
+        debug_assert!((radius / factor as f32).round() as u32 <= MAX_TAPS_PER_SIDE);
+        Self { radius, factor }
+    }
+
+    /// Size of the intermediate texture for an image of `width` x `height`: the image itself at
+    /// full resolution, otherwise its blocks plus a one row border above and below.
+    pub(crate) fn intermediate_size(&self, width: u32, height: u32) -> (u32, u32) {
+        if self.factor == 1 {
+            return (width, height);
+        }
+        (width.div_ceil(self.factor), height.div_ceil(self.factor) + 2)
+    }
+
+    /// The `(mode, grid factor)` of each pass, in drawing order (two of them): the
+    /// shader's `mode` constants of the horizontal pass (which also downsamples when the grid is
+    /// coarser than the image) and of the vertical one (which also upsamples).
+    pub(crate) fn modes(&self) -> [(f32, u32); 2] {
+        let first = if self.factor == 1 { MODE_HORIZONTAL_DIRECT } else { MODE_DOWNSAMPLE_HORIZONTAL };
+        [(first, self.factor), (MODE_VERTICAL_UPSAMPLE, self.factor)]
+    }
+}
+
+/// Render `[blur] -> [color filter]` for `image` (one batch of one image: see
+/// `filter_batch`), returning the new image handle.
+///
+/// The blur is a separable Gaussian evaluated by `BlurPlan`; every intermediate texture comes
+/// from the texture pool and goes back to it once the submission that reads them is recorded.
 pub(crate) fn render_effect_chain(
     pctx: &mut PaintContext,
     image: u64,
     blur_radius: Option<f32>,
     color: Option<ColorFilterParams>,
 ) -> Result<u64> {
-    let (src_w, src_h) = source_image_size(pctx, image)?;
-    let current_frame = pctx.frame;
-
-    // Allocate every instance slot before writing any of them: a vertex
-    // buffer growth during a later allocation must not orphan earlier writes.
-    let blur_inst = blur_radius.map(|blur_radius| {
-        let horizontal = BackdropBlurInstance {
-            x: -1.0,
-            y: -1.0,
-            w: 2.0,
-            h: 2.0,
-            blur_radius,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
-        };
-        let vertical = BackdropBlurInstance {
-            _pad0: 1.0,
-            ..horizontal
-        };
-        (horizontal, vertical)
-    });
-    let filter_inst = color.map(|c| BackdropFilterInstance {
-        x: -1.0,
-        y: -1.0,
-        w: 2.0,
-        h: 2.0,
-        brightness: c.brightness,
-        contrast: c.contrast,
-        saturate: c.saturate,
-        grayscale: c.grayscale,
-        invert: c.invert,
-        sepia: c.sepia,
-        hue_rotate_deg: c.hue_rotate_deg,
-        _pad: 0.0,
-    });
-    let h_slot = blur_inst.map(|_| {
-        let h_off = pctx.alloc_vertex_space(std::mem::size_of::<BackdropBlurInstance>());
-        let v_off = pctx.alloc_vertex_space(std::mem::size_of::<BackdropBlurInstance>());
-        (h_off, v_off)
-    });
-    let f_slot =
-        filter_inst.map(|_| pctx.alloc_vertex_space(std::mem::size_of::<BackdropFilterInstance>()));
-    if let (Some((h_off, v_off)), Some((h, v))) = (h_slot, blur_inst) {
-        pctx.wgpu
-            .queue
-            .write_buffer(&pctx.vertex_buffer, h_off as u64, bytes_of(&h));
-        pctx.wgpu
-            .queue
-            .write_buffer(&pctx.vertex_buffer, v_off as u64, bytes_of(&v));
-    }
-    if let (Some(f_off), Some(f)) = (f_slot, filter_inst) {
-        pctx.wgpu
-            .queue
-            .write_buffer(&pctx.vertex_buffer, f_off as u64, bytes_of(&f));
-    }
-
-    let mut encoder = pctx
-        .wgpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vexart-effect-chain-encoder"),
-        });
-
-    // Stage 1: separable blur. Produces `blur_out` (texture, view) and the
-    // spare horizontal intermediate.
-    let mut blur_out: Option<(wgpu::Texture, wgpu::TextureView)> = None;
-    let mut spare: Option<(wgpu::Texture, wgpu::TextureView)> = None;
-    if let Some((h_off, v_off)) = h_slot {
-        let (mid_texture, mid_view) =
-            create_effect_destination(pctx, "vexart-blur-horizontal", src_w, src_h);
-        let (dst_texture, dst_view) =
-            create_effect_destination(pctx, "vexart-blur-vertical", src_w, src_h);
-        let size = std::mem::size_of::<BackdropBlurInstance>();
-        let source_bind_group = {
-            let src_img = pctx.images.get(&image).ok_or(Error::InvalidHandle)?;
-            create_image_bind_group(pctx, "vexart-blur-source-bind-group", &src_img.view)
-        };
-        let mid_bind_group =
-            create_image_bind_group(pctx, "vexart-blur-horizontal-bind-group", &mid_view);
-        {
-            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-horizontal-pass", &mid_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur());
-            pass.set_vertex_buffer(
-                0,
-                pctx.vertex_buffer.slice(h_off as u64..(h_off + size) as u64),
-            );
-            pass.set_bind_group(0, &source_bind_group, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        {
-            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-vertical-pass", &dst_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_blur());
-            pass.set_vertex_buffer(
-                0,
-                pctx.vertex_buffer.slice(v_off as u64..(v_off + size) as u64),
-            );
-            pass.set_bind_group(0, &mid_bind_group, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        spare = Some((mid_texture, mid_view));
-        blur_out = Some((dst_texture, dst_view));
-    }
-
-    // Stage 2: color filter, reading either the blur result or the source.
-    let result: (wgpu::Texture, wgpu::TextureView);
-    let mut finished_blur: Option<(wgpu::Texture, wgpu::TextureView)> = None;
-    if let Some(f_off) = f_slot {
-        let (out_texture, out_view) = match spare.take() {
-            Some(reuse) => reuse,
-            None => create_effect_destination(pctx, "vexart-filter-dst", src_w, src_h),
-        };
-        let size = std::mem::size_of::<BackdropFilterInstance>();
-        let blur_read_bg = blur_out
-            .as_ref()
-            .map(|(_, v)| create_image_bind_group(pctx, "vexart-filter-source-bind-group", v));
-        {
-            let src_bg: &wgpu::BindGroup = match blur_read_bg.as_ref() {
-                Some(bg) => bg,
-                None => &pctx.images.get(&image).ok_or(Error::InvalidHandle)?.bind_group,
-            };
-            let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-pass", &out_view);
-            pass.set_pipeline(&pctx.wgpu.pipelines.backdrop_filter());
-            pass.set_vertex_buffer(
-                0,
-                pctx.vertex_buffer.slice(f_off as u64..(f_off + size) as u64),
-            );
-            pass.set_bind_group(0, src_bg, &[]);
-            pass.draw(0..6, 0..1);
-        }
-        finished_blur = blur_out.take();
-        result = (out_texture, out_view);
-    } else {
-        result = blur_out.take().ok_or_else(|| Error::invalid("effect chain produced no output"))?;
-    }
-
-    pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
-
-    if let Some((tex, view)) = spare {
-        pctx.texture_pool
-            .release(tex, view, src_w, src_h, current_frame);
-    }
-    if let Some((tex, view)) = finished_blur {
-        // The blur result was only an input of the filter pass.
-        pctx.texture_pool
-            .release(tex, view, src_w, src_h, current_frame);
-    }
-    let (texture, view) = result;
-    Ok(register_effect_output(
-        pctx,
-        "vexart-effect-chain-bind-group",
-        texture,
-        view,
-    ))
+    let (width, height) = source_image_size(pctx, image)?;
+    let bind_group = pctx.images.get(&image).ok_or(Error::InvalidHandle)?.bind_group.clone();
+    let job = FilterJob { source: [0, 0, width, height], blur: blur_radius.map(BlurPlan::new), color };
+    let mut filtered = filter_batch::run(pctx, &filter_batch::Source::Image { bind_group }, &[job])?;
+    let Some(atlas) = filtered.atlases.pop() else { return Err(Error::invalid("effect chain produced no output")) };
+    // A single image fills its atlas, so the atlas is the image.
+    debug_assert_eq!((atlas.size, filtered.placed[0].1), ((width, height), [0, 0]));
+    drop(atlas.bind_group);
+    Ok(register_effect_output(pctx, "vexart-effect-chain-bind-group", atlas.texture, atlas.view))
 }
 
 #[cfg(test)]
@@ -488,4 +405,31 @@ pub(crate) fn image_mask_rounded_rect(
     );
 
     Ok(handle)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn test_blur_plan_picks_the_grid_from_the_radius_within_the_shader_tap_limit() {
+        for (radius, factor, passes) in [(0.0, 1, 2), (4.0, 1, 2), (8.0, 1, 2), (8.5, 2, 2), (16.0, 2, 2), (17.0, 3, 2), (18.0, 3, 2), (24.0, 4, 2), (30.0, 5, 2), (32.0, 5, 2), (48.0, 5, 2)] {
+            let plan = BlurPlan::new(radius);
+            assert_eq!((plan.factor, plan.modes().len()), (factor, passes), "radius {radius}");
+            assert!(plan.modes().iter().all(|&(_, f)| f == plan.factor));
+            let taps = (plan.radius / plan.factor as f32).round() as u32;
+            assert!(taps <= MAX_TAPS_PER_SIDE, "radius {radius}: {taps} taps");
+        }
+        assert_eq!(BlurPlan::new(f32::NAN).radius, 0.0);
+        assert_eq!(BlurPlan::new(-3.0).radius, 0.0);
+        assert_eq!(BlurPlan::new(48.0).radius, MAX_BLUR_RADIUS);
+    }
+
+    #[test]
+    fn test_blur_plan_intermediates_are_the_image_or_its_blocks_with_a_border() {
+        assert_eq!(BlurPlan::new(4.0).intermediate_size(100, 50), (100, 50));
+        assert_eq!(BlurPlan::new(12.0).intermediate_size(101, 50), (51, 25 + 2));
+        assert_eq!(BlurPlan::new(32.0).intermediate_size(1, 1), (1, 3));
+        assert_eq!(BlurPlan::new(32.0).intermediate_size(100, 50), (20, 10 + 2));
+    }
 }

@@ -69,6 +69,8 @@ pub(crate) struct PaintContext {
     pub(crate) targets: crate::composite::target::TargetRegistry,
     /// Pooled GPU textures for offscreen targets and intermediate effect passes.
     pub(crate) texture_pool: crate::composite::pool::TexturePool,
+    /// Backdrop sets: the filtered images of `Context::capture_backdrops`, until released.
+    pub(crate) backdrops: crate::composite::backdrop::BackdropRegistry,
     /// MSDF atlas registry: font_id (1-15) → AtlasRecord (GPU texture + metrics).
     /// Phase 2b Slice 4 addition per REQ-2B-202.
     pub(crate) atlases: crate::text::atlas::AtlasRegistry,
@@ -169,6 +171,7 @@ impl PaintContext {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         wgpu_ctx.queue.write_texture(
@@ -268,6 +271,7 @@ impl PaintContext {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -287,6 +291,7 @@ impl PaintContext {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &[0u8, 0, 0, 0], // transparent black 1×1
@@ -329,6 +334,7 @@ impl PaintContext {
             images: HashMap::new(),
             targets: crate::composite::target::TargetRegistry::new(),
             texture_pool: crate::composite::pool::TexturePool::new(),
+            backdrops: Default::default(),
             atlases: crate::text::atlas::AtlasRegistry::new(),
             target_texture,
             target_view,

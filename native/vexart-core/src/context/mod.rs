@@ -47,7 +47,7 @@ mod present;
 mod text;
 
 use crate::composite::{
-    self, BackdropFilter, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
+    self, BackdropBox, BackdropFilter, BackdropStats, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
 };
 use crate::error::{Error, Result};
 use crate::kitty::partial::PartialEmit;
@@ -98,6 +98,10 @@ handle! {
 handle! {
     /// A GPU image.
     ImageId
+}
+handle! {
+    /// The filtered images of one `Context::capture_backdrops`.
+    BackdropSetId
 }
 handle! {
     /// A SHM segment handed to the caller until the terminal consumes it.
@@ -651,6 +655,50 @@ impl Context {
     pub fn mask_rounded_rect(&mut self, image: ImageId, mask: &RoundedMask) -> Result<ImageId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::image_mask_rounded_rect(paint, image.0, mask).map(ImageId)
+    }
+
+    /// Snapshot the pixels under `boxes` of `target` and filter each box's region: one copy of the
+    /// target shared by every box, a few render passes for all of them (a blur-only set is three,
+    /// however many boxes it has). The images are drawn onto the target with
+    /// [`draw_backdrop`](Self::draw_backdrop), in paint order, and released with
+    /// [`release_backdrops`](Self::release_backdrops).
+    ///
+    /// What a box's filter sees is the target as it is **now**: if the target has an open layer
+    /// it is submitted first (so every draw so far is in the snapshot) and a new one is opened
+    /// (`LoadMode::Load`, same scissor). A box may therefore share a set with another only when
+    /// nothing drawn between this call and the moment either box is drawn touches the box's
+    /// region: anything that does is something its backdrop has to show, and the box belongs in a
+    /// set captured after it was drawn. The engine does not check this; the caller's paint-order
+    /// bookkeeping guarantees it.
+    ///
+    /// A box's region is cut to the target; an empty region, or one entirely outside the target,
+    /// is an error and nothing is captured. A box whose filter applies nothing is inert.
+    pub fn capture_backdrops(&mut self, target: TargetId, boxes: &[BackdropBox]) -> Result<BackdropSetId> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        composite::backdrop::capture(paint, target.0, boxes).map(BackdropSetId)
+    }
+
+    /// Draw box `index` (its position in the `boxes` of the capture) of `set` onto `target`: the
+    /// filtered pixels, corners rounded by the box's radii, blended over what the target holds,
+    /// as a quad in the open layer's pass (no pass of its own). The target must have an open
+    /// layer. An inert box draws nothing.
+    pub fn draw_backdrop(&mut self, target: TargetId, set: BackdropSetId, index: usize) -> Result<()> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
+        composite::backdrop::draw(paint, target.0, set.0, index)
+    }
+
+    /// Release a set: its textures go back to the pool. A layer that has drawn the set and is
+    /// still open keeps them until it is ended, so a set may be released as soon as its last
+    /// box is drawn.
+    pub fn release_backdrops(&mut self, set: BackdropSetId) -> Result<()> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        composite::backdrop::release(paint, set.0)
+    }
+
+    /// What the backdrop machinery has done so far (zero before the GPU exists).
+    pub fn backdrop_stats(&self) -> BackdropStats {
+        self.paint.as_ref().map(|paint| paint.backdrops.stats).unwrap_or_default()
     }
 
     /// Fused clipped-region composite. Consumes `src` on success.

@@ -24,7 +24,7 @@ use crate::damage::{Damage, Fp, Footprints};
 use crate::style::*;
 use crate::tree::{Kind, Node, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
 use vexart_core::{
-    BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LineRecord, Radii, Rect, Shadow,
+    BackdropBox, BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LineRecord, Radii, Rect, Shadow,
     ShapeRect, Size, TextRun,
 };
 
@@ -70,20 +70,18 @@ pub enum Op {
         /// Opacity of the composite, 0..=1.
         opacity: f32,
     },
-    /// Replace the pixels behind the rectangle (in the current surface) by their filtered version.
+    /// Replace the pixels behind a box (in the current surface) by their filtered version: box
+    /// `index` of backdrop group `group` (see [`PaintScratch::backdrop_group`]).
+    ///
+    /// The boxes of a group share one snapshot of the surface, taken when the first of them
+    /// (`index == 0`) is reached; the snapshot is the surface as it was then. A box joins a group
+    /// only when nothing painted after that point touches its region (which the plan builder
+    /// checks), so every box sees exactly what it would see taken alone.
     Backdrop {
-        /// Left edge in pixels.
-        x: u32,
-        /// Top edge in pixels.
-        y: u32,
-        /// Width in pixels.
-        w: u32,
-        /// Height in pixels.
-        h: u32,
-        /// Corner radii in pixels (top-left, top-right, bottom-right, bottom-left).
-        radii: [f32; 4],
-        /// The filter applied to the pixels behind.
-        filter: BackdropFilter,
+        /// The group the box belongs to.
+        group: u32,
+        /// Position of the box in its group, in paint order.
+        index: u32,
     },
     /// Draw a texture into the rectangle (current surface pixels); `fit` is the engine's
     /// crop/inset pair, `radius` rounds it.
@@ -229,6 +227,70 @@ pub struct PaintScratch {
     /// default: a frame that is always presented whole pays nothing for it.
     tracking: bool,
     foot: Footprints,
+    /// The backdrop boxes of the frame, grouped by the snapshot they share (`groups[..groups_used]`
+    /// are this build's; the inner vectors are recycled between builds).
+    groups: Vec<Vec<BackdropBox>>,
+    groups_used: usize,
+    /// The group the next backdrop box may join, on the surface being painted.
+    open: Option<OpenGroup>,
+    /// The enclosing surfaces' open groups (innermost last), parallel to `stack`.
+    open_stack: Vec<Option<OpenGroup>>,
+    /// Tests only: override the sharing rule to compare it with the alternatives.
+    #[cfg(test)]
+    pub(crate) sharing: Sharing,
+}
+
+/// How `join_backdrop` decides (tests can force the extremes).
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Sharing {
+    /// The rule: share when nothing painted since the snapshot touches the box.
+    #[default]
+    Exact,
+    /// Every box takes its own snapshot: what the engine did before sets existed.
+    Never,
+    /// Every box shares the first one's snapshot, whatever was painted since: wrong, and the
+    /// reason the tests compare pixels (they must see this differ).
+    Always,
+}
+
+/// The backdrop group a surface is currently adding boxes to, and what has been painted on the
+/// surface since its snapshot.
+///
+/// The invariant that makes sharing a snapshot exact: a box joins the group only if its region
+/// intersects none of `painted`. `painted` therefore has to cover everything drawn to the surface
+/// after the group's first box, which is every shape (`order`), text run, image and surface
+/// composited back, and the boxes' own regions (a box draws over its own region).
+#[derive(Default)]
+struct OpenGroup {
+    /// Index into `PaintScratch::groups`.
+    id: u32,
+    /// Regions painted since the snapshot, `[x0, y0, x1, y1]` in the surface's whole pixels.
+    painted: Vec<[u32; 4]>,
+}
+
+impl OpenGroup {
+    fn touches(&self, r: [u32; 4]) -> bool {
+        self.painted.iter().any(|p| p[0] < r[2] && r[0] < p[2] && p[1] < r[3] && r[1] < p[3])
+    }
+}
+
+/// `[x0, y0, x1, y1]` (floats, surface pixels) widened to the whole pixels it touches, cut to
+/// the non-negative quadrant (the surface's own bounds are applied by painting, which never
+/// draws outside them).
+fn whole_pixels(r: [f32; 4]) -> [u32; 4] {
+    let lo = |v: f32| v.floor().max(0.0) as u32;
+    let hi = |v: f32| v.ceil().max(0.0) as u32;
+    [lo(r[0]), lo(r[1]), hi(r[2]), hi(r[3])]
+}
+
+/// How far a box shadow's quad extends beyond the box (plus offset) on every side, in pixels.
+///
+/// The shader blurs with `sigma = blur / 2` and samples it over `3 sigma = 1.5 * blur`; the extra
+/// pixel holds the anti-aliased edge of a zero blur. `shadow.wgsl` computes the same value from
+/// `blur` to recover the box inside the quad, so the two must change together.
+fn shadow_pad(blur: f32) -> f32 {
+    (blur.max(0.0) * 1.5).ceil() + 1.0
 }
 
 fn clamp_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
@@ -311,6 +373,17 @@ impl PaintScratch {
     /// The segments of the last build, in draw order.
     pub fn segments(&self) -> &[Segment] {
         &self.segs[..self.used]
+    }
+
+    /// The boxes of backdrop group `group` of the last build, in paint order (see
+    /// [`Op::Backdrop`]).
+    pub fn backdrop_group(&self, group: u32) -> &[BackdropBox] {
+        self.groups[..self.groups_used].get(group as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Backdrop groups of the last build: the snapshots its backdrop boxes need.
+    pub fn backdrop_groups(&self) -> usize {
+        self.groups_used
     }
 
     /// Total shape batches over all segments.
@@ -427,6 +500,9 @@ impl PaintScratch {
         self.th = th;
         self.surfaces = 0;
         self.stack.clear();
+        self.groups_used = 0;
+        self.open = None;
+        self.open_stack.clear();
         self.alpha = 1.0;
         self.clip = [0.0, 0.0, tw, th];
         self.set_surface(None);
@@ -489,6 +565,14 @@ impl PaintScratch {
                     }
                     self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
                     self.occ.mark([lx, ly, lx + w, ly + h]);
+                    if self.open.is_some() {
+                        // Glyphs reach past the line box, and text that does not wrap runs on past
+                        // its box when it is wider than it (see `note_text`).
+                        let ts = &node.tstyle;
+                        let pad = (ts.size * 0.5).ceil() + 1.0;
+                        let over = if ts.no_wrap() && node.tcache.nat_w.is_finite() { (node.tcache.nat_w - w).max(0.0) } else { 0.0 };
+                        self.note_painted([lx - pad - over, ly - pad, lx + w + pad + over, ly + h + pad]);
+                    }
                     if self.tracking {
                         self.note_text(tree, node, [x, y, w, h], alpha);
                     }
@@ -527,7 +611,7 @@ impl PaintScratch {
     fn visual_bounds(node: &Node, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
         let mut b = [x, y, x + w, y + h];
         for sh in node.fx().shadows.iter().flatten() {
-            let pad = sh.blur.max(0.0).ceil() * 2.0;
+            let pad = shadow_pad(sh.blur);
             b[0] = b[0].min(x + sh.dx.min(0.0) - pad);
             b[1] = b[1].min(y + sh.dy.min(0.0) - pad);
             b[2] = b[2].max(x + w + sh.dx.max(0.0) + pad);
@@ -680,6 +764,9 @@ impl PaintScratch {
     fn enter_surface(&mut self, org: [f32; 2], w: f32, h: f32) {
         let parent = self.surface();
         self.stack.push(parent);
+        // What is drawn on the new surface does not touch the parent's pixels: the parent's group
+        // waits, and the new surface starts without one.
+        self.open_stack.push(self.open.take());
         self.set_surface(Some(Surface { org, w, h }));
         self.surfaces += 1;
     }
@@ -687,6 +774,7 @@ impl PaintScratch {
     fn leave_surface(&mut self) -> Surface {
         let parent = self.stack.pop().unwrap_or(Surface { org: [0.0; 2], w: self.tw, h: self.th });
         self.set_surface(Some(parent));
+        self.open = self.open_stack.pop().flatten();
         parent
     }
 
@@ -731,6 +819,7 @@ impl PaintScratch {
         self.leave_surface();
         self.clip = outer_clip;
         let sc = self.scissor_of(outer_clip);
+        self.note_painted_corners(&e.corners);
         self.push_op(Op::Pop { corners: e.corners, radii: [0.0; 4], filter: e.filter, opacity: e.opacity }, sc, sc);
     }
 
@@ -760,6 +849,7 @@ impl PaintScratch {
         self.clip = window;
         let corners = child.map(|p| [p[0] - parent.org[0], p[1] - parent.org[1]]);
         let sc = self.scissor_of(window);
+        self.note_painted_corners(&corners);
         self.push_op(Op::Pop { corners, radii, filter: None, opacity: 1.0 }, sc, sc);
     }
 
@@ -777,6 +867,7 @@ impl PaintScratch {
         let radius = radii.iter().copied().fold(0.0, f32::max);
         let sc = self.scissor_of(self.clip);
         let rect = [x - s.org[0], y - s.org[1], w, h];
+        self.note_painted([rect[0], rect[1], rect[0] + w, rect[1] + h]);
         if self.tracking {
             // The revision tells a texture re-uploaded under a recycled id from the same one.
             let mut hs = Fp::new(FP_IMAGE);
@@ -809,7 +900,74 @@ impl PaintScratch {
             let b = self.clip_to_scissor(read, sc);
             self.foot.entry_reading_below(b, read, hs.done());
         }
-        self.push_op(Op::Backdrop { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32, radii, filter }, sc, sc);
+        let boxed = BackdropBox {
+            rect: vexart_core::PixelRect::new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32),
+            radii: CornerRadii { tl: radii[0], tr: radii[1], br: radii[2], bl: radii[3] },
+            filter,
+        };
+        let (group, index) = self.join_backdrop(boxed);
+        self.push_op(Op::Backdrop { group, index }, sc, sc);
+    }
+
+    /// Put `boxed` in the open backdrop group when it may share its snapshot, else in a new group.
+    ///
+    /// It may when its region intersects nothing painted since the group's first box (see
+    /// `OpenGroup`): then the snapshot, taken before all of that, holds exactly the pixels the box
+    /// would copy now. Either way the box itself then counts as painted (it draws over its own
+    /// region), so a later box overlapping it starts a new group, whose snapshot includes it.
+    fn join_backdrop(&mut self, boxed: BackdropBox) -> (u32, u32) {
+        let r = boxed.rect;
+        let region = [r.x, r.y, r.right(), r.bottom()];
+        #[cfg(test)]
+        let sharing = self.sharing;
+        let may_share = |open: &OpenGroup| {
+            #[cfg(test)]
+            match sharing {
+                Sharing::Never => return false,
+                Sharing::Always => return true,
+                Sharing::Exact => {}
+            }
+            !open.touches(region)
+        };
+        if let Some(open) = self.open.as_mut().filter(|open| may_share(open)) {
+            open.painted.push(region);
+            let members = &mut self.groups[open.id as usize];
+            members.push(boxed);
+            return (open.id, (members.len() - 1) as u32);
+        }
+        let id = self.groups_used;
+        if id == self.groups.len() {
+            self.groups.push(Vec::new());
+        }
+        self.groups_used += 1;
+        self.groups[id].clear();
+        self.groups[id].push(boxed);
+        // The previous group's list is recycled.
+        let mut painted = self.open.take().map(|o| o.painted).unwrap_or_default();
+        painted.clear();
+        painted.push(region);
+        self.open = Some(OpenGroup { id: id as u32, painted });
+        (id as u32, 0)
+    }
+
+    /// Record that `r` (`[x0, y0, x1, y1]`, the current surface's pixels) is painted: a backdrop
+    /// box over it can no longer share the open group's snapshot.
+    fn note_painted(&mut self, r: [f32; 4]) {
+        if let Some(open) = self.open.as_mut() {
+            open.painted.push(whole_pixels(r));
+        }
+    }
+
+    /// A surface was composited onto the current one as the quad `corners` (this surface's pixels).
+    fn note_painted_corners(&mut self, corners: &[[f32; 2]; 4]) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in corners {
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        }
+        self.note_painted([x0, y0, x1, y1]);
     }
 
     /// Scrollbar thumbs of a scroll container (drawn inside its clip, above the content).
@@ -832,8 +990,12 @@ impl PaintScratch {
 
     /// Start a new segment when a shape over `[x0,y0,x1,y1]` (absolute) would otherwise land
     /// under text.
+    ///
+    /// Every shape goes through here before it is pushed, which is also where the region it
+    /// paints is added to what the open backdrop group has to keep clear of (`OpenGroup`).
     fn order(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         let s = self.surface();
+        self.note_painted([x0 - s.org[0], y0 - s.org[1], x1 - s.org[0], y1 - s.org[1]]);
         if self.occ.hits([x0 - s.org[0], y0 - s.org[1], x1 - s.org[0], y1 - s.org[1]]) {
             let scissor = self.cur().scissor;
             self.open_segment(scissor);
@@ -918,7 +1080,7 @@ impl PaintScratch {
                 continue;
             }
             let blur = sh.blur.max(0.0);
-            let pad = blur.ceil() * 2.0;
+            let pad = shadow_pad(blur);
             let left = x + sh.dx.min(0.0) - pad;
             let top = y + sh.dy.min(0.0) - pad;
             let right = x + w + sh.dx.max(0.0) + pad;

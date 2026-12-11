@@ -15,6 +15,7 @@ mod context;
 mod font;
 mod kitty;
 mod paint;
+mod qos;
 mod text;
 mod types;
 
@@ -22,11 +23,11 @@ pub mod error;
 pub mod wire;
 
 pub use context::{
-    decode_text_batch, Context, ContextConfig, FontHandle, Gpu, GpuInfo, ImageId, LayoutOptions, Output,
+    decode_text_batch, BackdropSetId, Context, ContextConfig, FontHandle, Gpu, GpuInfo, ImageId, LayoutOptions, Output,
     PlaceholderParams, Recomposed, ResourceStats, ShmHandle, TargetId, TextRun, TextStyle, DEFAULT_BUDGET_BYTES,
     MIN_BUDGET_BYTES,
 };
-pub use composite::{BackdropFilter, ClippedRegion, DamagePolicy, ImageQuad, LayerQuad, PixelRect, RoundedMask};
+pub use composite::{BackdropBox, BackdropFilter, BackdropStats, ClippedRegion, DamagePolicy, ImageQuad, LayerQuad, PixelRect, RoundedMask};
 pub use kitty::partial::{PartialEmit, PartialStatus};
 pub use error::{Error, Result};
 pub use font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};

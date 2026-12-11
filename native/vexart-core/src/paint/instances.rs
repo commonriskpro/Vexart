@@ -460,8 +460,10 @@ pub(crate) struct ConicGradientInstance {
 }
 
 /// Backdrop blur instance (cmd_kind = 15).
-/// 8 floats: NDC rect + blur_radius + blur_axis + 2 pad.
-/// `blur_axis` is 0 for horizontal and 1 for vertical separable passes.
+/// 8 floats: NDC rect + blur radius (pixels) + pass `mode` + `scale` + 1 pad.
+/// `mode`: 0 horizontal pass over straight alpha, 1 downsample, 2 horizontal pass over
+/// premultiplied colour, 3 vertical pass and upsample (see `shaders/backdrop_blur.wgsl`).
+/// `scale` is the downsample factor of the pass's low-resolution grid (1 = full resolution).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub(crate) struct BackdropBlurInstance {
@@ -470,9 +472,9 @@ pub(crate) struct BackdropBlurInstance {
     pub(crate) w: f32,
     pub(crate) h: f32,
     pub(crate) blur_radius: f32,
-    pub(crate) _pad0: f32,
-    pub(crate) _pad1: f32,
-    pub(crate) _pad2: f32,
+    pub(crate) mode: f32,
+    pub(crate) scale: f32,
+    pub(crate) _pad: f32,
 }
 
 /// Backdrop filter instance (cmd_kind = 16).
@@ -593,3 +595,43 @@ pub(crate) struct MsdfGlyphInstance {
 #[cfg(test)]
 #[path = "instances_tests.rs"]
 mod tests;
+
+// ─── Batched backdrop filters (`composite::backdrop`) ────────────────────────
+
+/// One image of a batched blur pass (`backdrop_blur_atlas.wgsl`): the destination rectangle in
+/// NDC, the blur parameters, the region of the source texture it reads and where its destination
+/// region starts. Not a wire kind: the 32-byte `BackdropBlurInstance` stays the wire layout.
+/// 16 floats.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub(crate) struct BlurPassInstance {
+    /// Destination rectangle in NDC (x, y, w, h).
+    pub(crate) rect: [f32; 4],
+    /// Blur radius, pass mode, grid factor, unused.
+    pub(crate) blur: [f32; 4],
+    /// Source region in texels (x, y, width, height).
+    pub(crate) source: [f32; 4],
+    /// Destination region origin in pixels (x, y), unused, unused.
+    pub(crate) origin: [f32; 4],
+}
+
+/// One filtered backdrop drawn onto its target (`backdrop_composite.wgsl`): where it lands, the
+/// atlas texel it starts at and the rounding of its corners. 16 floats.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub(crate) struct BackdropQuadInstance {
+    /// Destination rectangle in NDC (x, y, w, h).
+    pub(crate) rect: [f32; 4],
+    /// Atlas texel of the region's top-left corner (x, y) and destination pixel of the same
+    /// corner (x, y).
+    pub(crate) origin: [f32; 4],
+    /// Corner radii in pixels: top-left, top-right, bottom-right, bottom-left.
+    pub(crate) radii: [f32; 4],
+    /// Region width and height in pixels, 1.0 when the corners are rounded (0.0 otherwise), unused.
+    pub(crate) size: [f32; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<BlurPassInstance>() == 64);
+    assert!(std::mem::size_of::<BackdropQuadInstance>() == 64);
+};

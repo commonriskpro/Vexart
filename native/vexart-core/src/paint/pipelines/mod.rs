@@ -4,6 +4,7 @@
 // Per design §17.1, §17.6, tasks 5a.2–5a.15, 5b.1–5b.5, 4.3.
 
 pub(crate) mod backdrop_blur;
+pub(crate) mod backdrop_composite;
 pub(crate) mod backdrop_filter;
 pub(crate) mod bezier;
 pub(crate) mod circle;
@@ -84,6 +85,10 @@ lazy_pipelines! {
     // ── Slice 5b ──────────────────────────────────────────────────────────────
     gradient_conic: RenderPipeline = |p| gradient_conic::create(&p.device, p.format, p.cache.as_ref());
     backdrop_blur: RenderPipeline = |p| backdrop_blur::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
+    /// `backdrop_blur` for the batched passes of `composite::backdrop` (64-byte instances).
+    backdrop_blur_atlas: RenderPipeline = |p| backdrop_blur::create_atlas(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
+    /// Draws a filtered backdrop onto its target (`Context::draw_backdrop`).
+    backdrop_composite: RenderPipeline = |p| backdrop_composite::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     backdrop_filter: RenderPipeline = |p| backdrop_filter::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     image_mask: RenderPipeline = |p| image_mask::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     // ── Phase 2b Slice 4 (MSDF text) ─────────────────────────────────────────
@@ -132,6 +137,8 @@ impl Shared {
             |s| { s.gradient_radial(); },
             |s| { s.gradient_conic(); },
             |s| { s.backdrop_blur(); },
+            |s| { s.backdrop_blur_atlas(); },
+            |s| { s.backdrop_composite(); },
             |s| { s.backdrop_filter(); },
             |s| { s.image_mask(); },
             |s| { s.unpremultiply_pack(); },
@@ -252,6 +259,7 @@ impl PipelineRegistry {
         std::thread::Builder::new()
             .name("vexart-pipeline-warmup".into())
             .spawn(move || {
+                crate::qos::set_current_thread_utility();
                 if shared.warm_remaining() {
                     if let Some(done) = on_warm {
                         done();
@@ -318,7 +326,7 @@ mod tests {
             s.polygon.get(), s.bezier.get(), s.glow.get(), s.image.get(), s.image_transform.get(),
             s.image_transform_premultiplied.get(), s.image_unpremultiply.get(), s.clip_fuse.get(),
             s.gradient_linear.get(), s.gradient_radial.get(), s.gradient_conic.get(),
-            s.backdrop_blur.get(), s.backdrop_filter.get(), s.image_mask.get(), s.glyph.get(),
+            s.backdrop_blur.get(), s.backdrop_blur_atlas.get(), s.backdrop_composite.get(), s.backdrop_filter.get(), s.image_mask.get(), s.glyph.get(),
             s.shadow.get(),
         ];
         assert!(all.iter().all(Option::is_some), "warm-up left a render pipeline uncreated");

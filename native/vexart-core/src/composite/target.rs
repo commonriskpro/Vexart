@@ -56,6 +56,10 @@ pub(crate) struct ActiveLayerRecord {
     /// moves here at record time and `TargetRegistry::end_layer` hands them back
     /// after `queue.submit`, so the invariant holds by construction.
     pub(crate) retained_sources: Vec<TargetRecord>,
+    /// Backdrop sets (`composite::backdrop`) a pass of this layer samples: their atlas textures
+    /// must outlive the submission, so a release asked for meanwhile waits for it (the registry
+    /// hands the list back from `end_layer`, like `retained_sources`).
+    pub(crate) backdrop_sets: Vec<u64>,
 }
 
 impl TargetRecord {
@@ -349,7 +353,32 @@ impl ActiveLayerRecord {
             first_load,
             scissor,
             retained_sources: Vec::new(),
+            backdrop_sets: Vec::new(),
         }
+    }
+
+    /// The layer's persistent render pass, opened on `view` with the layer's pending load
+    /// operation when no pass is open (every draw into the layer shares it until something
+    /// else records a pass of its own).
+    pub(crate) fn pass(&mut self, view: &wgpu::TextureView) -> &mut wgpu::RenderPass<'static> {
+        if self.pass.is_none() {
+            let load = self.take_first_load_op();
+            let pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vexart-layer-render-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.pass = Some(pass.forget_lifetime());
+        }
+        self.pass.as_mut().expect("the pass was just opened")
     }
 
     /// The load operation for the next render pass: the layer's first pass honours
@@ -477,6 +506,7 @@ impl TargetRegistry {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -571,7 +601,7 @@ impl TargetRegistry {
     ///
     /// Returns the source targets the layer retained; the caller releases them
     /// to the texture pool now that the encoder that samples them was submitted.
-    pub(crate) fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> crate::error::Result<Vec<TargetRecord>> {
+    pub(crate) fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> crate::error::Result<EndedLayer> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
         let mut layer = rec
@@ -582,8 +612,21 @@ impl TargetRegistry {
         layer.finish_pass();
         let cmd = layer.encoder.finish();
         queue.submit(std::iter::once(cmd));
-        Ok(std::mem::take(&mut layer.retained_sources))
+        Ok(EndedLayer { retained: std::mem::take(&mut layer.retained_sources), backdrop_sets: std::mem::take(&mut layer.backdrop_sets) })
     }
+
+    /// Whether a layer that is still open has a pass that samples backdrop set `set`.
+    pub(crate) fn layer_uses_backdrop_set(&self, set: u64) -> bool {
+        self.targets.values().any(|t| t.active_layer.as_ref().is_some_and(|l| l.backdrop_sets.contains(&set)))
+    }
+}
+
+/// What ending a layer hands back to the caller once its encoder is submitted.
+pub(crate) struct EndedLayer {
+    /// Source targets the layer retained: their textures may return to the pool now.
+    pub(crate) retained: Vec<TargetRecord>,
+    /// Backdrop sets the layer sampled: a release that waited for the layer can complete.
+    pub(crate) backdrop_sets: Vec<u64>,
 }
 
 #[cfg(test)]
