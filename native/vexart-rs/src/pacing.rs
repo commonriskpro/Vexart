@@ -5,10 +5,14 @@
 //! `Pacer` is the whole scheduling rule, kept apart from the loop so it is a pure function of
 //! instants: given the current time it says how long a frame must still wait.
 //!
-//! The rule: a frame starts no earlier than the previous frame's start plus one interval. A frame
-//! that becomes due after the app was idle for longer than an interval starts immediately, so
-//! pacing adds no input latency to the first frame. A frame that overran its interval is followed
-//! by one that starts immediately, never by a burst that tries to catch up.
+//! The rule: a frame starts no earlier than the previous frame's start plus one interval, on a
+//! fixed grid: a frame that starts a little late (sleep rounding, load) does not shift the grid,
+//! so the rate holds. A frame that becomes due after the app was idle, or that started a whole
+//! interval late or more, starts immediately and restarts the grid from there, so pacing adds no
+//! input latency to the first frame and never leads to a burst that tries to catch up.
+//!
+//! Animations ask for frames instead of running a clock of their own (see
+//! [`frames`](crate::frames)): the loop runs their callbacks at a frame start on this same grid.
 
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
@@ -66,49 +70,73 @@ impl Default for FramePacing {
     }
 }
 
-/// Granularity of the loop's sleep. `poll(2)` takes whole milliseconds and the loop rounds a
-/// deadline up, so a frame can start up to this much after the instant it was allowed to.
-const SLEEP_GRANULARITY: Duration = Duration::from_millis(1);
+/// Period of the frame clock when frames are [`Uncapped`](FramePacing::Uncapped): requested frames
+/// (see [`frames`](crate::frames); animations are the user) are still spaced this far apart, so
+/// an animation does not turn the loop into a spin. It is the 60 Hz the animation tick always had.
+const UNCAPPED_REQUEST_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// The scheduling state of the run loop: when the next frame is allowed to start.
+///
+/// There is one grid of start instants. Under a cap it paces every frame, whatever made it
+/// wanted. Uncapped it paces only the frames that were *requested* (they are the ones that would
+/// spin); a frame that is merely dirty is never held back.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pacer {
-    /// `None` when uncapped.
-    interval: Option<Duration>,
-    /// Earliest start of the next frame; `None` before the first frame.
+    capped: bool,
+    interval: Duration,
+    /// Earliest start of the next frame; `None` before the first one.
     allowed: Option<Instant>,
 }
 
 impl Pacer {
     pub(crate) fn new(pacing: FramePacing) -> Pacer {
-        let interval = match pacing {
-            FramePacing::Capped(rate) => Some(rate.interval()),
-            FramePacing::Uncapped => None,
-        };
-        Pacer { interval, allowed: None }
-    }
-
-    /// How long a frame that wants to start at `now` must still wait (zero: start it).
-    pub(crate) fn wait(&self, now: Instant) -> Duration {
-        match self.allowed {
-            Some(at) if self.interval.is_some() => at.saturating_duration_since(now),
-            _ => Duration::ZERO,
+        match pacing {
+            FramePacing::Capped(rate) => Pacer { capped: true, interval: rate.interval(), allowed: None },
+            FramePacing::Uncapped => Pacer { capped: false, interval: UNCAPPED_REQUEST_INTERVAL, allowed: None },
         }
     }
 
-    /// Record that a frame starts at `now`.
+    fn grid_wait(&self, now: Instant) -> Duration {
+        self.allowed.map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// How long a frame that is wanted because something is dirty must still wait at `now`
+    /// (zero: start it). Never waits when uncapped.
+    pub(crate) fn wait(&self, now: Instant) -> Duration {
+        if self.capped {
+            self.grid_wait(now)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// How long a requested frame (frame callbacks are pending) must still wait at `now`. Unlike
+    /// [`wait`](Pacer::wait) it also paces an uncapped loop, at [`UNCAPPED_REQUEST_INTERVAL`].
+    pub(crate) fn request_wait(&self, now: Instant) -> Duration {
+        self.grid_wait(now)
+    }
+
+    /// Record that a dirty frame starts at `now`. Uncapped it records nothing.
+    pub(crate) fn frame_started(&mut self, now: Instant) {
+        if self.capped {
+            self.callbacks_started(now);
+        }
+    }
+
+    /// Record that a requested frame starts at `now` (its callbacks run, and it paints if they
+    /// dirtied anything). The frame then needs no `frame_started`.
     ///
     /// The next start is one interval after the instant this one was allowed, not after the instant
-    /// it began, as long as it began within [`SLEEP_GRANULARITY`] of that: the rounding of the
-    /// sleep must not stretch every interval, or the loop would settle below its rate (16.7 ms
-    /// slept as 17 ms is 58.8 fps; 8.3 ms slept as 9 ms is 111 fps instead of 120). A frame that
-    /// began later than that (the app was idle, or the previous frame overran) restarts the
-    /// schedule from `now`, so there is no burst to catch up.
-    pub(crate) fn frame_started(&mut self, now: Instant) {
-        let Some(interval) = self.interval else { return };
+    /// it began, as long as it began less than a whole interval after that: the rounding of the
+    /// sleep (`poll(2)` takes whole milliseconds) and ordinary scheduling latency must not stretch
+    /// every interval, or the loop would settle below its rate (16.7 ms slept as 17 ms is 58.8 fps)
+    /// and, with another source of wakes beating against the grid, lose frames to every resync. A
+    /// frame that began a whole interval late or more (the app was idle, or the previous frame
+    /// overran) restarts the schedule from `now`: there is no burst to catch up.
+    pub(crate) fn callbacks_started(&mut self, now: Instant) {
         self.allowed = Some(match self.allowed {
-            Some(at) if now.saturating_duration_since(at) <= SLEEP_GRANULARITY => at + interval,
-            _ => now + interval,
+            Some(at) if now.saturating_duration_since(at) < self.interval => at + self.interval,
+            _ => now + self.interval,
         });
     }
 }
@@ -179,6 +207,49 @@ mod tests {
         p.frame_started(t1);
         // No catching up: one full interval from the late start, not three frames back to back.
         assert_eq!(p.wait(t1), ms(10));
+    }
+
+    #[test]
+    fn a_start_less_than_an_interval_late_keeps_the_grid_and_a_full_interval_late_restarts_it() {
+        let t0 = Instant::now();
+        let mut p = pacer(100);
+        p.frame_started(t0);
+        // 9 ms late (interval 10): the grid holds, the next frame is due at t0 + 20.
+        p.frame_started(t0 + ms(19));
+        assert_eq!(p.wait(t0 + ms(19)), ms(1));
+        // Exactly a whole interval late (due 20, started 30): restart from the late start.
+        p.frame_started(t0 + ms(30));
+        assert_eq!(p.wait(t0 + ms(30)), ms(10));
+    }
+
+    #[test]
+    fn a_continuous_frame_requester_sustains_the_rate_under_scheduling_jitter() {
+        // Wakes 0..6 ms after the deadline, in a repeating pattern: every frame is within one
+        // interval of its slot, so the grid never resyncs and 100 fps is 100 frames a second.
+        let t0 = Instant::now();
+        let mut p = pacer(100);
+        let mut now = t0;
+        let mut frames = 0;
+        let late = [0u64, 3, 6, 1, 5, 2, 4];
+        while now < t0 + Duration::from_secs(1) {
+            let wait = p.request_wait(now);
+            now += wait + ms(late[frames % late.len()]);
+            p.callbacks_started(now);
+            frames += 1;
+        }
+        assert!((99..=101).contains(&frames), "{frames} frames in a second");
+    }
+
+    #[test]
+    fn uncapped_paces_requested_frames_at_60_hz_and_never_holds_a_dirty_one() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(FramePacing::Uncapped);
+        p.frame_started(t0);
+        assert_eq!(p.request_wait(t0), Duration::ZERO, "a dirty frame does not move the request grid");
+        p.callbacks_started(t0);
+        assert_eq!(p.wait(t0), Duration::ZERO);
+        assert_eq!(p.request_wait(t0), UNCAPPED_REQUEST_INTERVAL);
+        assert_eq!(p.request_wait(t0 + UNCAPPED_REQUEST_INTERVAL), Duration::ZERO);
     }
 
     #[test]

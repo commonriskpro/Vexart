@@ -3,8 +3,9 @@
 //! One thread blocks in `poll(2)` on stdin and a resize pipe, with the earliest timer deadline
 //! as the timeout (infinite when there are no timers). A wake-up reads whatever is available
 //! (coalescing bursts such as mouse motion into one frame), dispatches it, runs due timers,
-//! and runs a frame only if something became dirty. With no input and no timers the process
-//! sleeps in the kernel and uses no CPU.
+//! and runs a frame only if something became dirty or a frame was requested (animations, see
+//! [`frames`](crate::frames)). With no input, no timers and no animation the process sleeps in the
+//! kernel and uses no CPU.
 //!
 //! Frames are paced (see [`FramePacing`](crate::FramePacing)): the loop settles the app on every wake, so it knows
 //! exactly when a frame is wanted, and paints only when the previous frame's start plus one
@@ -17,7 +18,7 @@ use crate::input::MouseCoords;
 use crate::pacing::Pacer;
 use crate::term::{self, MouseMode, TermGuard, TermOptions};
 use crate::timers;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vexart_core::Result;
 
 /// Terminal size in pixels, falling back to a nominal cell size when the terminal reports none.
@@ -73,16 +74,32 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             None
         } else {
             held_until = None;
-            match app.settle() {
-                None => None,
-                Some(settled) => {
-                    let wait = pacer.wait(now);
-                    if wait.is_zero() {
-                        pacer.frame_started(now);
-                        Some(app.paint_settled(settled)?)
-                    } else {
-                        held_until = Some(now + wait);
-                        None
+            // A requested frame (an animation is running) starts on the pacing grid, however
+            // long ago the last frame was: until it may start, nothing else is worth settling.
+            let requested = app.frame_requested();
+            let wait = if requested { pacer.request_wait(now) } else { Duration::ZERO };
+            if !wait.is_zero() {
+                held_until = Some(now + wait);
+                None
+            } else {
+                if requested {
+                    pacer.callbacks_started(now);
+                    app.run_frame_callbacks(now);
+                }
+                match app.settle() {
+                    None => None,
+                    Some(settled) => {
+                        // A requested frame has started already; any other dirty frame asks the pacer.
+                        let wait = if requested { Duration::ZERO } else { pacer.wait(now) };
+                        if wait.is_zero() {
+                            if !requested {
+                                pacer.frame_started(now);
+                            }
+                            Some(app.paint_settled(settled)?)
+                        } else {
+                            held_until = Some(now + wait);
+                            None
+                        }
                     }
                 }
             }
@@ -102,9 +119,11 @@ fn drive(app: &mut App, terminal: Option<i32>) -> Result<()> {
             return Ok(());
         }
         let now = Instant::now();
-        // The nearest of the next timer, the next animation frame, the moment pacing allows the
-        // frame that is waiting (and the devtools waits).
-        let due = [app.next_timer_in(now), app.next_animation_in(now), held_until.map(|t| t.saturating_duration_since(now))].into_iter().flatten().min();
+        // The nearest of the next timer, the next animated-image frame, the moment pacing allows
+        // the frame that is waiting, the frame an animation has requested (and the devtools
+        // waits). With none of them the loop blocks until input.
+        let requested = app.frame_requested().then(|| pacer.request_wait(now));
+        let due = [app.next_timer_in(now), app.next_animation_in(now), held_until.map(|t| t.saturating_duration_since(now)), requested].into_iter().flatten().min();
         #[cfg(feature = "devtools")]
         let due = [due, dev.as_ref().and_then(|d| d.timeout_hint(now))].into_iter().flatten().min();
         let timeout = match due {

@@ -5,7 +5,7 @@
 //! cargo run --release -p vexart-rs --example pacebench -- --pacing 60 --seconds 3
 //!
 //! Flags: --pacing uncapped|N (frames per second, default 60)  --seconds S  --size WxH
-//!        --tick-us N (period of the timer that dirties the scene, default 1)  --latency (instead: idle, then change the scene and time the change to the frame)
+//!        --tick-us N (period of the timer that dirties the scene, default 1)  --anim transition|spring (instead of a timer, dirty the scene with a looping `anim` animation: it retargets itself each time it settles, so something is always moving)  --latency (instead: idle, then change the scene and time the change to the frame)
 //!
 //! Reports frames per second, CPU seconds per wall second (this process only: the consumer is a
 //! child), and the p50/p95 of the deltas between consecutive presented frames (the sink stamps the
@@ -21,7 +21,8 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vexart_core::{Color, Gpu, TransportMode};
-use vexart_rs::reactive::{create_signal, Signal};
+use vexart_rs::anim::{create_spring, create_transition, Easing, SpringConfig, TransitionConfig};
+use vexart_rs::reactive::{create_effect, create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::timers::{set_interval, set_timeout};
 use vexart_rs::{boxed, host, runtime, sys, text, App, AppConfig, FramePacing, Presentation};
@@ -56,6 +57,7 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let (mut pacing, mut seconds, mut size, mut latency, mut tick_us) = (FramePacing::default(), 3.0f64, (960u32, 540u32), false, 1u64);
+    let mut anim_kind = None::<String>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--pacing" => {
@@ -69,6 +71,7 @@ fn main() {
                 size = (w.parse().expect("width"), h.parse().expect("height"));
             }
             "--tick-us" => tick_us = args.next().expect("value").parse().expect("microseconds"),
+            "--anim" => anim_kind = Some(args.next().expect("transition|spring")),
             "--latency" => latency = true,
             other => panic!("unknown flag {other}"),
         }
@@ -123,9 +126,25 @@ fn main() {
                     n.set(1);
                 });
                 set_timeout(Duration::from_millis(900), host::request_quit);
+            } else if let Some(kind) = &anim_kind {
+                // A looping animation: each time it settles on its target the effect sends it
+                // back, so the scene is dirty on every frame the loop runs.
+                let anim = match kind.as_str() {
+                    "transition" => create_transition(0.0, TransitionConfig { duration: Duration::from_millis(400), easing: Easing::Linear, ..Default::default() }),
+                    "spring" => create_spring(0.0, SpringConfig::default()),
+                    other => panic!("--anim takes transition|spring, not {other}"),
+                };
+                create_effect(move || {
+                    let v = anim.get();
+                    n.set((v * 1000.0) as u32);
+                    if v == anim.target() {
+                        anim.set(1.0 - v.round());
+                    }
+                });
+                set_timeout(Duration::from_secs_f64(seconds), host::request_quit);
             } else {
                 // A 1 microsecond period is due on every turn of the loop, so the scene is dirty
-                // all the time. (A zero period would never leave `timers::run_due`.)
+                // all the time. (A zero period is due at every pass too, but would have no period to speak of.)
                 let mut i = 0;
                 set_interval(Duration::from_micros(tick_us.max(1)), move || {
                     i += 1;

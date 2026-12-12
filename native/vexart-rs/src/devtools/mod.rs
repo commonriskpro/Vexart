@@ -283,6 +283,7 @@ impl Devtools {
         let now = Instant::now();
         let busy = frame.is_some()
             || deferred
+            || app.frame_requested()
             || app.next_timer_in(now).is_some_and(|d| d.is_zero())
             || app.next_animation_in(now).is_some_and(|d| d.is_zero());
         let mut done = Vec::new();

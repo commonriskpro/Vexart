@@ -137,11 +137,24 @@ direct (the tmux placeholder transport is not wired here, and tmux is out of sco
 animation, a timer that writes a signal every tick, a flood of input) no longer renders back to back, far faster than the
 display refreshes. Choose another rate with `AppConfig::frame_pacing` / `AppOptions::frame_pacing(FramePacing::fps(n))`
 (`n` is a `NonZeroU32`), or `FramePacing::Uncapped` for benchmarks. A frame starts no earlier than the previous start plus
-one interval; the first frame after idle starts at once; a frame that overran is followed by one that starts at once,
-never by a burst. While a dirty frame waits, the wait joins the `poll(2)` timeout, so input, resizes and task results keep
-being drained and coalesced. `App::frame()` itself is never paced. Animation (`anim`, animated images) is time-based,
-so a cap changes smoothness, not speed. `cargo run --release -p vexart-rs --example pacebench -- --pacing uncapped|N`
-measures it through the real loop.
+one interval, on a fixed grid: a frame that starts a little late does not move the grid (so a loaded machine still holds the
+rate), the first frame after idle starts at once, and a frame that starts a whole interval late or more restarts the grid
+from there, so there is no burst to catch up. While a dirty frame waits, the wait joins the `poll(2)` timeout, so input,
+resizes and task results keep being drained and coalesced. `App::frame()` itself is never paced.
+
+Animations (`anim` transitions and springs) have no clock of their own. They use frame requests (`frames::request_frame`,
+like `requestAnimationFrame`): while a value moves it asks for the next frame, the run loop starts that frame on the pacing
+grid, runs the callbacks with the frame's instant and paints what they changed. Progress is time-based, so a cap changes
+smoothness, not speed, and a 120 fps cap animates at 120 fps. With nothing requested nothing is scheduled and the loop
+blocks in `poll(2)`. `FramePacing::Uncapped` does not hold a dirty frame back but still spaces requested frames 16.667 ms
+apart (the old animation tick), so a running animation never spins the loop. Code that calls `App::frame()` itself gets the
+pending requests run at the start of each call; `App::run_frame_callbacks(now)` steps them by hand. Animated images are not
+frame requests: their frames change at sparse deadlines (20 ms at the very least), so the loop sleeps until the next one
+instead of waking every frame. `cargo run --release -p vexart-rs --example pacebench -- --pacing uncapped|N [--anim
+transition|spring]` measures it through the real loop.
+
+A timer with a zero period (`set_interval(Duration::ZERO, ..)`) is due at every pass of `timers::run_due`; a pass runs each
+timer at most once, so it runs once per turn of the loop and cannot hang it.
 
 ## Performance and memory
 

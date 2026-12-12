@@ -38,6 +38,7 @@ pub(crate) struct Ctx {
     pub(crate) tasks: crate::tasks::Tasks,
     pub(crate) overlay: crate::overlay::State,
     pub(crate) timers: RefCell<crate::timers::Timers>,
+    pub(crate) frames: RefCell<crate::frames::Frames>,
     pub(crate) fonts: crate::fonts::State,
     #[cfg(feature = "styled")]
     pub(crate) theme: crate::reactive::Signal<crate::theme::Theme>,
@@ -60,6 +61,7 @@ impl Ctx {
             tasks: Default::default(),
             overlay: Default::default(),
             timers: RefCell::new(Default::default()),
+            frames: RefCell::new(Default::default()),
             fonts: Default::default(),
             #[cfg(feature = "styled")]
             theme: crate::reactive::create_signal(crate::theme::Theme::dark()),

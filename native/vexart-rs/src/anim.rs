@@ -2,18 +2,16 @@
 //! the counterparts of the TypeScript engine's primitives of the same names.
 //!
 //! An animation is a signal that moves toward a target. The signal's writes mark exactly the
-//! nodes bound to it, so an animation costs one node update per tick. While a value is moving a
-//! ~60 Hz timer drives it (the run loop sleeps in `poll(2)` until the next tick); the timer is
-//! removed the moment the value settles, so an idle app has no timer and wakes for nothing.
+//! nodes bound to it, so an animation costs one node update per frame. An animation has no clock
+//! of its own: while a value is moving it asks for the next frame (see [`frames`](crate::frames))
+//! and samples time-based progress when that frame starts, on the run loop's pacing grid. It stops
+//! asking the moment the value settles, so an idle app schedules nothing and wakes for nothing.
 
 use crate::reactive::{create_signal, on_cleanup, ReadSignal, Signal};
-use crate::timers::{clear_timer, set_interval, TimerId};
+use crate::frames::{cancel_frame, request_frame, FrameId};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-/// Period of the animation tick (60 Hz).
-const TICK: Duration = Duration::from_micros(16_667);
 
 /// Easing curves over `t` in 0..1 (same set as the TypeScript `easing`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -163,7 +161,8 @@ struct State {
     physics: Physics,
     target: f32,
     current: f32,
-    timer: Option<TimerId>,
+    /// The frame request that will advance the value (`Some` while it is moving).
+    frame: Option<FrameId>,
 }
 
 /// An animated number: read it like a signal (`get` is tracked), move it with `set`.
@@ -194,15 +193,15 @@ impl Animation {
         self.state.borrow().target
     }
 
-    /// Whether the value is still moving (a tick timer exists).
+    /// Whether the value is still moving (a frame request is outstanding).
     pub fn is_animating(&self) -> bool {
-        self.state.borrow().timer.is_some()
+        self.state.borrow().frame.is_some()
     }
 
     /// Move toward `target` from wherever the value is now (velocity is kept for springs).
     pub fn set(&self, target: f32) {
         let mut s = self.state.borrow_mut();
-        if s.target == target && s.timer.is_some() {
+        if s.target == target && s.frame.is_some() {
             return;
         }
         if s.target == target && s.current == target {
@@ -218,17 +217,22 @@ impl Animation {
             }
             Physics::Spring { last, .. } => *last = now,
         }
-        if s.timer.is_none() {
-            let me = self.clone();
-            s.timer = Some(set_interval(TICK, move || me.tick()));
+        if s.frame.is_none() {
+            s.frame = Some(self.request_tick());
         }
+    }
+
+    /// Ask for the next frame, to advance the value at its start.
+    fn request_tick(&self) -> FrameId {
+        let me = self.clone();
+        request_frame(move |now| me.tick(now))
     }
 
     /// Stop where it is.
     pub fn stop(&self) {
         let mut s = self.state.borrow_mut();
-        if let Some(t) = s.timer.take() {
-            clear_timer(t);
+        if let Some(f) = s.frame.take() {
+            cancel_frame(f);
         }
         if let Physics::Spring { velocity, .. } = &mut s.physics {
             *velocity = 0.0;
@@ -236,10 +240,12 @@ impl Animation {
         s.target = s.current;
     }
 
-    fn tick(&self) {
-        let (value, done) = {
+    /// Advance to the frame that starts at `now`; ask for the next one unless settled.
+    fn tick(&self, now: Instant) {
+        let value = {
             let mut s = self.state.borrow_mut();
-            let now = Instant::now();
+            // The request that called this is spent.
+            s.frame = None;
             let target = s.target;
             let current = s.current;
             let (value, done) = match &mut s.physics {
@@ -247,7 +253,7 @@ impl Animation {
                     if now < *start {
                         (current, false)
                     } else {
-                        let elapsed = now.duration_since(*start);
+                        let elapsed = now.saturating_duration_since(*start);
                         if elapsed >= cfg.duration {
                             (target, true)
                         } else {
@@ -257,7 +263,7 @@ impl Animation {
                     }
                 }
                 Physics::Spring { cfg, velocity, last } => {
-                    let dt = (now.duration_since(*last).as_secs_f32()).min(0.064);
+                    let dt = (now.saturating_duration_since(*last).as_secs_f32()).min(0.064);
                     *last = now;
                     let accel = (-cfg.stiffness * (current - target) - cfg.damping * *velocity) / cfg.mass;
                     *velocity += accel * dt;
@@ -271,21 +277,18 @@ impl Animation {
                 }
             };
             s.current = value;
-            if done {
-                if let Some(t) = s.timer.take() {
-                    clear_timer(t);
-                }
+            if !done {
+                s.frame = Some(self.request_tick());
             }
-            (value, done)
+            value
         };
-        let _ = done;
         self.value.set(value);
     }
 }
 
 fn make(initial: f32, physics: Physics) -> Animation {
     let value = create_signal(initial);
-    let state = Rc::new(RefCell::new(State { physics, target: initial, current: initial, timer: None }));
+    let state = Rc::new(RefCell::new(State { physics, target: initial, current: initial, frame: None }));
     let anim = Animation { value, state };
     let owner = anim.clone();
     on_cleanup(move || owner.stop());

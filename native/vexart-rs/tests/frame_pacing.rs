@@ -124,3 +124,55 @@ fn the_first_frame_after_idle_does_not_wait() {
     let latency = *next - changed;
     assert!(latency < Duration::from_millis(100), "first frame after idle came {latency:?} after the change");
 }
+
+/// An animation that loops: each time it settles on its target it is sent back, so a frame is
+/// requested for as long as the loop runs.
+fn looping_animation(set: Signal<u32>) {
+    use vexart_rs::anim::{create_transition, Easing, TransitionConfig};
+    use vexart_rs::reactive::create_effect;
+    let anim = create_transition(0.0, TransitionConfig { duration: Duration::from_millis(100), easing: Easing::Linear, ..Default::default() });
+    create_effect(move || {
+        let v = anim.get();
+        set.set((v * 1000.0) as u32);
+        if v == anim.target() {
+            anim.set(1.0 - v.round());
+        }
+    });
+}
+
+#[test]
+fn an_animation_runs_on_the_frame_grid_without_a_timer_of_its_own() {
+    // 20 fps for a second: the animation is sampled on every frame of the grid, so about 20
+    // frames, none closer than most of an interval, and no timer was ever created.
+    let (frames, _) = run_loop(fps(20), Duration::from_millis(1000), |set| {
+        looping_animation(set);
+        assert_eq!(vexart_rs::timers::timer_count(), 0, "the animation made no timer");
+    });
+    assert!((12..=23).contains(&frames.len()), "{} frames in a second at a 20 fps cap", frames.len());
+    for w in frames[2..].windows(2) {
+        assert!(w[1] - w[0] >= Duration::from_millis(15), "frames {:?} apart at a 20 fps cap", w[1] - w[0]);
+    }
+}
+
+#[test]
+fn an_uncapped_animation_runs_at_the_animation_rate_not_flat_out() {
+    let (frames, _) = run_loop(FramePacing::Uncapped, Duration::from_millis(1000), looping_animation);
+    // 60 Hz requested frames: about 60, nowhere near the thousands of a spin.
+    assert!((30..=75).contains(&frames.len()), "{} frames in a second of an uncapped animation", frames.len());
+}
+
+#[test]
+fn a_settled_animation_leaves_the_loop_idle() {
+    use vexart_rs::anim::{create_transition, Easing, TransitionConfig};
+    use vexart_rs::reactive::create_effect;
+    // One transition of 100 ms, then nothing: frames stop after it, though the loop runs 700 ms.
+    let (frames, start) = run_loop(fps(60), Duration::from_millis(700), |set| {
+        let anim = create_transition(0.0, TransitionConfig { duration: Duration::from_millis(100), easing: Easing::Linear, ..Default::default() });
+        let a2 = anim.clone();
+        create_effect(move || set.set((a2.get() * 1000.0) as u32));
+        anim.set(1.0);
+    });
+    let last = *frames.last().expect("frames");
+    assert!(last - start < Duration::from_millis(400), "a frame came {:?} into the run", last - start);
+    assert!(frames.len() >= 3, "the transition was seen: {} frames", frames.len());
+}

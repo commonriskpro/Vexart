@@ -5,7 +5,7 @@
 //! * `ui`, `dynamic`, `widgets`: builder authoring API, `show`/`each`, `button`, `text_input`.
 //! * `paint` / `app`: layout (taffy + the engine's text layout), draw segments, GPU, Kitty presentation.
 //! * `input`, `events`, `interact`: terminal input parsing, events, hover/press/focus/scroll.
-//! * `runtime`, `timers`, `term`: the poll-based run loop, timers, terminal lifecycle.
+//! * `runtime`, `timers`, `frames`, `term`: the poll-based run loop, timers, frame requests (animation), terminal lifecycle.
 //!
 //! # A first program, without a terminal
 //!
@@ -107,6 +107,7 @@ pub mod error;
 pub mod events;
 pub mod extmarks;
 pub mod fonts;
+pub mod frames;
 pub mod hooks;
 pub mod host;
 pub mod grid;
@@ -125,6 +126,7 @@ pub mod paint;
 pub mod portal;
 pub mod reactive;
 pub mod runtime;
+pub(crate) mod surfaces;
 pub mod scroll;
 pub mod style;
 pub mod tasks;
