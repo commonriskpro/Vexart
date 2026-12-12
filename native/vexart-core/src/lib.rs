@@ -27,7 +27,7 @@ pub use context::{
     PlaceholderParams, Recomposed, ResourceStats, ShmHandle, TargetId, TextRun, TextStyle, DEFAULT_BUDGET_BYTES,
     MIN_BUDGET_BYTES,
 };
-pub use composite::{BackdropBox, BackdropFilter, BackdropStats, ClippedRegion, DamagePolicy, ImageQuad, LayerQuad, PixelRect, RoundedMask};
+pub use composite::{BackdropBox, BackdropFilter, BackdropStats, ClippedRegion, DamagePolicy, ImageQuad, LayerQuad, PixelRect, RoundedMask, SurfaceFilter, SurfaceFilterStats};
 pub use kitty::partial::{PartialEmit, PartialStatus};
 pub use error::{Error, Result};
 pub use font::layout::{LayoutMetrics, LineRecord, WhiteSpaceMode, WordBreakMode};

@@ -66,6 +66,28 @@ pub(crate) fn create_replace(
     )
 }
 
+/// The region variant (`vs_region` / `fs_region`): the image is a rectangle of an atlas texture
+/// (64-byte `SurfaceQuadInstance`), blended as a straight-alpha image like `create`.
+pub(crate) fn create_region(
+    device: &Device,
+    format: TextureFormat,
+    image_bgl: &BindGroupLayout,
+    cache: Option<&wgpu::PipelineCache>,
+) -> RenderPipeline {
+    build(
+        device,
+        format,
+        image_bgl,
+        cache,
+        wgpu::BlendState::ALPHA_BLENDING,
+        "vexart-image-transform-region-pipeline",
+        "vexart-image-transform-region-pipeline-layout",
+        ("vs_region", "fs_region"),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_with_blend(
     device: &Device,
     format: TextureFormat,
@@ -75,6 +97,21 @@ fn create_with_blend(
     pipeline_label: &'static str,
     layout_label: &'static str,
     fragment_entry: &'static str,
+) -> RenderPipeline {
+    build(device, format, image_bgl, cache, blend, pipeline_label, layout_label, ("vs_main", fragment_entry), false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build(
+    device: &Device,
+    format: TextureFormat,
+    image_bgl: &BindGroupLayout,
+    cache: Option<&wgpu::PipelineCache>,
+    blend: wgpu::BlendState,
+    pipeline_label: &'static str,
+    layout_label: &'static str,
+    (vertex_entry, fragment_entry): (&'static str, &'static str),
+    region: bool,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-image-transform-shader"),
@@ -92,46 +129,16 @@ fn create_with_blend(
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<
-                    crate::paint::instances::BridgeImageTransformInstance,
-                >() as u64,
+                array_stride: if region {
+                    std::mem::size_of::<crate::paint::instances::SurfaceQuadInstance>()
+                } else {
+                    std::mem::size_of::<crate::paint::instances::BridgeImageTransformInstance>()
+                } as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &[
-                    // @location(0) p0: vec4<f32> — p0x, p0y, p1x, p1y
-                    wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                    // @location(1) p1: vec4<f32> — p2x, p2y, p3x, p3y
-                    wgpu::VertexAttribute {
-                        offset: 16,
-                        shader_location: 1,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                    // @location(2) opacity: f32 — opacity value
-                    wgpu::VertexAttribute {
-                        offset: 32,
-                        shader_location: 2,
-                        format: wgpu::VertexFormat::Float32,
-                    },
-                    // @location(3) fit: vec2<f32> — signed centered crop/inset
-                    // fractions; packed in the transform ABI's padding lanes.
-                    wgpu::VertexAttribute {
-                        offset: 36,
-                        shader_location: 3,
-                        format: wgpu::VertexFormat::Float32x2,
-                    },
-                    // @location(4) radius: f32 — corner radius in destination pixels.
-                    wgpu::VertexAttribute {
-                        offset: 44,
-                        shader_location: 4,
-                        format: wgpu::VertexFormat::Float32,
-                    },
-                ],
+                attributes: if region { &REGION_ATTRIBUTES } else { &ATTRIBUTES },
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -152,3 +159,23 @@ fn create_with_blend(
     })
 }
 
+/// The instance attributes of the image-transform ABI (48 bytes): `p0` and `p1` (the four
+/// corners), `opacity`, `fit` (signed centred crop/inset fractions, packed in the ABI's padding
+/// lanes) and `radius` (corner radius in destination pixels).
+const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x4 },
+    wgpu::VertexAttribute { offset: 16, shader_location: 1, format: wgpu::VertexFormat::Float32x4 },
+    wgpu::VertexAttribute { offset: 32, shader_location: 2, format: wgpu::VertexFormat::Float32 },
+    wgpu::VertexAttribute { offset: 36, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+    wgpu::VertexAttribute { offset: 44, shader_location: 4, format: wgpu::VertexFormat::Float32 },
+];
+
+/// `ATTRIBUTES` plus `region` (`@location(5)`, the atlas rectangle in UV space) after them.
+const REGION_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
+    ATTRIBUTES[0],
+    ATTRIBUTES[1],
+    ATTRIBUTES[2],
+    ATTRIBUTES[3],
+    ATTRIBUTES[4],
+    wgpu::VertexAttribute { offset: 48, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
+];

@@ -47,7 +47,7 @@ mod present;
 mod text;
 
 use crate::composite::{
-    self, BackdropBox, BackdropFilter, BackdropStats, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask,
+    self, BackdropBox, BackdropFilter, BackdropStats, BridgeLayerBatchItem, ClippedRegion, ImageQuad, LayerQuad, RoundedMask, SurfaceFilter, SurfaceFilterStats,
 };
 use crate::error::{Error, Result};
 use crate::kitty::partial::PartialEmit;
@@ -100,7 +100,8 @@ handle! {
     ImageId
 }
 handle! {
-    /// The filtered images of one `Context::capture_backdrops`.
+    /// A set of filtered images: those of one `Context::capture_backdrops` or one
+    /// `Context::filter_surfaces`.
     BackdropSetId
 }
 handle! {
@@ -694,6 +695,39 @@ impl Context {
     pub fn release_backdrops(&mut self, set: BackdropSetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::backdrop::release(paint, set.0)
+    }
+
+    /// Filter finished offscreen surfaces together: one snapshot of all of them, a few render passes
+    /// for all of them (a blur-only batch is three, however many surfaces it has). Each surface is
+    /// drawn with [`draw_filtered_surface`](Self::draw_filtered_surface), in paint order, and the
+    /// set is released with [`release_backdrops`](Self::release_backdrops).
+    ///
+    /// Every surface's layer must have ended (its draws are submitted). A surface's pixels do not
+    /// depend on its parent, so any surfaces may share a call, whatever they overlap or whatever is
+    /// drawn between them; a surface whose own subtree holds filtered surfaces must be filtered
+    /// after those. The snapshot copies a surface whole, so the target may be destroyed as soon as
+    /// this returns. A filter that applies nothing is an error (draw that surface itself).
+    pub fn filter_surfaces(&mut self, surfaces: &[SurfaceFilter]) -> Result<BackdropSetId> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        let jobs: Vec<(u64, BackdropFilter)> = surfaces.iter().map(|s| (s.target.0, s.filter)).collect();
+        composite::surface_filter::filter(paint, &jobs).map(BackdropSetId)
+    }
+
+    /// Draw surface `index` (its position in the `surfaces` of the call) of `set` onto `target` as
+    /// the quad `quad` (corners, opacity, rounding as for
+    /// [`render_image_transform_layer`](Self::render_image_transform_layer); `fit` must be zero),
+    /// blended over what the target holds, in the open layer's pass (no pass of its own). The
+    /// target must have an open layer.
+    pub fn draw_filtered_surface(&mut self, target: TargetId, set: BackdropSetId, index: usize, quad: &ImageQuad) -> Result<()> {
+        let instance = bytemuck::cast(*quad);
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        invalidate(paint, target);
+        composite::surface_filter::draw(paint, target.0, set.0, index, &instance)
+    }
+
+    /// What the surface filters have done so far (zero before the GPU exists).
+    pub fn surface_filter_stats(&self) -> SurfaceFilterStats {
+        self.paint.as_ref().map(|paint| paint.backdrops.surface_stats).unwrap_or_default()
     }
 
     /// What the backdrop machinery has done so far (zero before the GPU exists).

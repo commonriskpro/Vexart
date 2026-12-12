@@ -7,6 +7,7 @@ use crate::events::Input;
 use crate::input::{MouseCoords, Parser};
 use crate::pacing::FramePacing;
 use crate::paint::{Op, PaintScratch};
+use crate::surfaces::SurfaceBatches;
 use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
 use crate::tree::{Change, Node, NodeId, Tree};
@@ -16,7 +17,7 @@ use std::time::Instant;
 use taffy::AvailableSpace;
 use vexart_core::{
     BackdropFilter, BackdropSetId, Color, Context, ContextConfig, CornerRadii, Gpu, ImageQuad, LayerQuad, LoadMode, Output, PartialEmit,
-    NativePresentationStats, PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, TargetId, TransportMode,
+    NativePresentationStats, PixelRect, Radii, Recomposed, Result, RoundedMask, ShmHandle, Sink, SurfaceFilter, TargetId, TransportMode,
 };
 
 /// What `draw` returns to when a surface closes.
@@ -41,6 +42,11 @@ struct DrawRun {
     /// The capture of each backdrop group of the frame (by group number), once its first box was
     /// reached and until its last was drawn.
     sets: Vec<Option<BackdropSetId>>,
+    /// The filtered images of each group of surfaces (by group number) once the group was drawn
+    /// and filtered, until its last surface was composited.
+    surface_sets: Vec<Option<BackdropSetId>>,
+    /// The surfaces of the group being filtered.
+    kids: Vec<SurfaceFilter>,
     glyphs: u32,
 }
 
@@ -51,6 +57,8 @@ struct DrawSpare {
     deferred: Vec<TargetId>,
     images: Vec<vexart_core::ImageId>,
     sets: Vec<Option<BackdropSetId>>,
+    surface_sets: Vec<Option<BackdropSetId>>,
+    kids: Vec<SurfaceFilter>,
 }
 
 /// Where Kitty bytes go.
@@ -219,6 +227,8 @@ pub struct App {
     pub(crate) tree: Tree,
     pub(crate) root: Option<RootHandle>,
     scratch: PaintScratch,
+    /// Which filtered surfaces of the plan are filtered together.
+    batches: SurfaceBatches,
     draw_spare: DrawSpare,
     pending: Vec<Pending>,
     target: Option<TargetId>,
@@ -308,6 +318,7 @@ impl App {
             tree,
             root: Some(root),
             scratch,
+            batches: SurfaceBatches::default(),
             draw_spare: DrawSpare::default(),
             pending: Vec::new(),
             target: None,
@@ -355,6 +366,20 @@ impl App {
     pub fn next_timer_in(&self, now: Instant) -> Option<std::time::Duration> {
         let _entered = self.enter();
         crate::timers::next_deadline(now)
+    }
+
+    /// Whether a frame has been requested (see [`frames`](crate::frames)): an animation is running
+    /// and wants the next frame. The run loop schedules it on the pacing grid.
+    pub fn frame_requested(&self) -> bool {
+        let _entered = self.enter();
+        crate::frames::pending_count() > 0
+    }
+
+    /// Run the pending frame requests as if the frame started at `now` (the run loop does it at
+    /// every frame start, and so does [`frame`](App::frame)). A test that steps an app by hand
+    /// calls it, then [`update`](App::update), to advance animations without waiting.
+    pub fn run_frame_callbacks(&mut self, now: Instant) -> usize {
+        self.in_root(|| crate::frames::run_pending(now))
     }
 
     /// The descriptor that becomes readable when one of this app's background tasks finished
@@ -698,6 +723,7 @@ impl App {
     /// Draw the built segments onto `main` (no presentation).
     fn draw(&mut self, main: TargetId) -> Result<u32> {
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
+        self.batches.build(self.scratch.segments().iter().map(|s| s.op), crate::surfaces::area_budget(self.width, self.height));
         // The bookkeeping vectors live in the app between frames: a frame without surfaces
         // allocates none of them.
         let mut spare = std::mem::take(&mut self.draw_spare);
@@ -709,23 +735,13 @@ impl App {
             deferred: std::mem::take(&mut spare.deferred),
             images: std::mem::take(&mut spare.images),
             sets: std::mem::take(&mut spare.sets),
+            surface_sets: std::mem::take(&mut spare.surface_sets),
+            kids: std::mem::take(&mut spare.kids),
             glyphs: 0,
         };
-        let mut result = Ok(());
-        for i in 0..self.scratch.segments().len() {
-            if let Err(e) = self.draw_segment(i, &mut run) {
-                result = Err(e);
-                break;
-            }
-        }
+        let result = self.draw_range(0..self.scratch.segments().len(), &mut run);
         // Unwind on an error: close every open surface and reset the scissors.
-        while let Some(Parent { target: parent, scissor, size }) = run.stack.pop() {
-            let _ = self.core.end_layer(run.target);
-            run.deferred.push(run.target);
-            run.target = parent;
-            run.scissor = scissor;
-            run.size = size;
-        }
+        self.unwind(&mut run, 0);
         if run.scissor.is_some() {
             let _ = self.core.reset_scissor(run.target);
         }
@@ -738,16 +754,138 @@ impl App {
         for i in run.images.drain(..) {
             let _ = self.core.remove_image(i);
         }
-        // Sets whose boxes were not all drawn (an error stopped the frame).
-        for set in run.sets.drain(..).flatten() {
+        // Sets whose boxes or surfaces were not all drawn (an error stopped the frame).
+        for set in run.sets.drain(..).flatten().chain(run.surface_sets.drain(..).flatten()) {
             let _ = self.core.release_backdrops(set);
         }
         let glyphs = run.glyphs;
         run.stack.clear();
-        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images, sets: run.sets };
+        run.kids.clear();
+        self.draw_spare = DrawSpare { stack: run.stack, deferred: run.deferred, images: run.images, sets: run.sets, surface_sets: run.surface_sets, kids: run.kids };
         result?;
         ended?;
         Ok(glyphs)
+    }
+
+    /// Close the surfaces opened since `run.stack` held `depth` entries (an error left them open):
+    /// their layers are ended, their targets freed with the frame, and `run` is back on the
+    /// surface that was current at `depth`.
+    fn unwind(&mut self, run: &mut DrawRun, depth: usize) {
+        while run.stack.len() > depth {
+            let Some(Parent { target: parent, scissor, size }) = run.stack.pop() else { break };
+            let _ = self.core.end_layer(run.target);
+            run.deferred.push(run.target);
+            run.target = parent;
+            run.scissor = scissor;
+            run.size = size;
+        }
+    }
+
+    /// Draw segments `range` onto `run`'s current surface. A surface that is filtered in a group
+    /// (see [`SurfaceBatches`]) is not entered where its `Op::Push` stands: its whole group is
+    /// drawn and filtered when the first of its surfaces is reached, and each is composited
+    /// where its `Op::Pop` stands.
+    fn draw_range(&mut self, range: std::ops::Range<usize>, run: &mut DrawRun) -> Result<()> {
+        let mut i = range.start;
+        while i < range.end {
+            if let Some(member) = self.batches.member(i) {
+                self.composite_grouped(member, run)?;
+                i = member.pop + 1;
+                continue;
+            }
+            self.draw_segment(i, run)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Draw the surfaces of group `group` onto targets of their own and filter them together.
+    /// Each surface is drawn exactly as it would be alone (they do not depend on `run`'s surface),
+    /// before whatever its parent draws after the first of them.
+    fn filter_group(&mut self, group: usize, run: &mut DrawRun) -> Result<()> {
+        let mut kids = std::mem::take(&mut run.kids);
+        kids.clear();
+        let mut result = Ok(());
+        for k in 0..self.batches.group(group).len() {
+            let push = self.batches.group(group)[k];
+            let Some(member) = self.batches.member(push) else { continue };
+            let Op::Pop { filter: Some(filter), .. } = self.scratch.segments()[member.pop].op else { continue };
+            match self.draw_surface(push, member.pop, run) {
+                Ok(target) => kids.push(SurfaceFilter { target, filter }),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        let set = match result {
+            Ok(()) => self.core.filter_surfaces(&kids),
+            Err(e) => Err(e),
+        };
+        // The batch copied the surfaces whole: their textures are free again.
+        for kid in kids.drain(..) {
+            if set.is_ok() {
+                let _ = self.core.destroy_target(kid.target);
+            } else {
+                run.deferred.push(kid.target);
+            }
+        }
+        run.kids = kids;
+        if run.surface_sets.len() <= group {
+            run.surface_sets.resize(group + 1, None);
+        }
+        run.surface_sets[group] = Some(set?);
+        Ok(())
+    }
+
+    /// Draw segments `push + 1..pop` (the content of the surface opened at `push`) onto a target
+    /// of its own and finish it. Returns the target; on an error it is freed with the frame.
+    fn draw_surface(&mut self, push: usize, pop: usize, run: &mut DrawRun) -> Result<TargetId> {
+        let Op::Push { w, h } = self.scratch.segments()[push].op else { return Err(vexart_core::Error::InvalidArg("a surface does not start at a push".into())) };
+        let child = self.core.create_target(w, h)?;
+        if let Err(e) = self.core.begin_layer(child, LoadMode::Clear(Color::TRANSPARENT)) {
+            run.deferred.push(child);
+            return Err(e);
+        }
+        let outer = (run.target, run.scissor, run.size);
+        let depth = run.stack.len();
+        (run.target, run.scissor, run.size) = (child, None, (w, h));
+        let drawn = self.draw_range(push + 1..pop, run);
+        self.unwind(run, depth);
+        let ended = self.core.end_layer(child);
+        (run.target, run.scissor, run.size) = outer;
+        match drawn.and(ended) {
+            Ok(()) => Ok(child),
+            Err(e) => {
+                run.deferred.push(child);
+                Err(e)
+            }
+        }
+    }
+
+    /// Composite the grouped surface `member` into the current surface at its `Op::Pop`: its
+    /// filtered image, as the quad the pop describes. The first surface of a group to be reached
+    /// draws and filters the whole group; the last one frees the group's textures.
+    fn composite_grouped(&mut self, member: crate::surfaces::Member, run: &mut DrawRun) -> Result<()> {
+        let needs_set = run.surface_sets.get(member.group).is_none_or(Option::is_none);
+        if needs_set {
+            self.filter_group(member.group, run)?;
+        }
+        let Some(set) = run.surface_sets[member.group] else { return Err(vexart_core::Error::InvalidArg("a surface group was not filtered".into())) };
+        let seg = &self.scratch.segments()[member.pop];
+        let (Op::Pop { corners, radii, opacity, .. }, scissor) = (seg.op, seg.scissor) else { return Err(vexart_core::Error::InvalidArg("a surface does not end at a pop".into())) };
+        self.set_scissor_to(run, scissor)?;
+        // The quad is in clip space of the parent, vertices ordered TL, TR, BL, BR.
+        let (pw, ph) = (run.size.0 as f32, run.size.1 as f32);
+        let ndc = |p: [f32; 2]| [p[0] / pw * 2.0 - 1.0, 1.0 - p[1] / ph * 2.0];
+        let quad = ImageQuad { corners: [ndc(corners[0]), ndc(corners[1]), ndc(corners[3]), ndc(corners[2])], opacity, fit: [0.0; 2], radius: radii[0] };
+        let drawn = self.core.draw_filtered_surface(run.target, set, member.index, &quad);
+        // The last surface of the group: the layer keeps the textures until it is submitted.
+        if member.index + 1 == self.batches.group(member.group).len() {
+            run.surface_sets[member.group] = None;
+            self.core.release_backdrops(set)?;
+        }
+        drawn
     }
 
     fn set_scissor_to(&mut self, run: &mut DrawRun, want: Option<[u32; 4]>) -> Result<()> {
@@ -903,8 +1041,12 @@ impl App {
     /// Run one frame. `None` when nothing was dirty (no GPU or terminal work happened).
     ///
     /// Not paced: the frame runs now. The run loop paces frames around this call (see
-    /// [`FramePacing`]); code that drives `frame` itself (tests, benchmarks) decides the rate.
+    /// [`FramePacing`]); code that drives `frame` itself (tests, benchmarks) decides the rate. The
+    /// frame starts by running the pending frame requests (animations, see
+    /// [`frames`](crate::frames)) with the current instant, so a caller that calls `frame` in a
+    /// loop animates at its own rate.
     pub fn frame(&mut self) -> Result<Option<FrameTimes>> {
+        self.run_frame_callbacks(Instant::now());
         match self.settle() {
             None => Ok(None),
             Some(settled) => self.paint_settled(settled).map(Some),
@@ -1669,5 +1811,164 @@ mod tests {
         assert_eq!((groups, stats.snapshots), (3, 3), "{stats:?}");
         let (alone, ..) = render_sharing(Sharing::Never, scene);
         assert!(worst(&exact, &alone) <= 1, "differ by {} levels", worst(&exact, &alone));
+    }
+
+    // ── Surface filters: batching must change the cost and nothing else ───────────────────────
+
+    use crate::surfaces::Grouping;
+    use vexart_core::SurfaceFilterStats;
+
+    fn fx(f: impl FnOnce(&mut BackdropFilter)) -> BackdropFilter {
+        let mut filter = BackdropFilter::IDENTITY;
+        f(&mut filter);
+        filter
+    }
+
+    /// A box with a filter on its own pixels: a fill, a patch of another colour and a line of text.
+    fn filtered(x: f32, y: f32, w: f32, h: f32, filter: BackdropFilter) -> El {
+        boxed()
+            .absolute(x, y)
+            .width(w)
+            .height(h)
+            .radius(10.0)
+            .bg(rgba(0x1f2937ff))
+            .filter(Some(filter))
+            .child(boxed().absolute(8.0, 8.0).width(w * 0.55).height(h * 0.45).radius(6.0).bg(rgba(0xf97316ff)))
+            .child(text("surface").size(12.0).absolute(6.0, h - 22.0).color(rgba(0xfafafaff)))
+    }
+
+    /// Render `scene` with `grouping`: the pixels, the engine's surface counters and the number
+    /// of groups the plan had.
+    fn render_grouping(grouping: Grouping, scene: fn() -> El) -> (Vec<u8>, SurfaceFilterStats, usize) {
+        std::thread::spawn(move || {
+            let config = AppConfig { width: SCENE_W, height: SCENE_H, transport: TransportMode::Direct, presentation: Presentation::Discard, ..AppConfig::default() };
+            let mut app = App::new(config, scene).expect("adapter");
+            app.batches.grouping = grouping;
+            let pixels = app.render_rgba().expect("render");
+            (pixels, app.core.surface_filter_stats(), app.batches.groups())
+        })
+        .join()
+        .expect("scene thread")
+    }
+
+    /// Six filtered boxes of every kind (blurs of both grids, colour only, blur and colour) are
+    /// filtered in one batch (snapshot, two blur passes, one colour pass), and look as they do
+    /// filtered one by one and as they did before surfaces were batched.
+    #[test]
+    fn test_filtered_surfaces_share_one_batch() {
+        let scene: fn() -> El = || {
+            backdrop_root(vec![
+                filtered(8.0, 8.0, 56.0, 44.0, fx(|f| f.blur = 4.0)),
+                filtered(110.0, 8.0, 56.0, 44.0, fx(|f| f.blur = 16.0)),
+                filtered(212.0, 8.0, 56.0, 44.0, fx(|f| f.brightness = 140.0)),
+                filtered(8.0, 108.0, 56.0, 44.0, fx(|f| f.grayscale = 100.0)),
+                filtered(110.0, 108.0, 56.0, 44.0, fx(|f| {
+                    f.blur = 10.0;
+                    f.saturate = 30.0;
+                })),
+                filtered(212.0, 108.0, 56.0, 44.0, fx(|f| f.blur = 32.0)),
+            ])
+        };
+        let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
+        assert_eq!((groups, stats.calls, stats.batches, stats.surfaces, stats.draws), (1, 1, 1, 6, 6), "{stats:?}");
+        assert_eq!(stats.passes, 4, "snapshot, horizontal, vertical, colour: {stats:?}");
+        let (alone, apart, groups) = render_grouping(Grouping::Alone, scene);
+        assert_eq!((groups, apart.calls, apart.surfaces), (6, 6, 6));
+        assert!(worst(&batched, &alone) <= 1, "batched and single surfaces differ by {} levels", worst(&batched, &alone));
+        let (before, none, groups) = render_grouping(Grouping::Off, scene);
+        assert_eq!((groups, none), (0, SurfaceFilterStats::default()), "the old path is not a surface set");
+        assert!(worst(&batched, &before) <= 2, "batched and the per-surface path differ by {} levels", worst(&batched, &before));
+    }
+
+    /// The number of passes does not grow with the number of surfaces.
+    #[test]
+    fn test_the_passes_of_a_batch_do_not_depend_on_how_many_surfaces_it_has() {
+        let few: fn() -> El = || backdrop_root((0..2).map(|i| filtered(8.0 + i as f32 * 150.0, 8.0, 56.0, 44.0, fx(|f| f.blur = 12.0))).collect());
+        let many: fn() -> El = || backdrop_root((0..6).map(|i| filtered(8.0 + (i % 3) as f32 * 100.0, 8.0 + (i / 3) as f32 * 95.0, 56.0, 44.0, fx(|f| f.blur = 12.0))).collect());
+        let (_, two, _) = render_grouping(Grouping::Batched, few);
+        let (_, six, _) = render_grouping(Grouping::Batched, many);
+        assert_eq!((two.surfaces, six.surfaces), (2, 6));
+        assert_eq!((two.passes, six.passes), (3, 3), "snapshot, horizontal and vertical blur");
+    }
+
+    /// Together the surfaces of a group never cover more than a quarter of the target: larger
+    /// groups would be one long stretch of GPU work with nothing to overlap with.
+    #[test]
+    fn test_a_group_covers_at_most_a_quarter_of_the_target() {
+        // 90 x 80 = 7200 pixels each against a budget of 16000: two to a group.
+        let scene: fn() -> El = || backdrop_root((0..6).map(|i| filtered(8.0 + (i % 3) as f32 * 100.0, 8.0 + (i / 3) as f32 * 95.0, 90.0, 80.0, fx(|f| f.blur = 12.0))).collect());
+        let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
+        assert_eq!((groups, stats.calls, stats.surfaces, stats.draws), (3, 3, 6, 6), "{stats:?}");
+        let (before, ..) = render_grouping(Grouping::Off, scene);
+        assert!(worst(&batched, &before) <= 2, "differ by {} levels", worst(&batched, &before));
+    }
+
+    /// Surfaces that overlap, that fade as a group, that are transformed: grouping is only about
+    /// which results are produced together, the quads are still drawn in paint order.
+    #[test]
+    fn test_overlapping_faded_and_transformed_surfaces_keep_paint_order() {
+        let scene: fn() -> El = || {
+            backdrop_root(vec![
+                filtered(10.0, 10.0, 70.0, 56.0, fx(|f| f.blur = 8.0)),
+                // Over the first one, half transparent as a group.
+                filtered(50.0, 40.0, 70.0, 56.0, fx(|f| f.blur = 14.0)).opacity(0.6),
+                // A plain surface between them, then a rotated filtered one over both.
+                boxed().absolute(200.0, 20.0).width(80.0).height(60.0).opacity(0.5).bg(rgba(0x22d3eeff)).child(boxed().width(20.0).height(20.0).bg(rgba(0xffffffff))),
+                filtered(70.0, 30.0, 64.0, 50.0, fx(|f| f.blur = 6.0)).transform(Some(crate::Transform { rotate: 12.0, ..crate::Transform::default() })),
+            ])
+        };
+        let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
+        assert_eq!((groups, stats.surfaces, stats.draws), (1, 3, 3), "{stats:?}");
+        let (before, ..) = render_grouping(Grouping::Off, scene);
+        assert!(worst(&batched, &before) <= 2, "differ by {} levels", worst(&batched, &before));
+    }
+
+    /// A filtered surface that holds filtered surfaces: the inner ones are filtered first, in a
+    /// group of their own, and the outer one filters what they made.
+    #[test]
+    fn test_nested_filtered_surfaces_filter_inside_out() {
+        let scene: fn() -> El = || {
+            backdrop_root(vec![
+                boxed()
+                    .absolute(10.0, 10.0)
+                    .width(100.0)
+                    .height(80.0)
+                    .bg(rgba(0x0f172aff))
+                    .filter(Some(fx(|f| f.blur = 5.0)))
+                    .children((
+                        filtered(4.0, 4.0, 40.0, 30.0, fx(|f| f.grayscale = 100.0)),
+                        filtered(52.0, 4.0, 40.0, 30.0, fx(|f| f.blur = 9.0)),
+                        filtered(4.0, 42.0, 40.0, 30.0, fx(|f| f.sepia = 100.0)),
+                    )),
+                filtered(130.0, 20.0, 40.0, 60.0, fx(|f| f.blur = 6.0)),
+            ])
+        };
+        let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
+        // The inner three, then the outer one with its sibling.
+        assert_eq!((groups, stats.calls, stats.surfaces, stats.draws), (2, 2, 5, 5), "{stats:?}");
+        let (before, ..) = render_grouping(Grouping::Off, scene);
+        assert!(worst(&batched, &before) <= 2, "differ by {} levels", worst(&batched, &before));
+    }
+
+    /// Backdrop panels between filtered surfaces (the parent is captured while a group's surfaces
+    /// are still to be composited) and surfaces inside a plain offscreen surface.
+    #[test]
+    fn test_filtered_surfaces_mix_with_backdrop_panels_and_plain_surfaces() {
+        let scene: fn() -> El = || {
+            backdrop_root(vec![
+                filtered(8.0, 8.0, 60.0, 50.0, fx(|f| f.blur = 7.0)),
+                glass(40.0, 30.0, 100.0, 90.0, 12.0),
+                filtered(108.0, 108.0, 60.0, 50.0, fx(|f| f.contrast = 160.0)),
+                boxed().absolute(200.0, 10.0).width(110.0).height(180.0).opacity(0.8).bg(rgba(0x1e293bff)).children((
+                    filtered(6.0, 6.0, 60.0, 50.0, fx(|f| f.blur = 11.0)),
+                    filtered(6.0, 90.0, 60.0, 50.0, fx(|f| f.invert = 100.0)),
+                )),
+            ])
+        };
+        let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
+        // Two on the main surface, two inside the group-opacity surface.
+        assert_eq!((groups, stats.surfaces, stats.draws), (2, 4, 4), "{stats:?}");
+        let (before, ..) = render_grouping(Grouping::Off, scene);
+        assert!(worst(&batched, &before) <= 2, "differ by {} levels", worst(&batched, &before));
     }
 }

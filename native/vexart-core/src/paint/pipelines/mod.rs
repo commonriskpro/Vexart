@@ -77,6 +77,8 @@ lazy_pipelines! {
     image_transform_premultiplied: RenderPipeline = |p| image_transform::create_premultiplied(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     /// `image_transform_premultiplied` writing instead of blending (retained-target rect reset).
     image_transform_replace: RenderPipeline = |p| image_transform::create_replace(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
+    /// `image_transform` for a rectangle of an atlas texture (`Context::draw_filtered_surface`).
+    image_transform_region: RenderPipeline = |p| image_transform::create_region(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     image_unpremultiply: RenderPipeline = |p| image_unpremultiply::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
     /// Fused replacement of the offscreen clip chain (copy, crop, copy, composite).
     clip_fuse: RenderPipeline = |p| clip_fuse::create(&p.device, p.format, &p.image_bgl, p.cache.as_ref());
@@ -139,6 +141,7 @@ impl Shared {
             |s| { s.backdrop_blur(); },
             |s| { s.backdrop_blur_atlas(); },
             |s| { s.backdrop_composite(); },
+            |s| { s.image_transform_region(); },
             |s| { s.backdrop_filter(); },
             |s| { s.image_mask(); },
             |s| { s.unpremultiply_pack(); },
@@ -323,7 +326,7 @@ mod tests {
         let s = &registry.slots;
         let all = [
             s.shape_rect.get(), s.shape_rect_emul.get(), s.shape_rect_corners.get(), s.circle.get(),
-            s.polygon.get(), s.bezier.get(), s.glow.get(), s.image.get(), s.image_transform.get(),
+            s.polygon.get(), s.bezier.get(), s.glow.get(), s.image.get(), s.image_transform.get(), s.image_transform_region.get(),
             s.image_transform_premultiplied.get(), s.image_unpremultiply.get(), s.clip_fuse.get(),
             s.gradient_linear.get(), s.gradient_radial.get(), s.gradient_conic.get(),
             s.backdrop_blur.get(), s.backdrop_blur_atlas.get(), s.backdrop_composite.get(), s.backdrop_filter.get(), s.image_mask.get(), s.glyph.get(),

@@ -53,6 +53,13 @@ impl BackdropFilter {
         }
     }
 
+    /// Whether the filter applies nothing once resolved (a blur of zero and every colour field at
+    /// its identity): such a filter leaves the pixels as they are.
+    pub fn is_identity(&self) -> bool {
+        let resolved = self.resolved();
+        !resolved.has_blur() && !resolved.has_color()
+    }
+
     /// Whether the resolved filter blurs.
     pub(crate) fn has_blur(&self) -> bool {
         self.blur > 0.0

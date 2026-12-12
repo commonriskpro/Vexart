@@ -2,7 +2,7 @@
 //!
 //! cargo run --release -p vexart-rs --example dashboard -- --frames 200 --transport shm --output discard
 //!
-//! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions  --frames N  --warmup N  --transport shm|direct
+//! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions|surface-blur-4|surface-blur-12|surface-mixed  --frames N  --warmup N  --transport shm|direct
 //!        --output discard|stdout|ring-sim  --dsr (wait for the consumer's status reply after each frame)
 //!        --size WxH|auto  --png PATH [--png-scale N] [--png-tick N]  --json PATH
 //!
@@ -17,7 +17,7 @@
 //! system's start-up cost and for the cost of copying one frame into shared memory, and exit.
 
 use std::time::Instant;
-use vexart_core::TransportMode;
+use vexart_core::{BackdropFilter, TransportMode};
 use vexart_rs::reactive::{batch, create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::term::{self, TermGuard};
@@ -219,6 +219,54 @@ pub(crate) fn blur(width: u32, height: u32, tick: Signal<u32>, radius: f32, pane
     });
     let mover = stretching().absolute(0.0, 0.0).width(60.0).height(40.0).radius(8.0).bg(rgba(0xf97316ff)).transform(move || Some(Transform { translate: [(tick.get() % 900) as f32 * 2.0, 8.0], ..Transform::default() }));
     stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cells.collect::<Vec<_>>()).child(mover).children(glass.collect::<Vec<_>>())
+}
+
+/// `panels` boxes that each carry a filter on their own rendered pixels (the surface filter path:
+/// every panel is an offscreen surface filtered when it is composited), over a gradient grid, plus
+/// one moving box. `mixed` gives the panels different filter kinds and radii instead of one blur.
+pub(crate) fn surface_filters(width: u32, height: u32, tick: Signal<u32>, panels: usize, mixed: bool) -> El {
+    let (cols, rows) = (16usize, 12usize);
+    let (cell_w, cell_h) = (width as f32 / cols as f32, height as f32 / rows as f32);
+    let cells = (0..cols * rows).map(|i| {
+        let from = [0xe11d48ffu32, 0x2563ebff, 0x16a34aff, 0xf59e0bff][(i + i / cols) % 4];
+        stretching()
+            .absolute((i % cols) as f32 * cell_w, (i / cols) as f32 * cell_h)
+            .width(cell_w)
+            .height(cell_h)
+            .gradient(Some(LinearGradient { from: rgba(from), to: rgba(0x111827ff), angle: 45.0 }))
+            .child(text(format!("cell {i}")).size(13.0).color(rgba(0xfafafaff)))
+    });
+    let pcols = panels.clamp(1, 4);
+    let prows = panels.div_ceil(pcols);
+    let (pw, ph) = (width as f32 / pcols as f32 * 0.8, height as f32 / prows as f32 * 0.8);
+    let kind = |i: usize| -> BackdropFilter {
+        let id = BackdropFilter::IDENTITY;
+        if !mixed {
+            return BackdropFilter { blur: 16.0, ..id };
+        }
+        match i % 6 {
+            0 => BackdropFilter { blur: 4.0, ..id },
+            1 => BackdropFilter { blur: 16.0, brightness: 130.0, ..id },
+            2 => BackdropFilter { grayscale: 100.0, ..id },
+            3 => BackdropFilter { blur: 32.0, ..id },
+            4 => BackdropFilter { blur: 8.0, contrast: 120.0, saturate: 150.0, ..id },
+            _ => BackdropFilter { sepia: 80.0, ..id },
+        }
+    };
+    let filtered = (0..panels).map(|i| {
+        stretching()
+            .absolute((i % pcols) as f32 * width as f32 / pcols as f32 + pw * 0.125, (i / pcols) as f32 * height as f32 / prows as f32 + ph * 0.125)
+            .width(pw)
+            .height(ph)
+            .radius(16.0)
+            .bg(rgba(0x1f2937ff))
+            .filter(Some(kind(i)))
+            .padding(16.0)
+            .child(text(format!("filtered {i}")).size(16.0).color(rgba(0xfafafaff)))
+            .child(stretching().absolute(24.0, 48.0).width(pw * 0.5).height(ph * 0.4).radius(12.0).gradient(Some(LinearGradient { from: rgba(0xf97316ff), to: rgba(0x8b5cf6ff), angle: 30.0 })))
+    });
+    let mover = stretching().absolute(0.0, 0.0).width(60.0).height(40.0).radius(8.0).bg(rgba(0xf97316ff)).transform(move || Some(Transform { translate: [(tick.get() % 900) as f32 * 2.0, 8.0], ..Transform::default() }));
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cells.collect::<Vec<_>>()).child(mover).children(filtered.collect::<Vec<_>>())
 }
 
 /// A 1000-row list scrolled a few pixels per frame.
@@ -551,7 +599,7 @@ fn main() {
                 *lines_cell.borrow_mut() = sigs;
                 el
             }
-            "heavy-bg" | "long-list" | "shadows" | "blur-small" | "blur-medium" | "blur-large" | "blur-regions" => {
+            "heavy-bg" | "long-list" | "shadows" | "blur-small" | "blur-medium" | "blur-large" | "blur-regions" | "surface-blur-4" | "surface-blur-12" | "surface-mixed" => {
                 let tick = create_signal(0u32);
                 tick_cell.set(Some(tick));
                 match scene.as_str() {
@@ -561,6 +609,9 @@ fn main() {
                     "blur-small" => blur(width, height, tick, 4.0, 4),
                     "blur-medium" => blur(width, height, tick, 16.0, 4),
                     "blur-large" => blur(width, height, tick, 48.0, 4),
+                    "surface-blur-4" => surface_filters(width, height, tick, 4, false),
+                    "surface-blur-12" => surface_filters(width, height, tick, 12, false),
+                    "surface-mixed" => surface_filters(width, height, tick, 12, true),
                     _ => blur(width, height, tick, 16.0, 12),
                 }
             }

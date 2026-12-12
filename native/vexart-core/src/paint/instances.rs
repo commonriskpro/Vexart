@@ -631,7 +631,19 @@ pub(crate) struct BackdropQuadInstance {
     pub(crate) size: [f32; 4],
 }
 
+/// A filtered surface drawn onto its target (`image_transform.wgsl`, region entry points): the
+/// 48-byte image-transform instance plus the rectangle of the atlas texture that holds the
+/// surface's image, in UV space. 16 floats.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub(crate) struct SurfaceQuadInstance {
+    pub(crate) quad: BridgeImageTransformInstance,
+    /// The image's rectangle in the atlas, as fractions of its size (x, y, width, height).
+    pub(crate) region: [f32; 4],
+}
+
 const _: () = {
     assert!(std::mem::size_of::<BlurPassInstance>() == 64);
     assert!(std::mem::size_of::<BackdropQuadInstance>() == 64);
+    assert!(std::mem::size_of::<SurfaceQuadInstance>() == 64);
 };

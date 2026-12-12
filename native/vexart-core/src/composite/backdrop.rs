@@ -58,31 +58,58 @@ pub struct BackdropStats {
     pub draws: u64,
 }
 
-/// One filtered box of a set: where its image is and where it is drawn.
-struct Member {
-    atlas: usize,
+/// One filtered image of a set: where it is in the atlases and where it is drawn.
+pub(super) struct Member {
+    pub(super) atlas: usize,
     /// Top-left texel of the image in the atlas.
-    at: [u32; 2],
-    /// The box's region in the target (cut to the target).
-    rect: PixelRect,
-    radii: [f32; 4],
+    pub(super) at: [u32; 2],
+    /// The box's region in the target (cut to the target); for a filtered surface only the size
+    /// matters (the surface is placed by the quad it is drawn with).
+    pub(super) rect: PixelRect,
+    pub(super) radii: [f32; 4],
 }
 
-/// The finished images of one `capture`.
+/// The finished images of one `capture` (or one `filter_surfaces`: see `surface_filter`).
 pub(crate) struct SetRecord {
-    atlases: Vec<Atlas>,
+    pub(super) atlases: Vec<Atlas>,
     /// One per captured box, in order; `None` for an inert box.
-    members: Vec<Option<Member>>,
+    pub(super) members: Vec<Option<Member>>,
     /// `release` was asked for while an open layer still had a pass that samples the atlases:
     /// they go back to the pool when that layer is submitted.
-    release_pending: bool,
+    pub(super) release_pending: bool,
 }
 
 /// The backdrop sets of a paint context.
 #[derive(Default)]
 pub(crate) struct BackdropRegistry {
-    sets: HashMap<u64, SetRecord>,
+    pub(super) sets: HashMap<u64, SetRecord>,
     pub(crate) stats: BackdropStats,
+    /// The batches of filtered surfaces (`surface_filter`).
+    pub(crate) surface_stats: super::surface_filter::SurfaceFilterStats,
+}
+
+impl BackdropRegistry {
+    /// Keep a finished set under a fresh handle.
+    pub(super) fn insert(&mut self, handle: u64, atlases: Vec<Atlas>, members: Vec<Option<Member>>) {
+        self.sets.insert(handle, SetRecord { atlases, members, release_pending: false });
+    }
+}
+
+/// The stages a filter applies: its blur and its colour chain (`None` for a stage it skips; both
+/// `None` is a filter that applies nothing).
+pub(super) fn stages(filter: BackdropFilter) -> (Option<BlurPlan>, Option<ColorFilterParams>) {
+    let filter = filter.resolved();
+    let blur = filter.has_blur().then(|| BlurPlan::new(filter.blur));
+    let color = filter.has_color().then_some(ColorFilterParams {
+        brightness: filter.brightness,
+        contrast: filter.contrast,
+        saturate: filter.saturate,
+        grayscale: filter.grayscale,
+        invert: filter.invert,
+        sepia: filter.sepia,
+        hue_rotate_deg: filter.hue_rotate_deg,
+    });
+    (blur, color)
 }
 
 /// Snapshot `boxes` of `target` and filter them. See the module comment.
@@ -109,17 +136,7 @@ pub(crate) fn capture(pctx: &mut PaintContext, target: u64, boxes: &[BackdropBox
         if w > max_dim || h > max_dim {
             return Err(Error::invalid("a backdrop box exceeds the maximum texture dimension"));
         }
-        let filter = b.filter.resolved();
-        let blur = filter.has_blur().then(|| BlurPlan::new(filter.blur));
-        let color = filter.has_color().then_some(ColorFilterParams {
-            brightness: filter.brightness,
-            contrast: filter.contrast,
-            saturate: filter.saturate,
-            grayscale: filter.grayscale,
-            invert: filter.invert,
-            sepia: filter.sepia,
-            hue_rotate_deg: filter.hue_rotate_deg,
-        });
+        let (blur, color) = stages(b.filter);
         if blur.is_none() && color.is_none() {
             slots.push(None);
             continue;
@@ -156,7 +173,7 @@ pub(crate) fn capture(pctx: &mut PaintContext, target: u64, boxes: &[BackdropBox
         })
         .collect();
     let handle = pctx.alloc_image_handle();
-    pctx.backdrops.sets.insert(handle, SetRecord { atlases, members, release_pending: false });
+    pctx.backdrops.insert(handle, atlases, members);
     Ok(handle)
 }
 
@@ -209,9 +226,26 @@ pub(crate) fn draw(pctx: &mut PaintContext, target: u64, set: u64, index: usize)
         radii: member.radii,
         size: [r.w as f32, r.h as f32, if masked { 1.0 } else { 0.0 }, 0.0],
     };
-    let atlas = member.atlas;
-    let offset = pctx.alloc_vertex_space(std::mem::size_of::<BackdropQuadInstance>());
-    pctx.wgpu.queue.write_buffer(&pctx.vertex_buffer, offset as u64, bytes_of(&instance));
+    record_quad(pctx, target, set, member.atlas, bytes_of(&instance), Quad::Backdrop)?;
+    pctx.backdrops.stats.draws += 1;
+    Ok(())
+}
+
+/// The pipeline a quad of a set is drawn with.
+#[derive(Clone, Copy)]
+pub(super) enum Quad {
+    /// A backdrop box (`backdrop_composite.wgsl`, `BackdropQuadInstance`).
+    Backdrop,
+    /// A filtered surface (`image_transform.wgsl` region entry points, `SurfaceQuadInstance`).
+    Surface,
+}
+
+/// Record one instance of `kind`, sampling atlas `atlas` of `set`, in the open layer of `target`:
+/// the layer's shared pass (no pass of its own), under the layer's scissor. The layer keeps the
+/// set alive until it is submitted.
+pub(super) fn record_quad(pctx: &mut PaintContext, target: u64, set: u64, atlas: usize, instance: &[u8], kind: Quad) -> Result<()> {
+    let offset = pctx.alloc_vertex_space(instance.len());
+    pctx.wgpu.queue.write_buffer(&pctx.vertex_buffer, offset as u64, instance);
 
     let PaintContext { targets, backdrops, vertex_buffer, wgpu, .. } = pctx;
     let Some(record) = backdrops.sets.get(&set) else { return Err(Error::invalid("unknown backdrop set")) };
@@ -229,12 +263,14 @@ pub(crate) fn draw(pctx: &mut PaintContext, target: u64, set: u64, index: usize)
     };
     if let Some([sx, sy, sw, sh]) = window {
         pass.set_scissor_rect(sx, sy, sw, sh);
-        pass.set_pipeline(wgpu.pipelines.backdrop_composite());
-        pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + std::mem::size_of::<BackdropQuadInstance>()) as u64));
+        pass.set_pipeline(match kind {
+            Quad::Backdrop => wgpu.pipelines.backdrop_composite(),
+            Quad::Surface => wgpu.pipelines.image_transform_region(),
+        });
+        pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance.len()) as u64));
         pass.set_bind_group(0, &record.atlases[atlas].bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
-    backdrops.stats.draws += 1;
     Ok(())
 }
 

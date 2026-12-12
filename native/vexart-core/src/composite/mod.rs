@@ -12,6 +12,7 @@ pub(crate) mod image_layer;
 pub(crate) mod ops;
 pub(crate) mod pool;
 pub(crate) mod region;
+pub(crate) mod surface_filter;
 pub(crate) mod readback;
 pub(crate) mod target;
 pub(crate) mod target_ops;
@@ -29,6 +30,7 @@ pub(crate) use image_layer::{
 };
 pub(crate) use image_layer::BridgeLayerBatchItem;
 pub use backdrop::{BackdropBox, BackdropStats};
+pub use surface_filter::{SurfaceFilter, SurfaceFilterStats};
 pub use damage::{DamagePolicy, PixelRect};
 pub use ops::{BackdropFilter, ClippedRegion, ImageQuad, LayerQuad, RoundedMask};
 

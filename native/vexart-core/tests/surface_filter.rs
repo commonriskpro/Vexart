@@ -1,0 +1,303 @@
+//! Surface filters: surfaces finished together are filtered in one batch, each looks as it does
+//! filtered alone and as it did through the per-image path (copy, filter, composite), and the
+//! passes of a batch do not depend on how many surfaces it holds.
+
+mod common;
+
+use common::*;
+use vexart_core::{BackdropFilter, Color, CommandBuffer, Context, ImageQuad, LoadMode, Radii, Rect, ShapeRect, Size, SurfaceFilter, SurfaceFilterStats, TargetId};
+
+const W: u32 = 240;
+const H: u32 = 160;
+
+/// Cells of pseudo-random colour: high frequency, so a blur and a resampling edge both show.
+fn pattern(w: u32, h: u32, seed: u32) -> CommandBuffer {
+    let mut commands = CommandBuffer::new();
+    let (cw, ch) = (5u32, 4u32);
+    for cy in 0..h.div_ceil(ch) {
+        for cx in 0..w.div_ceil(cw) {
+            let hash = (cx * 7919 + cy * 104_729 + cx * cy * 31 + seed * 977).wrapping_mul(2_654_435_761);
+            // Some cells stay transparent: the surfaces are not opaque.
+            let alpha = if hash & 0x70 == 0 { 0x00 } else { 0xff };
+            let fill = Color::from_rgba_u32(((hash >> 8) & 0xffffff) << 8 | alpha);
+            commands
+                .push_shape_rect(&ShapeRect {
+                    rect: Rect::from_pixels((cx * cw) as f64, (cy * ch) as f64, cw as f64, ch as f64, w as f64, h as f64),
+                    size: Size { w: cw as f32, h: ch as f32 },
+                    radii: Radii::Uniform(0.0),
+                    fill,
+                    stroke: Color::TRANSPARENT,
+                    stroke_width: 0.0,
+                    emulated_clip: false,
+                })
+                .expect("shape");
+        }
+    }
+    commands
+}
+
+/// A finished `w` x `h` surface holding the pattern.
+fn surface(context: &mut Context, w: u32, h: u32, seed: u32) -> TargetId {
+    let target = context.create_target(w, h).expect("surface");
+    context.begin_layer(target, LoadMode::Clear(Color::TRANSPARENT)).expect("begin");
+    context.submit(target, &pattern(w, h, seed)).expect("pattern");
+    context.end_layer(target).expect("end");
+    target
+}
+
+/// The destination parent: a flat colour with a layer open. (A layer that never draws never
+/// opens its pass, so its clear does not happen: the colour is drawn.)
+fn parent(context: &mut Context) -> TargetId {
+    let target = context.create_target(W, H).expect("parent");
+    context.begin_layer(target, LoadMode::Clear(Color::from_rgba_u32(0x203040ff))).expect("begin");
+    let mut flat = CommandBuffer::new();
+    flat.push_shape_rect(&ShapeRect {
+        rect: Rect::from_pixels(0.0, 0.0, W as f64, H as f64, W as f64, H as f64),
+        size: Size { w: W as f32, h: H as f32 },
+        radii: Radii::Uniform(0.0),
+        fill: Color::from_rgba_u32(0x203040ff),
+        stroke: Color::TRANSPARENT,
+        stroke_width: 0.0,
+        emulated_clip: false,
+    })
+    .expect("shape");
+    context.submit(target, &flat).expect("flat");
+    target
+}
+
+fn finish(context: &mut Context, target: TargetId) -> Vec<u8> {
+    context.end_layer(target).expect("end");
+    let pixels = readback(context, target, W, H);
+    context.destroy_target(target).expect("destroy");
+    pixels
+}
+
+/// The quad that puts a `w` x `h` surface at (`x`, `y`) of the parent, turned by `degrees` about
+/// its centre.
+fn quad(x: f32, y: f32, w: f32, h: f32, degrees: f32, opacity: f32) -> ImageQuad {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let ndc = |px: f32, py: f32| {
+        let (dx, dy) = (px - cx, py - cy);
+        let (rx, ry) = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+        [rx / W as f32 * 2.0 - 1.0, 1.0 - ry / H as f32 * 2.0]
+    };
+    ImageQuad { corners: [ndc(x, y), ndc(x + w, y), ndc(x, y + h), ndc(x + w, y + h)], opacity, fit: [0.0; 2], radius: 0.0 }
+}
+
+fn blur(radius: f32) -> BackdropFilter {
+    BackdropFilter { blur: radius, ..BackdropFilter::IDENTITY }
+}
+
+fn max_difference(a: &[u8], b: &[u8]) -> u8 {
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+fn since(before: SurfaceFilterStats, context: &Context) -> SurfaceFilterStats {
+    let now = context.surface_filter_stats();
+    SurfaceFilterStats {
+        calls: now.calls - before.calls,
+        batches: now.batches - before.batches,
+        surfaces: now.surfaces - before.surfaces,
+        passes: now.passes - before.passes,
+        draws: now.draws - before.draws,
+    }
+}
+
+/// What each test draws: size, filter, where, how it is turned and faded.
+struct Item {
+    size: (u32, u32),
+    filter: BackdropFilter,
+    at: (f32, f32),
+    degrees: f32,
+    opacity: f32,
+}
+
+/// Every kind of work, overlapping each other, one turned, one faded.
+fn items() -> Vec<Item> {
+    let it = |size: (u32, u32), filter, at: (f32, f32), degrees, opacity| Item { size, filter, at, degrees, opacity };
+    vec![
+        it((64, 48), blur(6.0), (6.0, 6.0), 0.0, 1.0),
+        it((80, 60), blur(16.0), (50.0, 20.0), 0.0, 0.7),
+        it((50, 70), BackdropFilter { brightness: 140.0, ..BackdropFilter::IDENTITY }, (150.0, 8.0), 0.0, 1.0),
+        it((70, 50), BackdropFilter { blur: 10.0, saturate: 30.0, ..BackdropFilter::IDENTITY }, (20.0, 90.0), 15.0, 1.0),
+        it((64, 64), BackdropFilter { grayscale: 100.0, invert: 20.0, ..BackdropFilter::IDENTITY }, (100.0, 85.0), 0.0, 1.0),
+        it((37, 29), blur(32.0), (180.0, 100.0), 0.0, 1.0),
+    ]
+}
+
+/// The pixels of `items` drawn with the batch path, filtering `per_call` surfaces per call.
+fn render_batched(context: &mut Context, items: &[Item], per_call: usize) -> Vec<u8> {
+    let surfaces: Vec<TargetId> = items.iter().enumerate().map(|(i, item)| surface(context, item.size.0, item.size.1, i as u32)).collect();
+    let parent = parent(context);
+    for (chunk, kids) in items.chunks(per_call).zip(surfaces.chunks(per_call)) {
+        let jobs: Vec<SurfaceFilter> = chunk.iter().zip(kids).map(|(item, &target)| SurfaceFilter { target, filter: item.filter }).collect();
+        let set = context.filter_surfaces(&jobs).expect("filter");
+        // The snapshot copied the surfaces whole: they are no longer needed.
+        for &kid in kids {
+            context.destroy_target(kid).expect("destroy surface");
+        }
+        for (index, item) in chunk.iter().enumerate() {
+            let q = quad(item.at.0, item.at.1, item.size.0 as f32, item.size.1 as f32, item.degrees, item.opacity);
+            context.draw_filtered_surface(parent, set, index, &q).expect("draw");
+        }
+        context.release_backdrops(set).expect("release");
+    }
+    finish(context, parent)
+}
+
+/// The same through the per-image path: copy the surface, filter the copy, composite it.
+fn render_per_image(context: &mut Context, items: &[Item]) -> Vec<u8> {
+    let parent = parent(context);
+    for (i, item) in items.iter().enumerate() {
+        let target = surface(context, item.size.0, item.size.1, i as u32);
+        let copy = context.copy_region_to_image(target, 0, 0, item.size.0, item.size.1).expect("copy");
+        let filtered = context.filter_backdrop(copy, item.filter).expect("filter");
+        context.remove_image(copy).expect("remove");
+        let q = quad(item.at.0, item.at.1, item.size.0 as f32, item.size.1 as f32, item.degrees, item.opacity);
+        context.render_image_transform_layer(parent, filtered, &q, Color::TRANSPARENT).expect("composite");
+        context.destroy_target(target).expect("destroy");
+        context.remove_image(filtered).expect("remove");
+    }
+    finish(context, parent)
+}
+
+#[test]
+fn surfaces_filtered_together_look_like_surfaces_filtered_alone_and_one_by_one() {
+    let Some(mut context) = gpu() else { return };
+    let items = items();
+
+    let before = context.surface_filter_stats();
+    let together = render_batched(&mut context, &items, items.len());
+    let batch = since(before, &context);
+    // One batch: snapshot, horizontal blur, vertical blur, colour pass.
+    assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes, batch.draws), (1, 1, 6, 4, 6), "{batch:?}");
+
+    let before = context.surface_filter_stats();
+    let alone = render_batched(&mut context, &items, 1);
+    let apart = since(before, &context);
+    assert_eq!((apart.calls, apart.surfaces, apart.draws), (6, 6, 6), "{apart:?}");
+    assert!(apart.passes > batch.passes);
+
+    let one_by_one = render_per_image(&mut context, &items);
+
+    // The picture is not the unfiltered one (the comparison is not vacuous) ...
+    let untouched = {
+        let parent = parent(&mut context);
+        finish(&mut context, parent)
+    };
+    assert!(max_difference(&together, &untouched) > 40);
+    // ... and batching changes nothing.
+    assert!(max_difference(&together, &alone) <= 1, "batched and alone differ by {}", max_difference(&together, &alone));
+    assert!(max_difference(&together, &one_by_one) <= 2, "batched and the per-image path differ by {}", max_difference(&together, &one_by_one));
+}
+
+#[test]
+fn the_passes_of_a_batch_do_not_depend_on_the_number_of_surfaces() {
+    let Some(mut context) = gpu() else { return };
+    for count in [1usize, 2, 12, 24] {
+        let kids: Vec<TargetId> = (0..count).map(|i| surface(&mut context, 24, 20, i as u32)).collect();
+        let before = context.surface_filter_stats();
+        let jobs: Vec<SurfaceFilter> = kids.iter().map(|&target| SurfaceFilter { target, filter: blur(7.0) }).collect();
+        let set = context.filter_surfaces(&jobs).expect("filter");
+        let batch = since(before, &context);
+        assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes), (1, 1, count as u64, 3), "{count} surfaces: {batch:?}");
+        context.release_backdrops(set).expect("release");
+        for kid in kids {
+            context.destroy_target(kid).expect("destroy");
+        }
+    }
+}
+
+#[test]
+fn a_filtered_surface_inside_a_filtered_surface_filters_inside_out() {
+    let Some(mut context) = gpu() else { return };
+    let (iw, ih, ow, oh) = (50u32, 40u32, 110u32, 90u32);
+    let inner_filter = BackdropFilter { grayscale: 100.0, ..BackdropFilter::IDENTITY };
+
+    // Batch path: the inner surface is filtered, drawn into the outer one, which is finished
+    // and filtered in turn.
+    let inner = surface(&mut context, iw, ih, 5);
+    let outer = context.create_target(ow, oh).expect("outer");
+    context.begin_layer(outer, LoadMode::Clear(Color::from_rgba_u32(0x884422ff))).expect("begin");
+    let set = context.filter_surfaces(&[SurfaceFilter { target: inner, filter: inner_filter }]).expect("inner");
+    context.destroy_target(inner).expect("destroy");
+    let into_outer = ImageQuad {
+        corners: [[-0.5, 0.5], [0.4, 0.5], [-0.5, -0.4], [0.4, -0.4]],
+        opacity: 1.0,
+        fit: [0.0; 2],
+        radius: 0.0,
+    };
+    context.draw_filtered_surface(outer, set, 0, &into_outer).expect("draw inner");
+    context.release_backdrops(set).expect("release");
+    context.end_layer(outer).expect("end");
+    let set = context.filter_surfaces(&[SurfaceFilter { target: outer, filter: blur(5.0) }]).expect("outer");
+    context.destroy_target(outer).expect("destroy");
+    let parent_a = parent(&mut context);
+    context.draw_filtered_surface(parent_a, set, 0, &quad(40.0, 30.0, ow as f32, oh as f32, 0.0, 1.0)).expect("draw outer");
+    context.release_backdrops(set).expect("release");
+    let nested = finish(&mut context, parent_a);
+
+    // Per-image path.
+    let inner = surface(&mut context, iw, ih, 5);
+    let outer = context.create_target(ow, oh).expect("outer");
+    context.begin_layer(outer, LoadMode::Clear(Color::from_rgba_u32(0x884422ff))).expect("begin");
+    let copy = context.copy_region_to_image(inner, 0, 0, iw, ih).expect("copy");
+    let gray = context.filter_backdrop(copy, inner_filter).expect("filter");
+    context.render_image_transform_layer(outer, gray, &into_outer, Color::TRANSPARENT).expect("composite");
+    context.end_layer(outer).expect("end");
+    let copy2 = context.copy_region_to_image(outer, 0, 0, ow, oh).expect("copy");
+    let blurred = context.filter_backdrop(copy2, blur(5.0)).expect("filter");
+    let parent_b = parent(&mut context);
+    context.render_image_transform_layer(parent_b, blurred, &quad(40.0, 30.0, ow as f32, oh as f32, 0.0, 1.0), Color::TRANSPARENT).expect("composite");
+    let reference = finish(&mut context, parent_b);
+
+    assert!(max_difference(&nested, &reference) <= 2, "nested batches differ from the per-image path by {}", max_difference(&nested, &reference));
+}
+
+#[test]
+fn a_surface_filter_that_cannot_run_is_an_error_and_changes_nothing() {
+    let Some(mut context) = gpu() else { return };
+    let kid = surface(&mut context, 20, 20, 1);
+    let before = context.surface_filter_stats();
+    assert!(context.filter_surfaces(&[]).is_err(), "nothing to filter");
+    assert!(context.filter_surfaces(&[SurfaceFilter { target: kid, filter: BackdropFilter::IDENTITY }]).is_err(), "a filter that applies nothing");
+    assert!(BackdropFilter::IDENTITY.is_identity() && !blur(1.0).is_identity());
+    assert!(BackdropFilter { blur: f32::NAN, ..BackdropFilter::IDENTITY }.is_identity(), "an absent field is the identity");
+    let open = context.create_target(20, 20).expect("target");
+    context.begin_layer(open, LoadMode::Clear(Color::TRANSPARENT)).expect("begin");
+    assert!(context.filter_surfaces(&[SurfaceFilter { target: kid, filter: blur(3.0) }, SurfaceFilter { target: open, filter: blur(3.0) }]).is_err(), "a surface whose layer is open");
+    assert_eq!(context.surface_filter_stats(), before, "nothing ran");
+    context.end_layer(open).expect("end");
+
+    let set = context.filter_surfaces(&[SurfaceFilter { target: kid, filter: blur(3.0) }]).expect("filter");
+    let rested = parent(&mut context);
+    assert!(context.draw_filtered_surface(rested, set, 1, &quad(0.0, 0.0, 20.0, 20.0, 0.0, 1.0)).is_err(), "no such surface");
+    context.end_layer(rested).expect("end");
+    assert!(context.draw_filtered_surface(rested, set, 0, &quad(0.0, 0.0, 20.0, 20.0, 0.0, 1.0)).is_err(), "no open layer");
+    context.release_backdrops(set).expect("release");
+    let target = parent(&mut context);
+    assert!(context.draw_filtered_surface(target, set, 0, &quad(0.0, 0.0, 20.0, 20.0, 0.0, 1.0)).is_err(), "a released set");
+    context.end_layer(target).expect("end");
+}
+
+#[test]
+fn a_set_released_while_its_layer_is_open_keeps_its_textures_until_the_layer_ends() {
+    let Some(mut context) = gpu() else { return };
+    let items = [Item { size: (64, 48), filter: blur(10.0), at: (20.0, 20.0), degrees: 0.0, opacity: 1.0 }];
+    let reference = render_batched(&mut context, &items, 1);
+
+    // Work that takes textures of the surface's size from the pool before the layer is submitted:
+    // were the atlas already back in the pool it would be overwritten.
+    let kid = surface(&mut context, 64, 48, 0);
+    let parent = parent(&mut context);
+    let set = context.filter_surfaces(&[SurfaceFilter { target: kid, filter: blur(10.0) }]).expect("filter");
+    context.destroy_target(kid).expect("destroy");
+    context.draw_filtered_surface(parent, set, 0, &quad(20.0, 20.0, 64.0, 48.0, 0.0, 1.0)).expect("draw");
+    context.release_backdrops(set).expect("release");
+    let other = surface(&mut context, 64, 48, 9);
+    let busy = context.filter_surfaces(&[SurfaceFilter { target: other, filter: blur(3.0) }]).expect("another");
+    context.release_backdrops(busy).expect("release");
+    context.destroy_target(other).expect("destroy");
+    assert_eq!(finish(&mut context, parent), reference);
+}

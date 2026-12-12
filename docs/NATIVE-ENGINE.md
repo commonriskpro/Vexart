@@ -222,8 +222,39 @@ with the composited quad counted as painted. `vexart-rs/tests/backdrop_groups.rs
 what it allows, and compares pixels (equal, equal, different). `BackdropStats` (captures, snapshots,
 passes, draws; `Context::backdrop_stats`) exposes the counters.
 
-The old per-image entry points (`copy_region_to_image`, `filter_backdrop`, `mask_rounded_rect`) remain for
-surface filters and other callers; `filter_backdrop` is the same batch machinery with one image.
+The per-image entry points (`copy_region_to_image`, `filter_backdrop`, `mask_rounded_rect`) remain for other
+callers (a rounded clip surface is still masked through them); `filter_backdrop` is the same batch machinery
+with one image.
+
+**Surface filters** (`composite/surface_filter.rs`). A filter on an element's own pixels (`Style::filter`) runs
+on the element's offscreen surface. It used to cost, per surface, a copy to an image, two blur passes (plus a
+colour pass), a pass of its own to composite the image into the parent and the parent's pass starting again:
+about five passes each (measured: 4 surfaces 23 passes per frame, 12 surfaces 63). Surfaces finished together are
+now filtered together, with the machinery above:
+
+1. `Context::filter_surfaces(&[SurfaceFilter { target, filter }])` snapshots every finished target whole into
+   one atlas (`filter_batch::Source::Targets`: the same pass, one draw per target, each from its own texture) and
+   runs the batched blur and colour passes. A blur-only batch is three passes however many surfaces it has. The
+   result is a set of the backdrop registry (same atlases, same `release_backdrops`, same retention by the
+   layers that drew it); the targets may be destroyed as soon as the call returns.
+2. `Context::draw_filtered_surface(target, set, index, &ImageQuad)` draws one surface as a quad of any shape
+   (corners, opacity, rounding: a transformed surface is a rotated quad) in the parent's open pass, with
+   `image_transform.wgsl`'s region entry points (`vs_region` / `fs_region`, 64-byte `SurfaceQuadInstance`: the
+   48-byte image-transform instance plus the surface's rectangle of the atlas; the sample is kept half a texel
+   inside it, which is what a clamp-to-edge sampler does for an image of its own). No pass of its own.
+3. `Context::surface_filter_stats` (`SurfaceFilterStats`: calls, batches, surfaces, passes, draws).
+
+Unlike a backdrop, a surface does not depend on what its parent drew, so no overlap analysis is needed: the
+frontend (`vexart-rs/src/surfaces.rs`, `app.rs`) draws the filtered children of a parent (a group) onto their
+targets when the first of them is reached, filters them together, and composites each one where its `Pop`
+stands, so paint order is exactly what it was. A surface that holds filtered surfaces is itself a member of its
+parent's group and is drawn after its own children's group was filtered (inside out). A group covers at most a
+quarter of the target's pixels: a group is a serial stretch of GPU work (the chain needs all its surfaces and
+the parent needs the chain), and one group for everything exposed it (measured, 1080p blur 16: four tall panels
+30% slower than before, twelve small ones 15% faster; groups of a quarter: the four as before, the twelve 31%
+faster). Measured with the `surface-blur-12` scene of the `dashboard` example (1080p, blur 16): 63 passes per frame to 25 (what is left is one pass per surface for its own content and three per group), frame p50 8.2 to 5.6 ms, CPU per frame 8.2 to 4.0 ms, memory footprint 217 to 131 MB; four tall surfaces and the existing `blur-regions`, `shadows` and `dashboard` scenes are unchanged within noise. `vexart-rs/src/app.rs` (tests) compare batched,
+one-by-one and the old per-surface path pixel for pixel (at most 2 levels apart); `tests/surface_filter.rs` of
+the engine does the same through the public API.
 
 ---
 

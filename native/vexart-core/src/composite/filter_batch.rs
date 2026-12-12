@@ -6,8 +6,8 @@
 // them: one draw call per stage, one instance per image, every instance reading its own region
 // of the source and writing its own region of the destination. The passes of a batch are
 //
-//   snapshot  (only when the source is a target) the images' regions of the target, premultiplied
-//             to straight alpha, into the atlas `S`;
+//   snapshot  (only when the source is a target, or several) the images' regions of the target(s),
+//             premultiplied to straight alpha, into the atlas `S`;
 //   blur H    `S` (or the source image) into the intermediate atlas `I`;
 //   blur V    `I` into the result atlas `R`;
 //   colour    `R` (or `S`, for an image that is not blurred) into the result atlas `Y`.
@@ -55,6 +55,21 @@ pub(crate) enum Source {
     /// A target: the jobs' regions are copied to straight alpha first (the snapshot pass), so
     /// the filters see the target as it is now, whatever is drawn into it afterwards.
     Target { bind_group: wgpu::BindGroup, size: (u32, u32) },
+    /// One target per job, each filtered whole (`source` of job `i` is all of `sources[i]`, which
+    /// is `(bind group, size)`): the snapshot pass draws every job from its own target, still in
+    /// one pass. This is how finished offscreen surfaces are filtered together.
+    Targets { sources: Vec<(wgpu::BindGroup, (u32, u32))> },
+}
+
+impl Source {
+    /// The size of the target job `job` is copied from (`None` for an image, which is not copied).
+    fn snapshot_size(&self, job: usize) -> Option<(u32, u32)> {
+        match self {
+            Source::Image { .. } => None,
+            Source::Target { size, .. } => Some(*size),
+            Source::Targets { sources } => sources.get(job).map(|s| s.1),
+        }
+    }
 }
 
 /// A texture of finished images.
@@ -213,7 +228,7 @@ pub(crate) fn release_atlas(pctx: &mut PaintContext, atlas: Atlas) {
 pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) -> Result<Filtered> {
     debug_assert!(!jobs.is_empty() && jobs.iter().all(|j| j.blur.is_some() || j.color.is_some()));
     let layout = Layout::new(jobs);
-    let snapshot = matches!(source, Source::Target { .. });
+    let snapshot = matches!(source, Source::Target { .. } | Source::Targets { .. });
     if let Source::Image { .. } = source {
         // The colour pass finds a job's source texel at the place it writes, and the image is
         // read where it is: so the one job is the whole image placed at the origin.
@@ -229,10 +244,11 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
     // earlier writes in the old buffer, which this encoder no longer reads.
     let mut bytes: Vec<u8> = Vec::new();
     let mut snapshot_at = 0;
-    if let Source::Target { size, .. } = source {
+    if snapshot {
         snapshot_at = bytes.len();
         for (i, job) in jobs.iter().enumerate() {
             let [sx, sy, w, h] = job.source;
+            let size = source.snapshot_size(i).ok_or_else(|| Error::invalid("a snapshot job has no source target"))?;
             let at = layout.at[i];
             let up = ndc(at, job.size(), layout.atlas);
             append(
@@ -316,20 +332,33 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
 
     let mut encoder = pctx.wgpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vexart-filter-batch-encoder") });
     let mut passes = 0u32;
-    let source_bind_group = match (source, &snapshot_atlas) {
-        (Source::Image { bind_group }, _) => bind_group,
-        (Source::Target { .. }, Some(s)) => &s.bind_group,
-        // Not reachable (a target source always has its snapshot atlas); reading the target as it
-        // is would be the meaning of the case anyway.
-        (Source::Target { bind_group, .. }, None) => bind_group,
+    // What the first blur (or colour) stage reads: the snapshot when there is one, else the image.
+    let source_bind_group = match (&snapshot_atlas, source) {
+        (Some(s), _) => &s.bind_group,
+        (None, Source::Image { bind_group }) => bind_group,
+        // Not reachable: a source made of targets always has its snapshot atlas.
+        (None, _) => return Err(Error::invalid("a snapshot batch has no snapshot atlas")),
     };
 
-    if let (Source::Target { bind_group, .. }, Some(s)) = (source, &snapshot_atlas) {
+    if let Some(s) = &snapshot_atlas {
+        let stride = std::mem::size_of::<ImageCopyInstance>();
         let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-snapshot-pass", &s.view);
         pass.set_pipeline(pctx.wgpu.pipelines.image_unpremultiply());
-        pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(snapshot_at, jobs.len(), std::mem::size_of::<ImageCopyInstance>())));
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..6, 0..jobs.len() as u32);
+        pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(snapshot_at, jobs.len(), stride)));
+        match source {
+            Source::Target { bind_group, .. } => {
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(0..6, 0..jobs.len() as u32);
+            }
+            // Same pass, one draw per target.
+            Source::Targets { sources } => {
+                for (i, (bind_group, _)) in sources.iter().enumerate() {
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw(0..6, i as u32..i as u32 + 1);
+                }
+            }
+            Source::Image { .. } => {}
+        }
         passes += 1;
     }
     if let (Some(mid), Some(out)) = (&mid_atlas, &blur_atlas) {
