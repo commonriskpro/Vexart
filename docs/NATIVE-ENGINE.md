@@ -169,8 +169,8 @@ at 8 or fewer.
 
 | radius | pass 1 | pass 2 |
 |---|---|---|
-| <= 8 | horizontal, one texel load per tap (colour is weighted by alpha, so it is premultiplied per texel), full size, premultiplied output | vertical over that image, two taps per bilinear fetch, straight alpha |
-| > 8 | horizontal and downsample: each tap is the box average of `factor` x `factor` source texels, output `ceil(w / factor)` x `ceil(h / factor) + 2` (a border row above and below holds the repeated edge rows) | the same vertical pass, drawn at full size: the bilinear fetch is the upsample |
+| <= 8 | horizontal, one texel load per tap over a straight-alpha image (colour is weighted by alpha, so it is premultiplied per texel), or one bilinear fetch per tap over a rendered target (already premultiplied), full size, premultiplied output | vertical over that image, two taps per bilinear fetch, straight alpha |
+| > 8 | horizontal and downsample: each tap is the box average of `factor` x `factor` source texels (over a straight-alpha image, one load per texel; over a rendered target, `ceil(factor / 2)` squared bilinear fetches, each between two texels: one fetch for factor 2), output `ceil(w / factor)` x `ceil(h / factor) + 2` (a border row above and below holds the repeated edge rows) | the same vertical pass, drawn at full size: the bilinear fetch is the upsample |
 
 The weights and offsets (and the merging of tap pairs into one bilinear fetch,
 `(p a + q b) / (a + b)`) are computed in the vertex stage (6 invocations per pass), not per pixel,
@@ -180,6 +180,18 @@ full-resolution kernel is checked by `vexart-rs/tests/blur_accuracy.rs` (`--feat
 <= 1.6 levels for whole-texel radii up to 8 px, <= 8 levels max / 0.6 mean for the reduced ones on an
 adversarial pattern (a hard truncation at 2 sigma rings; the engine is about as far from the 4-sigma
 Gaussian as that truncated kernel is).
+
+**Where the time of a blur goes.** On the Apple GPU (1080p, blur 16, twelve 384 x 288 panels or four 216 x 864 ones)
+the horizontal pass was about 3 ms of a 7.5 ms frame, the vertical pass under 1 ms, and the snapshot copy and the
+per-pass overhead close to nothing (measured by skipping each draw). The horizontal pass is bound by texture loads:
+at factor 2 every output texel took 17 taps of 4 loads each, 68 loads, because the source was straight alpha and a
+box of texels cannot be averaged by the sampler without premultiplying each one. A rendered target already holds
+premultiplied colour, so the batched horizontal pass now reads it as it is, with bilinear fetches (a fetch on the
+boundary between two texels is their exact average): one fetch per box at factor 2, `ceil(factor / 2)` squared in
+general, one per tap at full resolution. That removed the snapshot copy of blurred jobs as well. Frame p50, same
+scenes (`--emit full`): four tall panels 7.4 to 4.2 ms, twelve 7.7 to 5.2 ms, `blur-regions` (backdrop) 7.5 to
+4.1 ms. Straight-alpha images (`filter_backdrop` on an image) keep the load-per-texel path (modes 0 and 1 of
+`backdrop_blur_core.wgsl`; the premultiplied ones are 3 and 4).
 
 **Intermediates** (the blur's temporary, the filter's output) come from the texture pool and go
 back to it once the submission that reads them is recorded; the horizontal pass of a reduced blur
@@ -191,13 +203,15 @@ used to cost about six passes (end the layer, copy, two blur passes, mask, compo
 whole target: 12 blurred panels were ~75 passes and ~250 MB. Boxes that see the same pixels now share
 everything:
 
-1. `Context::capture_backdrops(target, &[BackdropBox])` submits the target's open layer (so the snapshot
-   holds everything drawn so far), copies every box's region to straight alpha into one atlas (the snapshot,
-   one pass), filters all the boxes in the same passes (`FilterJob`s: one instanced draw per stage, each
+1. `Context::capture_backdrops(target, &[BackdropBox])` submits the target's open layer (so the filters
+   see everything drawn so far), filters all the boxes in the same passes (`FilterJob`s: one instanced draw per stage, each
    instance reads its own region of the source and writes its own region of the destination, edge texels
    repeating inside the region so neighbours never mix) and reopens the layer (`LoadMode::Load`, same
-   scissor). Stages no box needs are not recorded: a blur-only set is three passes however many boxes it has
-   (snapshot, horizontal, vertical), a set with a colour filter four. Atlases are packed in rows
+   scissor). Stages no box needs are not recorded: a blur-only set is two passes however many boxes it has
+   (horizontal, vertical). The horizontal pass reads the target as it is (it holds premultiplied colour,
+   which bilinear fetches average correctly: this is most of what the pass used to cost, see below); only a box
+   with a colour filter and no blur is copied to straight alpha first (the snapshot pass, which the colour pass
+   reads), and a colour filter is one more pass. Atlases are packed in rows
    (`shelf_pack`), split in more than one set of textures only when they exceed the device's texture limit.
 2. `Context::draw_backdrop(target, set, index)` draws one box as a quad in the layer's open pass
    (`backdrop_composite.wgsl`: texel-for-texel copy, corners rounded by the SDF of `image_mask.wgsl`, the blend
@@ -232,9 +246,9 @@ colour pass), a pass of its own to composite the image into the parent and the p
 about five passes each (measured: 4 surfaces 23 passes per frame, 12 surfaces 63). Surfaces finished together are
 now filtered together, with the machinery above:
 
-1. `Context::filter_surfaces(&[SurfaceFilter { target, filter }])` snapshots every finished target whole into
-   one atlas (`filter_batch::Source::Targets`: the same pass, one draw per target, each from its own texture) and
-   runs the batched blur and colour passes. A blur-only batch is three passes however many surfaces it has. The
+1. `Context::filter_surfaces(&[SurfaceFilter { target, filter }])` filters every finished target whole
+   (`filter_batch::Source::Targets`: the horizontal pass has one draw per target, each from its own texture) with
+   the batched blur and colour passes. A blur-only batch is two passes however many surfaces it has. The
    result is a set of the backdrop registry (same atlases, same `release_backdrops`, same retention by the
    layers that drew it); the targets may be destroyed as soon as the call returns.
 2. `Context::draw_filtered_surface(target, set, index, &ImageQuad)` draws one surface as a quad of any shape
@@ -250,9 +264,14 @@ targets when the first of them is reached, filters them together, and composites
 stands, so paint order is exactly what it was. A surface that holds filtered surfaces is itself a member of its
 parent's group and is drawn after its own children's group was filtered (inside out). A group covers at most a
 quarter of the target's pixels: a group is a serial stretch of GPU work (the chain needs all its surfaces and
-the parent needs the chain), and one group for everything exposed it (measured, 1080p blur 16: four tall panels
-30% slower than before, twelve small ones 15% faster; groups of a quarter: the four as before, the twelve 31%
-faster). Measured with the `surface-blur-12` scene of the `dashboard` example (1080p, blur 16): 63 passes per frame to 25 (what is left is one pass per surface for its own content and three per group), frame p50 8.2 to 5.6 ms, CPU per frame 8.2 to 4.0 ms, memory footprint 217 to 131 MB; four tall surfaces and the existing `blur-regions`, `shadows` and `dashboard` scenes are unchanged within noise. `vexart-rs/src/app.rs` (tests) compare batched,
+the parent needs the chain), so one group for everything keeps the GPU from overlapping the chain with the
+drawing of later surfaces. Measured again after the kernel change below (1080p, blur 16, `--emit full`): one
+group for everything is 3% slower than groups of a quarter for four tall panels and 7% for twelve small ones,
+but uses 14% less CPU and 13% less memory footprint for the four; not grouping at all (every surface its own
+group) costs 40% more CPU and 37% more footprint for the twelve with no gain in frame time. The cap is
+therefore a latency-for-CPU trade, not a necessity: no atlas area is wasted either way (equal panels tile
+exactly) and the passes over the atlas are not the cost (see below). An earlier note here said one group was 30%
+slower for four tall panels; that does not reproduce. Measured with the `surface-blur-12` scene of the `dashboard` example (1080p, blur 16): 63 passes per frame to 25 (what is left is one pass per surface for its own content and two per group), frame p50 8.2 to 5.6 ms (and to 5.2 ms with the premultiplied horizontal pass below), CPU per frame 8.2 to 4.0 ms, memory footprint 217 to 131 MB; four tall surfaces and the existing `blur-regions`, `shadows` and `dashboard` scenes are unchanged within noise. `vexart-rs/src/app.rs` (tests) compare batched,
 one-by-one and the old per-surface path pixel for pixel (at most 2 levels apart); `tests/surface_filter.rs` of
 the engine does the same through the public API.
 
@@ -273,6 +292,7 @@ Vexart outputs graphics through four specialized transport channels:
 Highest throughput transport on Linux/macOS:
 - **Ring Buffer (`SHM_RING_SLOTS = 3`)**: Pre-allocates a fixed pool of 3 reusable POSIX SHM slots.
 - **Naming Pattern**: Formats names as `/vx-{pid:x}-s{slot:x}-g{gen:x}` to stay well below the POSIX 31-character limit and guarantee monotonic generational isolation across frames.
+- **Identical-frame skip, one pass over the pixels**: a whole frame whose digest (xxh3 of its 128 KiB bands plus placement) equals the terminal's current image emits nothing. For an uncompressed ring frame the bands are hashed while they are copied into the slot (`BandZlib::copy_hashed`, caller plus one helper); if the digest says the frame is unchanged the slot is released unsent (`ring_fail_closed`), so no slot or segment stays claimed. Measured on 1080p (M1): this saves about 0.1 ms of frame p50 and 0.3-0.4 ms of user CPU per changed full frame over a separate parallel scan. After a frame that was itself an identical repeat the next one is hashed first and skipped before any slot is created (`FrameCache::repeated_last`), so a streak of identical frames pays only the scan; a full ring (`ShmRingFull`) also falls back to hash-first, since an identical frame needs no slot. Compressed payloads need the band hashes before they are built and always scan first.
 - Control code: `\x1b_Ga=T,f=32,s={w},v={h},t=s;{base64_shm_name}\x1b\\`.
 - The terminal reads pixels directly from RAM via kernel zero-copy.
 - **Panic Cleanup**: Registers a global emergency unwinding hook that invokes `cleanup_all()` on the ring buffer to unlink all active shared memory segments upon unexpected crashes.
@@ -308,6 +328,17 @@ target between frames, recomposes only the damaged rectangles (scissored, after 
 reads back only that region and sends it as Kitty animation-frame edits (`a=f,r=1,x,y,s,v,X=1,q=1`) of the
 root frame of the already-displayed image. The terminal-side image after every frame must equal what a full
 frame would have shown, byte for byte.
+
+**Region readback buffers.** A region readback is synchronous (submit, wait, consume, unmap), so the paint
+context owns one set of buffers for all of them (`RegionalReadbackPool`): a uniform buffer and the storage buffer the
+unpremultiply compute pass writes, plus a `MAP_READ` staging buffer only on the `Staged` readback path. On the
+`Mappable` path (the adapter has `MAPPABLE_PRIMARY_BUFFERS`, as the full-frame readback also uses) the storage buffer is
+mapped itself: no staging buffer, no GPU copy. The pool starts at 1 MB, grows geometrically only when a region needs
+more, and never past the size of the target being read (a region is at most the whole target). It is released when a
+target is destroyed and no live target is as large as the pool (so a resize gives the old size back), by `Context::trim`
+and with the paint context; the next region readback builds it again. Measured on 1080p (Metal, `Mappable`, `examples/dashboard`): 2 to 9 MB less
+footprint than the former three-buffer pool on the partial scenes, frame time and CPU unchanged within noise (the CPU of a light frame is dominated by the one copy of the mapped
+pixels into the SHM segment).
 
 **Design choice: edit in place, not ping-pong.** The spec's `a=f` with `r=1` edits the root frame in place, and
 Ghostty applies it as a rectangle copy into the stored image. A ping-pong scheme (two frames, edit the hidden
