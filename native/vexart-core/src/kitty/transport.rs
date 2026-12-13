@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::time::Instant;
 
-use super::band_zlib::BandZlib;
+use super::band_zlib::{BandHashes, BandZlib};
 use super::shm::{lock_shm, new_shared, SharedShm};
 use super::writer::{stdout_sink, Sink};
 use crate::error::{Error, Result};
@@ -189,6 +189,23 @@ impl ShmLease {
         } else {
             state.prepare_ring_with(bytes.len(), fill).map(|(slot, name)| (Self::Ring(slot), name))
         }
+    }
+
+    /// `prepare` for a ring slot that also hashes the bands of `bytes` while copying them.
+    fn prepare_hashed(
+        shm: &SharedShm,
+        zlib: &mut BandZlib,
+        bytes: &[u8],
+        width: u32,
+    ) -> Result<(Self, std::ffi::CString, BandHashes)> {
+        let mut state = lock_shm(shm);
+        let mut hashes = None;
+        let (slot, name) = state.prepare_ring_with(bytes.len(), |dst| hashes = Some(zlib.copy_hashed(dst, bytes, width)))?;
+        let Some(hashes) = hashes else {
+            state.ring_fail_closed(slot);
+            return Err(Error::transport("SHM fill did not run"));
+        };
+        Ok((Self::Ring(slot), name, hashes))
     }
 
     fn publish(self, shm: &SharedShm, owner: Option<&mut u64>) {
@@ -495,11 +512,45 @@ impl Transport {
         // recorded for this image id, so an identical payload needs no ring slot,
         // copy or escape. Owned transfers must hand a handle to the caller, so
         // they never skip and drop the digest the new image makes stale.
+        let compression = shm_compression_enabled();
+        let t_shm = Instant::now();
+        // A frame that is probably new is hashed while it is copied into its ring slot (one
+        // pass over the pixels); the slot is released again if the digest says the terminal
+        // already shows it. After a frame that was identical the next one probably is too, and
+        // then hashing first spares the slot and the copy: that is the only case the old order
+        // wins. Compressed payloads need the band hashes before they can be built.
+        let mut fused = None;
         let digest = if owner.is_none() {
-            let digest = payload_hash_banded(&self.zlib.scan(rgba, width), width, height, col, row, z);
-            if self.frames.payload_unchanged(image_id, digest) {
-                return (Ok(()), ShmTransferStats::default());
+            let mut digest = None;
+            if !compression && !self.frames.repeated_last(image_id) {
+                let shm = self.shm().clone();
+                match ShmLease::prepare_hashed(&shm, &mut self.zlib, rgba, width) {
+                    Ok((lease, name, hashes)) => {
+                        let hashed = payload_hash_banded(&hashes, width, height, col, row, z);
+                        if self.frames.payload_unchanged(image_id, hashed) {
+                            lease.cancel(&shm);
+                            self.frames.note_repeat(image_id);
+                            return (Ok(()), ShmTransferStats::default());
+                        }
+                        fused = Some((lease, name));
+                        digest = Some(hashed);
+                    }
+                    // No slot is free, but an identical frame needs none: decide by hash.
+                    Err(Error::ShmRingFull) => {}
+                    Err(error) => return (Err(error), ShmTransferStats::default()),
+                }
             }
+            let digest = match digest {
+                Some(digest) => digest,
+                None => {
+                    let hashed = payload_hash_banded(&self.zlib.scan(rgba, width), width, height, col, row, z);
+                    if self.frames.payload_unchanged(image_id, hashed) {
+                        self.frames.note_repeat(image_id);
+                        return (Ok(()), ShmTransferStats::default());
+                    }
+                    hashed
+                }
+            };
             Some(digest)
         } else {
             self.frames.forget_payload(image_id);
@@ -512,7 +563,6 @@ impl Transport {
         let existing_frame = self.frames.image_frame(image_id);
         let animation_frame = existing_frame
             .filter(|_| self.full_frames_may_animate() && !self.frames.needs_full_transmit(image_id, width, height));
-        let compression = shm_compression_enabled();
         let t_compress = Instant::now();
         let encoded = PixelPayload::encode(rgba, compression);
         stats.compress_us = if compression {
@@ -524,11 +574,13 @@ impl Transport {
         let payload = encoded.bytes();
         stats.payload_bytes = payload.len() as u64;
         let compression_param = encoded.parameter();
-        let t_shm = Instant::now();
         let shm = self.shm().clone();
-        let (lease, shm_name) = match ShmLease::prepare(&shm, &mut self.zlib, payload, owner.is_some()) {
-            Ok(res) => res,
-            Err(error) => return (Err(error), stats),
+        let (lease, shm_name) = match fused {
+            Some(prepared) => prepared,
+            None => match ShmLease::prepare(&shm, &mut self.zlib, payload, owner.is_some()) {
+                Ok(res) => res,
+                Err(error) => return (Err(error), stats),
+            },
         };
         stats.shm_prepare_us = t_shm.elapsed().as_micros() as u64;
         let name_b64 = B64.encode(shm_name.as_bytes());

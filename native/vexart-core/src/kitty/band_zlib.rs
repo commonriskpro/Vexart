@@ -733,6 +733,35 @@ impl BandZlib {
         });
     }
 
+    /// `copy` that also hashes every band of `src`, in the same pass: each band is hashed
+    /// and then copied while it is still in cache. The hashes equal `scan(src, width)`.
+    pub(crate) fn copy_hashed(&mut self, dst: &mut [u8], src: &[u8], width: u32) -> BandHashes {
+        assert_eq!(dst.len(), src.len(), "parallel copy needs equal lengths");
+        #[cfg(test)]
+        crate::kitty::transport::RGBA_HASH_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
+        let layout = BandLayout::new(src.len(), width);
+        let hashes: Vec<AtomicU64> = (0..layout.count()).map(|_| AtomicU64::new(0)).collect();
+        let base = dst.as_mut_ptr() as usize;
+        let band = |index: usize| {
+            let range = layout.range(index);
+            hashes[index].store(xxh3_64(&src[range.clone()]), Ordering::Relaxed);
+            // SAFETY: bands are disjoint ranges of `dst`, which stays exclusively borrowed
+            // until every band has been copied.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(range.start), (base as *mut u8).add(range.start), range.len());
+            }
+        };
+        if src.len() < PARALLEL_MIN_BYTES {
+            (0..layout.count()).for_each(band);
+        } else {
+            self.compressor().for_each_with(layout.count(), COPY_HELPERS, &band);
+        }
+        BandHashes {
+            layout,
+            hashes: hashes.into_iter().map(AtomicU64::into_inner).collect(),
+        }
+    }
+
     /// Join the workers and free the band cache.
     pub(crate) fn shutdown(&mut self) {
         drop(self.compressor.take());

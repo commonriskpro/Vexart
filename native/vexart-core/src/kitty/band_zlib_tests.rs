@@ -332,6 +332,39 @@ fn parallel_scan_and_copy_match_the_serial_results_for_every_worker_count() {
 }
 
 #[test]
+fn copy_hashed_equals_scan_plus_copy_across_band_boundaries_and_odd_sizes() {
+    let mut state = 0xFEED_5EEDu64;
+    // (width, length): several bands not dividing evenly, a length that is no pixel multiple,
+    // exactly one band, one byte more than a band, and buffers below the parallel threshold.
+    let band = BAND_TARGET_BYTES;
+    let cases = [
+        (1000u32, 1000 * 4 * 700 + 12),
+        (1920, 1920 * 4 * 300),
+        (333, 333 * 4 * 211 + 1),
+        (64, band),
+        (64, band + 1),
+        (7, 3),
+        (1, 0),
+    ];
+    for workers in [0usize, 1, 3] {
+        FORCED_WORKERS.with(|forced| forced.set(Some(workers)));
+        for &(width, len) in &cases {
+            let rgba = flat(&mut state, len);
+            let expected = BandHashes::scan(&rgba, width);
+            let mut zlib = BandZlib::new();
+            let mut dst = vec![0u8; len];
+            let fused = zlib.copy_hashed(&mut dst, &rgba, width);
+            assert_eq!(dst, rgba, "{workers} workers, {width}x{len}");
+            assert_eq!(fused.layout, expected.layout, "{workers} workers, {width}x{len}");
+            assert_eq!(fused.hashes, expected.hashes, "{workers} workers, {width}x{len}");
+            assert_eq!(fused.pixels_digest(), expected.pixels_digest());
+            zlib.shutdown();
+        }
+    }
+    FORCED_WORKERS.with(|forced| forced.set(None));
+}
+
+#[test]
 fn small_buffers_are_scanned_and_copied_without_spawning_workers() {
     FORCED_WORKERS.with(|forced| forced.set(Some(3)));
     let mut state = 3u64;

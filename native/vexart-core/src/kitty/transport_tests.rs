@@ -1010,3 +1010,59 @@ fn direct_frame_larger_than_the_flush_buffer_streams_in_pieces_and_decodes_to_th
     assert!(!writes.is_empty(), "the failed frame was not remembered as shown");
     force_animation_support(None);
 }
+
+// ─── Hash-while-copy: identical frames, slots and the repeat predictor ─────
+
+/// Frames above the worker threshold whose full-frame path hashes while it copies: whatever
+/// the order of hash and copy, the same frames are skipped, every emitted segment is the
+/// frame, and a skipped frame leaves no ring slot or segment behind.
+#[test]
+fn identical_shm_frames_emit_nothing_and_leave_no_slot_whichever_order_hashes_them() {
+    let _ring = ring_guard();
+    let mut fx = Fx::new();
+    let (width, height) = (640u32, 480u32);
+    let len = (width * height * 4) as usize;
+    let image_id = 40_300;
+    // Changed, repeated three times (the first repeat is detected after the copy, the rest
+    // before it), changed back, changed again.
+    for (step, seed) in [0u32, 1, 1, 1, 1, 0, 2, 2].into_iter().enumerate() {
+        let rgba = ui_like_frame(width, height, seed);
+        reset_hash_scan_count();
+        let (result, writes) = fx.capture(|fx| fx.emit_shm_rgba_at_with_stats(&rgba, width, height, image_id, 0, 0, 0).0);
+        result.unwrap();
+        assert_eq!(hash_scan_count(), 1, "step {step}: the pixels are read for the digest once");
+        let repeat = step > 0 && [0u32, 1, 1, 1, 1, 0, 2, 2][step - 1] == seed;
+        let images = take_shm_segments(&writes.concat(), len);
+        if repeat {
+            assert!(writes.is_empty() && images.is_empty(), "step {step}: an identical frame emits nothing");
+        } else {
+            assert_eq!(images.len(), 1, "step {step}");
+            assert!(images[0] == rgba, "step {step}: segment differs from the frame");
+        }
+        assert!(fx.shm_ring_is_drained(), "step {step}: no ring slot may stay claimed");
+        fx.cleanup_all_shm_handles();
+    }
+}
+
+/// An identical frame needs no slot, so a full ring must not turn a skip into an error.
+#[test]
+fn identical_frame_is_skipped_even_when_the_ring_has_no_free_slot() {
+    let _ring = ring_guard();
+    let mut fx = Fx::new();
+    let (width, height) = (200u32, 100u32);
+    let image_id = 40_301;
+    let first = ui_like_frame(width, height, 0);
+    let second = ui_like_frame(width, height, 1);
+    // Nothing consumes the segments, so each emit holds a slot until the ring is full.
+    for (seed, frame) in [(0u32, &first), (1, &second), (2, &ui_like_frame(width, height, 2))] {
+        let (rc, _) = fx.emit_shm_rgba_at_with_stats(frame, width, height, image_id, 0, 0, 0);
+        rc.unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+    }
+    let latest = ui_like_frame(width, height, 2);
+    let (rc, stats) = fx.emit_shm_rgba_at_with_stats(&latest, width, height, image_id, 0, 0, 0);
+    assert!(rc.is_ok(), "the identical frame is skipped without a slot");
+    assert_eq!((stats.raw_bytes, stats.payload_bytes), (0, 0));
+    let (rc, _) = fx.emit_shm_rgba_at_with_stats(&first, width, height, image_id, 0, 0, 0);
+    assert!(matches!(rc, Err(Error::ShmRingFull)), "a changed frame still needs a slot");
+    fx.cleanup_all_shm_handles();
+}

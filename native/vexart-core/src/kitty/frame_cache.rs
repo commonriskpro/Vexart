@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -31,6 +31,9 @@ pub(crate) struct FrameCache {
     // with identical animation frames while still allowing real pixels to
     // update immediately.
     hashes: HashMap<u32, u64>,
+    // Image ids whose latest full-frame attempt was identical to the recorded payload (so
+    // skipped): the next one is likely to repeat, which decides the order of hash and copy.
+    repeats: HashSet<u32>,
     // Dimensions of the root canvas last transmitted for each live Kitty image
     // id. Kitty animation frames belong to that root canvas; a target resize
     // therefore requires a fresh image transmit rather than an animation
@@ -64,6 +67,7 @@ impl FrameCache {
     pub(crate) fn forget_image_frame(&mut self, image_id: u32) {
         self.frames.remove(&image_id);
         self.hashes.remove(&image_id);
+        self.repeats.remove(&image_id);
         self.geometries.remove(&image_id);
         self.patch_bases.remove(&image_id);
     }
@@ -71,6 +75,7 @@ impl FrameCache {
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.hashes.clear();
+        self.repeats.clear();
         self.geometries.clear();
         self.patch_bases.clear();
     }
@@ -104,11 +109,23 @@ impl FrameCache {
 
     pub(crate) fn record_payload(&mut self, image_id: u32, digest: u64) {
         self.hashes.insert(image_id, digest);
+        self.repeats.remove(&image_id);
+    }
+
+    /// The latest attempt for `image_id` was identical to the recorded payload.
+    pub(crate) fn note_repeat(&mut self, image_id: u32) {
+        self.repeats.insert(image_id);
+    }
+
+    /// Whether the latest attempt for `image_id` was an identical repeat.
+    pub(crate) fn repeated_last(&self, image_id: u32) -> bool {
+        self.repeats.contains(&image_id)
     }
 
     /// Drop only the payload digest: the terminal's copy no longer matches it.
     pub(crate) fn forget_payload(&mut self, image_id: u32) {
         self.hashes.remove(&image_id);
+        self.repeats.remove(&image_id);
     }
 
     pub(crate) fn needs_full_transmit(&self, image_id: u32, width: u32, height: u32) -> bool {
