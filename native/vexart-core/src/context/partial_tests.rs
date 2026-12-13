@@ -224,9 +224,6 @@ impl Scene {
     /// The overlay is repainted whole from its list, as the engine repaints a layer.
     fn repaint_overlay(&mut self, context: &mut Context) {
         context.begin_layer(self.overlay, LoadMode::Clear(Color::from_rgba_u32(0))).unwrap();
-        // A layer with no draw never opens its pass, so its clear never happens: a constant
-        // marker pixel keeps an empty overlay a real, cleared one.
-        context.dispatch(self.overlay, &rect_graph(W, H, PixelRect::new(W - 2, H - 2, 1, 1), [1.0, 1.0, 1.0, 0.5])).unwrap();
         for (rect, color) in &self.boxes {
             context.dispatch(self.overlay, &rect_graph(W, H, *rect, *color)).unwrap();
         }

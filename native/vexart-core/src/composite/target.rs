@@ -391,6 +391,19 @@ impl ActiveLayerRecord {
         self.first_load.op()
     }
 
+    /// Settle a clear that no draw has taken yet. A layer begun with `Clear` clears in the first
+    /// render pass it opens, so one that ends without any pass would hand its target on holding
+    /// whatever a pooled texture last held. Ending the layer opens that pass empty, with the
+    /// layer's clear, and closes it; a layer that drew (or that loads) has nothing pending and
+    /// records nothing extra.
+    pub(crate) fn resolve_pending_clear(&mut self, view: &wgpu::TextureView) {
+        if !self.first_pass || matches!(self.first_load, LoadMode::Load) {
+            return;
+        }
+        self.pass(view);
+        self.finish_pass();
+    }
+
     /// Drop the persistent render pass (if any) so that other operations
     /// can open their own render passes on the same encoder.
     /// The next paint dispatch will lazily re-create the persistent pass.
@@ -452,6 +465,11 @@ impl TargetRegistry {
             .map(|t| (t.width as u64) * (t.height as u64) * 4)
             .sum();
         (count, bytes)
+    }
+
+    /// Bytes of the largest live target (RGBA8): the most any one region readback can need.
+    pub(crate) fn largest_bytes(&self) -> u64 {
+        self.targets.values().map(|t| u64::from(t.width) * u64::from(t.height) * 4).max().unwrap_or(0)
     }
 
     /// Release the readback buffers of every target at rest; returns the bytes freed.
@@ -608,6 +626,8 @@ impl TargetRegistry {
             .active_layer
             .take()
             .ok_or_else(|| Error::invalid("target has no active layer"))?;
+        // A clear no draw took must still happen before anything reads the target.
+        layer.resolve_pending_clear(&rec.view);
         // Explicitly drop the render pass BEFORE finishing the encoder!
         layer.finish_pass();
         let cmd = layer.encoder.finish();
