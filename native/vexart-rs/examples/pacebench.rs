@@ -5,7 +5,7 @@
 //! cargo run --release -p vexart-rs --example pacebench -- --pacing 60 --seconds 3
 //!
 //! Flags: --pacing uncapped|N (frames per second, default 60)  --seconds S  --size WxH
-//!        --tick-us N (period of the timer that dirties the scene, default 1)  --anim transition|spring (instead of a timer, dirty the scene with a looping `anim` animation: it retargets itself each time it settles, so something is always moving)  --latency (instead: idle, then change the scene and time the change to the frame)
+//!        --tick-us N (period of the timer that dirties the scene, default 1)  --anim transition|spring (instead of a timer, dirty the scene with a looping `anim` animation: it retargets itself each time it settles, so something is always moving)  --emit partial|full (default partial: patches behind the probe, as a real terminal gets them; full: every frame whole)  --latency (instead: idle, then change the scene and time the change to the frame)
 //!
 //! Reports frames per second, CPU seconds per wall second (this process only: the consumer is a
 //! child), and the p50/p95 of the deltas between consecutive presented frames (the sink stamps the
@@ -20,7 +20,7 @@ use std::io::Write;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vexart_core::{Color, Gpu, TransportMode};
+use vexart_core::{Color, Gpu, PartialEmit, TransportMode};
 use vexart_rs::anim::{create_spring, create_transition, Easing, SpringConfig, TransitionConfig};
 use vexart_rs::reactive::{create_effect, create_signal, Signal};
 use vexart_rs::style::*;
@@ -58,6 +58,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut pacing, mut seconds, mut size, mut latency, mut tick_us) = (FramePacing::default(), 3.0f64, (960u32, 540u32), false, 1u64);
     let mut anim_kind = None::<String>;
+    let mut emit = "partial".to_string();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--pacing" => {
@@ -73,6 +74,7 @@ fn main() {
             "--tick-us" => tick_us = args.next().expect("value").parse().expect("microseconds"),
             "--anim" => anim_kind = Some(args.next().expect("transition|spring")),
             "--latency" => latency = true,
+            "--emit" => emit = args.next().expect("partial|full"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -84,7 +86,8 @@ fn main() {
         .expect("spawn the shm consumer");
     let consumer = child.stdin.take().expect("consumer stdin");
     let stamps = Arc::new(Mutex::new(Vec::new()));
-    let sink = Timed { inner: dashboard::RingSimSink { pending: Vec::new(), consumer }, stamps: stamps.clone() };
+    let replies = dashboard::Replies::default();
+    let sink = Timed { inner: dashboard::RingSimSink { pending: Vec::new(), consumer, replies: replies.clone() }, stamps: stamps.clone() };
     let config = AppConfig {
         width: size.0,
         height: size.1,
@@ -92,6 +95,9 @@ fn main() {
         transport: TransportMode::Shm,
         presentation: Presentation::Writer(Box::new(sink)),
         frame_pacing: pacing,
+        // The path a real terminal takes: patches, behind the probe the emulated terminal answers
+        // (below), unless `--emit full`.
+        partial_emit: (emit == "partial").then(PartialEmit::default),
         ..AppConfig::default()
     };
     let mut counter = None::<Signal<u32>>;
@@ -116,6 +122,10 @@ fn main() {
         // The first frame (pipeline compilation) is outside the measured window: the timers start
         // after it, and the window is the run loop from there.
         app.frame().expect("first frame");
+        // The first frame carried the probe; the emulated terminal's answer reaches the engine the
+        // way the run loop hands it what a terminal sends on stdin.
+        let answer = std::mem::take(&mut *replies.lock().expect("replies"));
+        app.feed(&answer);
         start = Instant::now();
         cpu0 = sys::cpu_times();
         app.in_root(|| {
@@ -159,6 +169,7 @@ fn main() {
     let wall = start.elapsed().as_secs_f64();
     let cpu1 = sys::cpu_times();
     let _ = before;
+    let status = format!("{:?}", app.core().partial_emit_status());
     drop(app);
     let _ = child.kill();
     let _ = child.wait();
@@ -167,14 +178,14 @@ fn main() {
     if latency {
         let at = change_at.lock().expect("mark").expect("the change ran");
         let next = stamps.iter().find(|&&t| t >= at).expect("a frame after the change");
-        println!("{{\"pacing\":\"{pacing:?}\",\"idleToFrameMs\":{:.2}}}", (*next - at).as_secs_f64() * 1e3);
+        println!("{{\"pacing\":\"{pacing:?}\",\"emit\":\"{emit}\",\"partialStatus\":\"{status}\",\"idleToFrameMs\":{:.2}}}", (*next - at).as_secs_f64() * 1e3);
         return;
     }
     let mut deltas: Vec<f64> = stamps.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1e3).collect();
     deltas.sort_by(|a, b| a.total_cmp(b));
     let cpu = (cpu1.0 - cpu0.0) + (cpu1.1 - cpu0.1);
     println!(
-        "{{\"pacing\":\"{pacing:?}\",\"frames\":{},\"wallSec\":{wall:.2},\"fps\":{:.1},\"cores\":{:.3},\"deltaMs\":{{\"p50\":{:.2},\"p95\":{:.2},\"min\":{:.2}}}}}",
+        "{{\"pacing\":\"{pacing:?}\",\"emit\":\"{emit}\",\"partialStatus\":\"{status}\",\"frames\":{},\"wallSec\":{wall:.2},\"fps\":{:.1},\"cores\":{:.3},\"deltaMs\":{{\"p50\":{:.2},\"p95\":{:.2},\"min\":{:.2}}}}}",
         stamps.len(),
         stamps.len() as f64 / wall,
         cpu / wall,

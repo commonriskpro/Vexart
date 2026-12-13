@@ -4,6 +4,7 @@
 //!
 //! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions|surface-blur-4|surface-blur-12|surface-mixed  --frames N  --warmup N  --transport shm|direct
 //!        --output discard|stdout|ring-sim  --dsr (wait for the consumer's status reply after each frame)
+//!        --emit partial|full (default partial: dirty rectangles as `a=f` patches, as a terminal that answers the capability probe gets them; full: every frame whole)
 //!        --size WxH|auto  --png PATH [--png-scale N] [--png-tick N]  --json PATH
 //!
 //! `--output ring-sim` runs the real 3-slot SHM ring (what an app uses) into a sink that emulates the
@@ -11,13 +12,20 @@
 //! binary (`--shm-consumer`) that maps the segment read-only, copies it out, unmaps and `shm_unlink`s it,
 //! as a Kitty terminal does. The child's CPU is kept out of the process figures and printed on stderr.
 //!
+//! The emission path is the first thing to know about a figure: with `--emit partial` the engine is
+//! armed and frames whose damage is small go out as patches, with `--emit full` (or a terminal that
+//! never answers the probe) every frame is read back, hashed and copied whole. The JSON says which
+//! (`emit`, `arming`: `probe` answered by the emulated terminal, `forced` when `--output discard`
+//! has nothing to answer, `none`; `partialStatus` at the end of the run) and splits the frames and
+//! bytes of `emitted` into `patch` and `full`.
+//!
 //! Besides the phase times of `FrameTimes`, the JSON reports the engine's breakdown of the present
 //! phase (`presentMs`: GPU readback wait, encode, SHM copy, write) and the CPU time the whole
 //! process consumed per frame (`cpu`). `--startup` and `--memcpy` run the probes for the font
 //! system's start-up cost and for the cost of copying one frame into shared memory, and exit.
 
 use std::time::Instant;
-use vexart_core::{BackdropFilter, TransportMode};
+use vexart_core::{BackdropFilter, NativePresentationStats, PartialEmit, TransportMode};
 use vexart_rs::reactive::{batch, create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::term::{self, TermGuard};
@@ -317,6 +325,35 @@ impl Stat {
     }
 }
 
+/// What the frames of one emission path wrote: how many, pixel bytes, escape bytes.
+#[derive(Default)]
+struct EmitTotals {
+    frames: u64,
+    payload: u64,
+    kitty: u64,
+}
+
+impl EmitTotals {
+    fn add(&mut self, stats: &NativePresentationStats) {
+        self.frames += 1;
+        self.payload += stats.payload_bytes;
+        self.kitty += stats.kitty_bytes_emitted;
+    }
+
+    /// `frames` is the measured frame count, the divisor of the per-frame figures (a frame that
+    /// emitted nothing counts as zero bytes, which is what it cost the terminal).
+    fn json(&self, frames: usize) -> String {
+        format!(
+            "{{\"frames\":{},\"payloadBytes\":{},\"kittyBytes\":{},\"payloadBytesPerFrame\":{:.0},\"payloadBytesPerPathFrame\":{:.0}}}",
+            self.frames,
+            self.payload,
+            self.kitty,
+            self.payload as f64 / frames as f64,
+            self.payload as f64 / self.frames.max(1) as f64
+        )
+    }
+}
+
 fn png(path: &str, rgba: &[u8], w: usize, h: usize, scale: usize) {
     use std::io::Write;
     let (ow, oh) = (w / scale, h / scale);
@@ -470,6 +507,30 @@ pub(crate) fn shm_consumer() {
 pub(crate) struct RingSimSink {
     pub(crate) pending: Vec<u8>,
     pub(crate) consumer: std::process::ChildStdin,
+    /// What the emulated terminal answers (see `Replies`); the benchmark feeds it to the engine
+    /// the way the run loop feeds what a terminal sends on stdin.
+    pub(crate) replies: Replies,
+}
+
+/// The bytes an emulated terminal has answered and the engine has not read yet.
+pub(crate) type Replies = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// A terminal answers a graphics command that asks for replies (`q` absent or 0) with
+/// `ESC _ G i=<id> ; OK ESC \`; the capability probe is such a command (an `a=f` frame edit), the
+/// patches that follow it are sent with `q=1` and get no answer. Only `a=f` is answered here: it is
+/// the one command whose support is in question, and the frames' own `a=T` would otherwise fill the
+/// reply buffer for nothing.
+fn terminal_reply(header: &[u8]) -> Option<Vec<u8>> {
+    let key = |name: &[u8]| header.split(|&c| c == b',').find_map(|kv| kv.strip_prefix(name)?.strip_prefix(b"="));
+    let quiet = key(b"q").unwrap_or(b"0");
+    if key(b"a") != Some(b"f") || quiet != b"0" {
+        return None;
+    }
+    let id = key(b"i")?;
+    let mut reply = b"\x1b_Gi=".to_vec();
+    reply.extend_from_slice(id);
+    reply.extend_from_slice(b";OK\x1b\\");
+    Some(reply)
 }
 
 fn b64_decode(text: &[u8]) -> Vec<u8> {
@@ -502,6 +563,9 @@ impl std::io::Write for RingSimSink {
             let body = &self.pending[start + 3..end];
             if let Some(semi) = body.iter().position(|&c| c == b';') {
                 let (header, payload) = (&body[..semi], &body[semi + 1..]);
+                if let Some(reply) = terminal_reply(header) {
+                    self.replies.lock().expect("replies").extend_from_slice(&reply);
+                }
                 if header.split(|&c| c == b',').any(|kv| kv == b"t=s") {
                     let mut name = b64_decode(payload);
                     name.push(b'\n');
@@ -518,6 +582,34 @@ impl std::io::Write for RingSimSink {
     }
 }
 
+/// How a run reaches the terminal: `--emit partial` (the default) is what a real terminal gets once
+/// it has answered the capability probe (dirty rectangles as `a=f` patches), `--emit full` sends
+/// every frame whole (what a terminal that does not answer gets). The environment's
+/// `VEXART_PARTIAL_EMIT` does not apply here: the flag decides.
+///
+/// The probe is honest where something can answer it: with `--output ring-sim` the emulated
+/// terminal (`RingSimSink`) replies like a terminal and the benchmark feeds the reply to the engine
+/// as the run loop does with stdin; with `--output stdout` the real terminal answers. With
+/// `--output discard` nothing is there to answer, so the mode is armed through the supported
+/// override (`VEXART_PARTIAL_EMIT=force`: no probe).
+fn emit_config(emit: &str, output: &str) -> AppConfig {
+    let mut config = AppConfig::from_env();
+    config.partial_emit = (emit == "partial").then(|| PartialEmit { probe: output != "discard", ..PartialEmit::default() });
+    // tmux is a property of the terminal that is there: a headless run has none.
+    config.full_frames_only &= output == "stdout";
+    config
+}
+
+/// How the engine came to send patches (or not): `none` for `--emit full`, `probe` when a terminal
+/// (real or emulated) answered the capability probe, `forced` when the probe was skipped.
+fn arming(emit: &str, output: &str) -> &'static str {
+    match (emit, output) {
+        ("full", _) => "none",
+        (_, "discard") => "forced",
+        _ => "probe",
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--shm-consumer") {
         return shm_consumer();
@@ -531,6 +623,7 @@ fn main() {
     let mut dsr = false;
     let mut png_tick = None::<u32>;
     let (mut startup_probe, mut memcpy_probe_flag) = (false, false);
+    let mut emit = "partial".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().expect("flag needs a value");
         match a.as_str() {
@@ -538,6 +631,7 @@ fn main() {
             "--warmup" => warmup = val().parse().unwrap(),
             "--transport" => transport = val(),
             "--output" => output = val(),
+            "--emit" => emit = val(),
             "--scene" => scene = val(),
             "--size" => size = val(),
             "--png" => png_path = Some(val()),
@@ -551,6 +645,7 @@ fn main() {
         }
     }
     let stdout_mode = output == "stdout";
+    assert!(matches!(emit.as_str(), "partial" | "full"), "--emit takes partial|full, not {emit}");
     if startup_probe || memcpy_probe_flag {
         let (w, h) = size.split_once('x').expect("--size WxH");
         let (w, h): (u32, u32) = (w.parse().expect("width"), h.parse().expect("height"));
@@ -566,6 +661,7 @@ fn main() {
     };
     let _guard = stdout_mode.then(TermGuard::enter);
     let mut consumer_child = None;
+    let replies = Replies::default();
     let presentation = if stdout_mode {
         Presentation::Stdout
     } else if output == "ring-sim" {
@@ -576,7 +672,7 @@ fn main() {
             .expect("spawn the shm consumer");
         let consumer = child.stdin.take().expect("consumer stdin");
         consumer_child = Some(child);
-        Presentation::Writer(Box::new(RingSimSink { pending: Vec::new(), consumer }))
+        Presentation::Writer(Box::new(RingSimSink { pending: Vec::new(), consumer, replies: replies.clone() }))
     } else {
         Presentation::Discard
     };
@@ -589,8 +685,7 @@ fn main() {
             height,
             transport: if transport == "direct" { TransportMode::Direct } else { TransportMode::Shm },
             presentation,
-            // Partial emission follows VEXART_PARTIAL_EMIT: on by default, 0|false|off opt out, force skips the probe.
-            ..AppConfig::from_env()
+            ..emit_config(&emit, &output)
         },
         || match scene.as_str() {
             "text-heavy" => {
@@ -614,6 +709,16 @@ fn main() {
                     "surface-mixed" => surface_filters(width, height, tick, 12, true),
                     _ => blur(width, height, tick, 16.0, 12),
                 }
+            }
+            // Dirty every frame but pixel-identical: a fully transparent box changes size with the
+            // tick, so each frame is laid out, painted and read back, and no pixel differs. With
+            // `--emit full` that is the frame an identical-payload skip exists for.
+            "dashboard-identical" => {
+                let tick = create_signal(0u32);
+                tick_cell.set(Some(tick));
+                dashboard(width, height, None).child(
+                    stretching().absolute(0.0, 0.0).width(move || pct(10.0 + (tick.get() % 2) as f32)).height(8.0).bg(rgba(0)),
+                )
             }
             _ => {
                 let tick = (scene != "dashboard-static").then(|| create_signal(0u32));
@@ -662,12 +767,22 @@ fn main() {
         }
     };
 
+    // What the emulated terminal answered (the probe's reply) reaches the engine the way the run
+    // loop hands it what a terminal sends on stdin.
+    let pump = |app: &mut App| {
+        let bytes = std::mem::take(&mut *replies.lock().expect("replies"));
+        if !bytes.is_empty() {
+            app.core().observe_terminal_input(&bytes);
+        }
+    };
+
     // First frame: process start (after arg parsing) to the first presented frame.
     let first = app.frame().expect("frame").expect("first frame must draw");
     if dsr {
         roundtrip(&mut app);
     }
     drain(&app);
+    pump(&mut app);
     let startup_ms = t_start.elapsed().as_secs_f64() * 1e3;
     let mem_first = sys::memory();
 
@@ -678,6 +793,7 @@ fn main() {
             roundtrip(&mut app);
         }
         drain(&app);
+        pump(&mut app);
     }
     let mem_warm = sys::memory();
 
@@ -688,6 +804,9 @@ fn main() {
     let mut segments = 0u32;
     let mut phase_allocs = [0u64; 4];
     let (mut emitted, mut skipped) = (0usize, 0usize);
+    // Frames sent as patches and frames sent whole: how many, and the pixel bytes and escape bytes each wrote.
+    let (mut patch, mut whole) = (EmitTotals::default(), EmitTotals::default());
+    let (mut s_payload, mut s_kitty) = (Stat::new(frames), Stat::new(frames));
     let allocs_before = allocs();
     #[cfg(feature = "count-alloc")]
     let trace = std::env::var_os("VEXART_ALLOC_TRACE").is_some();
@@ -711,6 +830,10 @@ fn main() {
                 s_encode.v.push(stats.encode_us as f64 / 1e3);
                 s_shm.v.push(stats.shm_prepare_us as f64 / 1e3);
                 s_write.v.push(stats.write_us as f64 / 1e3);
+                s_payload.v.push(stats.payload_bytes as f64);
+                s_kitty.v.push(stats.kitty_bytes_emitted as f64);
+                let path = if stats.mode == NativePresentationStats::MODE_REGION { &mut patch } else { &mut whole };
+                path.add(&stats);
                 (batches, glyphs, payload) = (ft.batches, ft.glyphs, ft.payload_bytes);
                 segments = ft.segments;
                 for (acc, a) in phase_allocs.iter_mut().zip(ft.allocs) {
@@ -724,6 +847,7 @@ fn main() {
             None => skipped += 1,
         }
         drain(&app);
+        pump(&mut app);
     }
     let (cpu1, wall) = (sys::cpu_times(), wall0.elapsed().as_secs_f64());
     let (cpu_user, cpu_sys) = (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1);
@@ -735,6 +859,7 @@ fn main() {
     }
     let mem_end = sys::memory();
     let peak = sys::peak_rss();
+    let status = format!("{:?}", app.core().partial_emit_status());
     let resources = app.core().resource_stats().map(|r| r.to_json()).unwrap_or_default();
 
     if let Some(path) = &png_path {
@@ -755,21 +880,24 @@ fn main() {
     let mb = |b: u64| b as f64 / 1048576.0;
     let json = format!(
         "{{\"frontend\":\"vexart-rs\",\"scene\":\"{scene}\",\"size\":\"{width}x{height}\",\"transport\":\"{transport}\",\"output\":\"{output}\",\"endToEnd\":{dsr},\
-\"scope\":\"{}\",\"frames\":{frames},\"warmup\":{warmup},\"framesEmitted\":{emitted},\"framesSkipped\":{skipped},\"nodes\":{nodes},\
+\"scope\":\"{}\",\"frames\":{frames},\"warmup\":{warmup},\"emit\":\"{emit}\",\"arming\":\"{}\",\"partialStatus\":\"{status}\",\"framesEmitted\":{emitted},\"framesSkipped\":{skipped},\"nodes\":{nodes},\
 \"startupToFirstFrameMs\":{startup_ms:.1},\"firstFrameMs\":{{\"layout\":{:.2},\"build\":{:.2},\"submit\":{:.2},\"present\":{:.2}}},\
 \"frameMs\":{{\"total\":{},\"layout\":{},\"build\":{},\"submit\":{},\"present\":{},\"e2e\":{}}},\
 \"presentMs\":{{\"readback\":{},\"encode\":{},\"shmPrepare\":{},\"write\":{}}},\
 \"cpu\":{{\"msPerFrame\":{:.3},\"userMsPerFrame\":{:.3},\"sysMsPerFrame\":{:.3},\"wallMsPerFrame\":{:.3},\"cores\":{:.3}}},\
+\"emitted\":{{\"patch\":{},\"full\":{},\"payloadBytes\":{},\"kittyBytes\":{}}},\
 \"batches\":{batches},\"segments\":{segments},\"glyphs\":{glyphs},\"payloadBytes\":{payload},\
 \"allocsPerFrame\":{allocs_per_frame:.1},\"allocsPerFramePhases\":{{\"layout\":{:.1},\"build\":{:.1},\"submit\":{:.1},\"present\":{:.1}}},\
 \"rssMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0},\"peak\":{:.0}}},\
 \"footprintMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0}}},\
 \"gpuResources\":{resources}}}",
         if dsr { "end-to-end (consumer status reply)" } else { "producer-only (no consumer)" },
+        arming(&emit, &output),
         first.layout_ns as f64 / 1e6, first.build_ns as f64 / 1e6, first.submit_ns as f64 / 1e6, first.present_ns as f64 / 1e6,
         s_total.json(), s_layout.json(), s_build.json(), s_submit.json(), s_present.json(), s_e2e.json(),
         s_readback.json(), s_encode.json(), s_shm.json(), s_write.json(),
         (cpu_user + cpu_sys) * 1e3 / frames as f64, cpu_user * 1e3 / frames as f64, cpu_sys * 1e3 / frames as f64, wall * 1e3 / frames as f64, (cpu_user + cpu_sys) / wall,
+        patch.json(frames), whole.json(frames), s_payload.json(), s_kitty.json(),
         phase_allocs[0] as f64 / frames as f64, phase_allocs[1] as f64 / frames as f64, phase_allocs[2] as f64 / frames as f64, phase_allocs[3] as f64 / frames as f64,
         mb(mem_init.0), mb(mem_first.0), mb(mem_warm.0), mb(mem_end.0), mb(peak),
         mb(mem_init.1), mb(mem_first.1), mb(mem_warm.1), mb(mem_end.1),

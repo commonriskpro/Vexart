@@ -198,6 +198,19 @@ container (its item and line lists): the dashboard changes 18 widths a frame. Be
 `vexart-core` cost 127 to 218 allocations a hover frame (font face lookup, family lists, line
 vectors per measure); it is 15 to 21 now (`query_face` memoised, scratch buffers kept).
 
+### Running the benchmark: which path a figure measures
+
+`dashboard` (and `pacebench`) take `--emit partial|full`. The default, `partial`, is the path a real terminal
+takes: the engine is armed and a frame whose damage is within the policy goes out as `a=f` patches. `full` presents every frame whole (full
+readback, hash and copy), which is what a terminal that never answers the capability probe gets. Before this flag a headless run left the mode unarmed (nobody
+answered the probe) and every figure was a `full` figure unless `VEXART_PARTIAL_EMIT=force` was set; figures older than this paragraph are `full`
+figures unless they say otherwise. The environment variable does not apply to these examples, the flag decides.
+Arming is honest where something can answer: `--output ring-sim` emulates the terminal, which replies `OK` to the probe's `a=f` command and the benchmark feeds
+the reply to the engine as the run loop feeds stdin (`"arming":"probe"`); `--output discard` has nothing to answer and arms through the
+`force` override (`"arming":"forced"`); `--output stdout` is the real terminal's to answer. The JSON carries `emit`, `arming`, `partialStatus` at the end of
+the run and `emitted`: frames, pixel bytes and escape bytes of the `patch` and `full` frames, and the per-frame p50/p95 of both. Compare figures only with
+the same `emit`; scenes that change more than the policy's limit (the dashboard) are whole frames on both paths.
+
 ### Partial emission (default on)
 
 Partial emission is ON by default (owner decision, 2026-12-09) wherever the configuration comes from the
