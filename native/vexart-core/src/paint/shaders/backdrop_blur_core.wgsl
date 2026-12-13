@@ -19,6 +19,13 @@
 //   2  V_UP       vertical pass over the premultiplied image of the first pass, two taps per
 //                 bilinear fetch, drawn at the final resolution: the bilinear fetch is the
 //                 upsample. Writes straight alpha.
+//   3  DOWN_H_PREMUL  DOWN_H over a source that already holds premultiplied colour (a finished
+//                 target): a box of `scale` x `scale` texels is a few bilinear fetches (a fetch
+//                 half way between two texels is their average) instead of `scale` squared loads,
+//                 which is most of what the pass costs.
+//   4  H_DIRECT_PREMUL  H_DIRECT over a premultiplied source: one bilinear fetch per tap (a
+//                 fetch between two texels is their mix, which is what the straight-alpha path
+//                 computes from two loads).
 //
 // One image or many: a pass draws one quad per image, each reading its own `source` region and
 // writing its own destination region, so the images of a whole frame's backdrop filters share a
@@ -99,7 +106,7 @@ fn blur_vertex(
   out.params = vec4<f32>(mode, scale, norm, step);
   out.source = source;
   out.origin = origin;
-  if (mode < 1.5) { // plain weights (modes 0 and 1)
+  if (mode < 1.5 || mode > 2.5) { // plain weights (modes 0, 1, 3 and 4)
     out.taps_a = vec4<f32>(g[1], g[2], g[3], g[4]) * norm;
     out.taps_b = vec4<f32>(g[5], g[6], g[7], g[8]) * norm;
     return out;
@@ -161,6 +168,38 @@ fn box_premul(origin: vec2<i32>, at: vec2<i32>, s: i32, last: vec2<i32>) -> vec4
   return acc / f32(s * s);
 }
 
+// Average of the `s` x `s` texels of a premultiplied source whose top-left texel is `at` (in the
+// whole texture, `lo` and `hi` bound the region as for `fetch`): per axis, pairs of texels are one
+// bilinear fetch on the boundary between them (weight 2) and an odd texel is a fetch at its centre,
+// so a box costs `ceil(s / 2)` squared fetches. The clamp of a fetch into the region repeats its
+// edge texels, also for a pair that straddles the edge.
+fn box_fetch(at: vec2<f32>, s: i32, lo: vec2<f32>, hi: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
+  if (s == 2) { // the common case: one fetch
+    return fetch(at + vec2<f32>(1.0), lo, hi, dims);
+  }
+  let pairs = s / 2;
+  let taps = pairs + (s & 1);
+  var acc = vec4<f32>(0.0);
+  // At most three fetches per axis (`scale` is at most 5): constant bounds let the compiler unroll.
+  for (var j: i32 = 0; j < 3; j = j + 1) {
+    if (j >= taps) {
+      break;
+    }
+    let single = j >= pairs;
+    let wy = select(2.0, 1.0, single);
+    let y = at.y + select(f32(2 * j + 1), f32(s) - 0.5, single);
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+      if (i >= taps) {
+        break;
+      }
+      let wx = select(2.0, 1.0, i >= pairs);
+      let x = at.x + select(f32(2 * i + 1), f32(s) - 0.5, i >= pairs);
+      acc += fetch(vec2<f32>(x, y), lo, hi, dims) * (wx * wy);
+    }
+  }
+  return acc / f32(s * s);
+}
+
 // Tap `i` (1 to 8) of the eight weights held in two vectors.
 fn tap(a: vec4<f32>, b: vec4<f32>, i: i32) -> f32 {
   let k = (i - 1) & 3;
@@ -211,6 +250,37 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       let minus = box_premul(origin, (block - vec2<i32>(i, 0)) * s, s, last);
       let plus = box_premul(origin, (block + vec2<i32>(i, 0)) * s, s, last);
       acc += (minus + plus) * weight;
+    }
+    return acc;
+  }
+
+  if (mode == 3 || mode == 4) {
+    let lo = region_origin + vec2<f32>(0.5);
+    let hi = region_origin + region_size - vec2<f32>(0.5);
+    if (mode == 3) {
+      let block = vec2<i32>(local_pos) - vec2<i32>(0, 1);
+      let s = i32(scale);
+      let base = region_origin + vec2<f32>(block * s);
+      var acc = box_fetch(base, s, lo, hi, dims) * centre_weight;
+      for (var i: i32 = 1; i <= MAX_TAPS; i = i + 1) {
+        let weight = tap(in.taps_a, in.taps_b, i);
+        if (weight <= 0.0) {
+          break;
+        }
+        let shift = vec2<f32>(f32(i * s), 0.0);
+        acc += (box_fetch(base - shift, s, lo, hi, dims) + box_fetch(base + shift, s, lo, hi, dims)) * weight;
+      }
+      return acc;
+    }
+    let c = region_origin + floor(local_pos) + vec2<f32>(0.5);
+    var acc = fetch(c, lo, hi, dims) * centre_weight;
+    for (var i: i32 = 1; i <= MAX_TAPS; i = i + 1) {
+      let weight = tap(in.taps_a, in.taps_b, i);
+      if (weight <= 0.0) {
+        break;
+      }
+      let d = vec2<f32>(f32(i) * in.params.w, 0.0);
+      acc += (fetch(c - d, lo, hi, dims) + fetch(c + d, lo, hi, dims)) * weight;
     }
     return acc;
   }

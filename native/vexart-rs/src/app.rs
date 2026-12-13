@@ -1743,8 +1743,8 @@ mod tests {
         let scene: fn() -> El = || backdrop_root((0..6).map(|i| glass(10.0 + (i % 3) as f32 * 105.0, 12.0 + (i / 3) as f32 * 95.0, 90.0, 80.0, 14.0)).collect());
         let (shared, stats, groups) = render_sharing(Sharing::Exact, scene);
         assert_eq!((groups, stats.captures, stats.snapshots, stats.draws), (1, 1, 1, 6), "{stats:?}");
-        // Snapshot, horizontal and vertical blur: three passes for the six panels.
-        assert_eq!(stats.passes, 3);
+        // Horizontal and vertical blur (the target is read as it is): two passes for the six panels.
+        assert_eq!(stats.passes, 2);
         let (alone, apart, groups) = render_sharing(Sharing::Never, scene);
         assert_eq!((groups, apart.snapshots), (6, 6));
         assert!(worst(&shared, &alone) <= 1, "shared and separate snapshots differ by {} levels", worst(&shared, &alone));
@@ -1888,7 +1888,7 @@ mod tests {
         let (_, two, _) = render_grouping(Grouping::Batched, few);
         let (_, six, _) = render_grouping(Grouping::Batched, many);
         assert_eq!((two.surfaces, six.surfaces), (2, 6));
-        assert_eq!((two.passes, six.passes), (3, 3), "snapshot, horizontal and vertical blur");
+        assert_eq!((two.passes, six.passes), (2, 2), "horizontal and vertical blur");
     }
 
     /// Together the surfaces of a group never cover more than a quarter of the target: larger

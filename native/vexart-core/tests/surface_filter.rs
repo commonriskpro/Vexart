@@ -45,8 +45,7 @@ fn surface(context: &mut Context, w: u32, h: u32, seed: u32) -> TargetId {
     target
 }
 
-/// The destination parent: a flat colour with a layer open. (A layer that never draws never
-/// opens its pass, so its clear does not happen: the colour is drawn.)
+/// The destination parent: a flat colour with a layer open.
 fn parent(context: &mut Context) -> TargetId {
     let target = context.create_target(W, H).expect("parent");
     context.begin_layer(target, LoadMode::Clear(Color::from_rgba_u32(0x203040ff))).expect("begin");
@@ -201,7 +200,7 @@ fn the_passes_of_a_batch_do_not_depend_on_the_number_of_surfaces() {
         let jobs: Vec<SurfaceFilter> = kids.iter().map(|&target| SurfaceFilter { target, filter: blur(7.0) }).collect();
         let set = context.filter_surfaces(&jobs).expect("filter");
         let batch = since(before, &context);
-        assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes), (1, 1, count as u64, 3), "{count} surfaces: {batch:?}");
+        assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes), (1, 1, count as u64, 2), "{count} surfaces: {batch:?}");
         context.release_backdrops(set).expect("release");
         for kid in kids {
             context.destroy_target(kid).expect("destroy");
@@ -300,4 +299,75 @@ fn a_set_released_while_its_layer_is_open_keeps_its_textures_until_the_layer_end
     context.release_backdrops(busy).expect("release");
     context.destroy_target(other).expect("destroy");
     assert_eq!(finish(&mut context, parent), reference);
+}
+
+/// Every grid factor of the blur (1 to 5: radius 6, 12, 20, 28 and 32), on sizes that are not
+/// multiples of it, matches the per-image path, which reads straight alpha texel by texel.
+#[test]
+fn every_blur_factor_matches_the_per_image_path() {
+    let Some(mut context) = gpu() else { return };
+    let it = |size: (u32, u32), radius, at: (f32, f32)| Item { size, filter: blur(radius), at, degrees: 0.0, opacity: 1.0 };
+    let items = vec![
+        it((41, 33), 6.0, (4.0, 4.0)),
+        it((43, 31), 12.0, (60.0, 6.0)),
+        it((47, 35), 20.0, (120.0, 4.0)),
+        it((53, 29), 28.0, (4.0, 70.0)),
+        it((37, 37), 32.0, (80.0, 70.0)),
+        it((5, 3), 24.0, (150.0, 80.0)),
+    ];
+    let batched = render_batched(&mut context, &items, items.len());
+    let one_by_one = render_per_image(&mut context, &items);
+    assert!(max_difference(&batched, &one_by_one) <= 2, "the batch and the per-image path differ by {}", max_difference(&batched, &one_by_one));
+}
+
+/// A flat `w` x `h` surface of one colour (fully transparent for alpha 0).
+fn flat_surface(context: &mut Context, w: u32, h: u32, color: u32) -> TargetId {
+    let target = context.create_target(w, h).expect("surface");
+    context.begin_layer(target, LoadMode::Clear(Color::from_rgba_u32(color))).expect("begin");
+    context.end_layer(target).expect("end");
+    target
+}
+
+/// Surfaces that sit next to each other in the batch's atlases never mix: a flat opaque surface
+/// stays its colour to its edge however much it is blurred, and a transparent one beside a bright
+/// one stays transparent.
+#[test]
+fn neighbours_in_a_batch_do_not_bleed_into_each_other() {
+    let Some(mut context) = gpu() else { return };
+    let sizes = [(48u32, 40u32), (48, 40), (48, 40), (48, 40)];
+    let colours = [0xff0000ffu32, 0x00000000, 0x0000ffff, 0x00000000];
+    let radii = [20.0f32, 28.0, 32.0, 6.0];
+    let kids: Vec<TargetId> = sizes.iter().zip(colours).map(|(&(w, h), c)| flat_surface(&mut context, w, h, c)).collect();
+    let jobs: Vec<SurfaceFilter> = kids.iter().zip(radii).map(|(&target, r)| SurfaceFilter { target, filter: blur(r) }).collect();
+    let set = context.filter_surfaces(&jobs).expect("filter");
+    let parent = parent(&mut context);
+    let at = |i: usize| (4.0 + 56.0 * (i % 4) as f32, 10.0);
+    for (i, &(w, h)) in sizes.iter().enumerate() {
+        let (x, y) = at(i);
+        context.draw_filtered_surface(parent, set, i, &quad(x, y, w as f32, h as f32, 0.0, 1.0)).expect("draw");
+    }
+    context.release_backdrops(set).expect("release");
+    for kid in kids {
+        context.destroy_target(kid).expect("destroy");
+    }
+    let pixels = finish(&mut context, parent);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    for (i, &(w, h)) in sizes.iter().enumerate() {
+        let (x0, y0) = (at(i).0 as u32, at(i).1 as u32);
+        // Every pixel of the surface, its first and last column and row included.
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let got = px(x, y);
+                let want: [u8; 4] = match colours[i] {
+                    0xff0000ff => [255, 0, 0, 255],
+                    0x0000ffff => [0, 0, 255, 255],
+                    _ => [0x20, 0x30, 0x40, 255],
+                };
+                assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "surface {i} at ({x}, {y}): {got:?}, wanted {want:?}");
+            }
+        }
+    }
 }

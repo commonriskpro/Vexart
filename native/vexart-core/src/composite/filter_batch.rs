@@ -6,15 +6,18 @@
 // them: one draw call per stage, one instance per image, every instance reading its own region
 // of the source and writing its own region of the destination. The passes of a batch are
 //
-//   snapshot  (only when the source is a target, or several) the images' regions of the target(s),
-//             premultiplied to straight alpha, into the atlas `S`;
-//   blur H    `S` (or the source image) into the intermediate atlas `I`;
+//   snapshot  (only when the source is a target, or several, and some job is not blurred) the
+//             regions of the target(s) that a colour filter alone reads, premultiplied to
+//             straight alpha, into the atlas `S`;
+//   blur H    the source image, or the target(s) as they are (they hold premultiplied colour,
+//             which the horizontal pass reads with bilinear fetches: no copy), into the
+//             intermediate atlas `I`;
 //   blur V    `I` into the result atlas `R`;
 //   colour    `R` (or `S`, for an image that is not blurred) into the result atlas `Y`.
 //
 // `S`, `R` and `Y` share one size and one placement of the images, which is what lets the colour
 // pass derive where to read from where it writes (see `backdrop_filter.wgsl`). A stage that no
-// image needs is not recorded: a set that only blurs is three passes however many images it has.
+// image needs is not recorded: a set that only blurs is two passes however many images it has.
 //
 // Every region reads and writes only itself: the blur repeats a region's own edge texels beyond
 // its edge (the shader clamps inside the region), so neighbours in an atlas never mix and an image
@@ -52,23 +55,29 @@ impl FilterJob {
 pub(crate) enum Source {
     /// A straight-alpha image, filtered whole: the batch is exactly one job covering the image.
     Image { bind_group: wgpu::BindGroup },
-    /// A target: the jobs' regions are copied to straight alpha first (the snapshot pass), so
-    /// the filters see the target as it is now, whatever is drawn into it afterwards.
+    /// A target, in the state it is in when the batch is submitted (its layer was ended): blurred
+    /// regions are read from it directly, regions that only a colour filter reads are copied to
+    /// straight alpha first (the snapshot pass).
     Target { bind_group: wgpu::BindGroup, size: (u32, u32) },
     /// One target per job, each filtered whole (`source` of job `i` is all of `sources[i]`, which
-    /// is `(bind group, size)`): the snapshot pass draws every job from its own target, still in
-    /// one pass. This is how finished offscreen surfaces are filtered together.
+    /// is `(bind group, size)`): a pass draws every job from its own target, still in one pass.
+    /// This is how finished offscreen surfaces are filtered together.
     Targets { sources: Vec<(wgpu::BindGroup, (u32, u32))> },
 }
 
 impl Source {
-    /// The size of the target job `job` is copied from (`None` for an image, which is not copied).
-    fn snapshot_size(&self, job: usize) -> Option<(u32, u32)> {
+    /// The size of the target job `job` reads (`None` for an image).
+    fn target_size(&self, job: usize) -> Option<(u32, u32)> {
         match self {
             Source::Image { .. } => None,
             Source::Target { size, .. } => Some(*size),
             Source::Targets { sources } => sources.get(job).map(|s| s.1),
         }
+    }
+
+    /// Whether the source holds premultiplied colour (a target) rather than straight alpha.
+    fn is_premultiplied(&self) -> bool {
+        !matches!(self, Source::Image { .. })
     }
 }
 
@@ -228,7 +237,7 @@ pub(crate) fn release_atlas(pctx: &mut PaintContext, atlas: Atlas) {
 pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) -> Result<Filtered> {
     debug_assert!(!jobs.is_empty() && jobs.iter().all(|j| j.blur.is_some() || j.color.is_some()));
     let layout = Layout::new(jobs);
-    let snapshot = matches!(source, Source::Target { .. } | Source::Targets { .. });
+    let premultiplied = source.is_premultiplied();
     if let Source::Image { .. } = source {
         // The colour pass finds a job's source texel at the place it writes, and the image is
         // read where it is: so the one job is the whole image placed at the origin.
@@ -243,12 +252,14 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
     // ── Instances of every pass, in one allocation: growing the vertex buffer later would leave
     // earlier writes in the old buffer, which this encoder no longer reads.
     let mut bytes: Vec<u8> = Vec::new();
-    let mut snapshot_at = 0;
-    if snapshot {
-        snapshot_at = bytes.len();
-        for (i, job) in jobs.iter().enumerate() {
+    // The snapshot holds what only a colour filter reads: blurred jobs read their target as it is.
+    let snapshotted: Vec<usize> = if premultiplied { (0..jobs.len()).filter(|&i| !jobs[i].is_blurred()).collect() } else { Vec::new() };
+    let snapshot_at = bytes.len();
+    {
+        for &i in &snapshotted {
+            let job = &jobs[i];
             let [sx, sy, w, h] = job.source;
-            let size = source.snapshot_size(i).ok_or_else(|| Error::invalid("a snapshot job has no source target"))?;
+            let size = source.target_size(i).ok_or_else(|| Error::invalid("a snapshot job has no source target"))?;
             let at = layout.at[i];
             let up = ndc(at, job.size(), layout.atlas);
             append(
@@ -271,14 +282,13 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
         let Some(plan) = jobs[i].blur else { continue };
         let (w, h) = jobs[i].size();
         let mid_size = plan.intermediate_size(w, h);
-        let read = if snapshot { [layout.at[i][0], layout.at[i][1], w, h] } else { jobs[i].source };
-        let [first, _] = plan.modes();
+        let [first, _] = plan.modes(premultiplied);
         append(
             &mut bytes,
             &BlurPassInstance {
                 rect: ndc(layout.mid_at[i], mid_size, layout.mid),
                 blur: [plan.radius, first.0, first.1 as f32, 0.0],
-                source: read.map(|v| v as f32),
+                source: jobs[i].source.map(|v| v as f32),
                 origin: [layout.mid_at[i][0] as f32, layout.mid_at[i][1] as f32, 0.0, 0.0],
             },
         );
@@ -325,36 +335,35 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
     let slice = |from: usize, count: usize, stride: usize| (base + from) as u64..(base + from + count * stride) as u64;
 
     // ── Textures.
-    let snapshot_atlas = snapshot.then(|| atlas(pctx, layout.atlas, "vexart-filter-snapshot"));
+    let snapshot_atlas = (!snapshotted.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-snapshot"));
     let mid_atlas = (!blurred.is_empty()).then(|| atlas(pctx, layout.mid, "vexart-filter-intermediate"));
     let blur_atlas = (!blurred.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-blur"));
     let color_atlas = (!color_after_blur.is_empty() || !color_plain.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-colour"));
 
     let mut encoder = pctx.wgpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vexart-filter-batch-encoder") });
     let mut passes = 0u32;
-    // What the first blur (or colour) stage reads: the snapshot when there is one, else the image.
-    let source_bind_group = match (&snapshot_atlas, source) {
-        (Some(s), _) => &s.bind_group,
-        (None, Source::Image { bind_group }) => bind_group,
-        // Not reachable: a source made of targets always has its snapshot atlas.
-        (None, _) => return Err(Error::invalid("a snapshot batch has no snapshot atlas")),
+    // What the colour stage reads for a job that is not blurred: the snapshot, or the image itself.
+    let plain_bind_group = match (&snapshot_atlas, source) {
+        (Some(s), _) => Some(&s.bind_group),
+        (None, Source::Image { bind_group }) => Some(bind_group),
+        (None, _) => None,
     };
 
     if let Some(s) = &snapshot_atlas {
         let stride = std::mem::size_of::<ImageCopyInstance>();
         let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-snapshot-pass", &s.view);
         pass.set_pipeline(pctx.wgpu.pipelines.image_unpremultiply());
-        pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(snapshot_at, jobs.len(), stride)));
+        pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(snapshot_at, snapshotted.len(), stride)));
         match source {
             Source::Target { bind_group, .. } => {
                 pass.set_bind_group(0, bind_group, &[]);
-                pass.draw(0..6, 0..jobs.len() as u32);
+                pass.draw(0..6, 0..snapshotted.len() as u32);
             }
             // Same pass, one draw per target.
             Source::Targets { sources } => {
-                for (i, (bind_group, _)) in sources.iter().enumerate() {
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..6, i as u32..i as u32 + 1);
+                for (k, &i) in snapshotted.iter().enumerate() {
+                    pass.set_bind_group(0, &sources[i].0, &[]);
+                    pass.draw(0..6, k as u32..k as u32 + 1);
                 }
             }
             Source::Image { .. } => {}
@@ -367,8 +376,23 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
             let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-horizontal-pass", &mid.view);
             pass.set_pipeline(pctx.wgpu.pipelines.backdrop_blur_atlas());
             pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(horizontal_at, blurred.len(), stride)));
-            pass.set_bind_group(0, source_bind_group, &[]);
-            pass.draw(0..6, 0..blurred.len() as u32);
+            match source {
+                Source::Image { bind_group } => {
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw(0..6, 0..blurred.len() as u32);
+                }
+                Source::Target { bind_group, .. } => {
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw(0..6, 0..blurred.len() as u32);
+                }
+                // Same pass, one draw per target.
+                Source::Targets { sources } => {
+                    for (k, &i) in blurred.iter().enumerate() {
+                        pass.set_bind_group(0, &sources[i].0, &[]);
+                        pass.draw(0..6, k as u32..k as u32 + 1);
+                    }
+                }
+            }
         }
         {
             let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-vertical-pass", &out.view);
@@ -390,7 +414,8 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
         }
         if !color_plain.is_empty() {
             pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(color_at + color_after_blur.len() * stride, color_plain.len(), stride)));
-            pass.set_bind_group(0, source_bind_group, &[]);
+            let bind_group = plain_bind_group.ok_or_else(|| Error::invalid("a colour-only job has no source"))?;
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..6, 0..color_plain.len() as u32);
         }
         passes += 1;

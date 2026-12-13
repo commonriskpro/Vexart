@@ -170,6 +170,8 @@ const MAX_TAPS_PER_SIDE: u32 = 8;
 const MODE_HORIZONTAL_DIRECT: f32 = 0.0;
 const MODE_DOWNSAMPLE_HORIZONTAL: f32 = 1.0;
 pub(crate) const MODE_VERTICAL_UPSAMPLE: f32 = 2.0;
+const MODE_DOWNSAMPLE_HORIZONTAL_PREMULTIPLIED: f32 = 3.0;
+const MODE_HORIZONTAL_DIRECT_PREMULTIPLIED: f32 = 4.0;
 
 /// How a blur of one radius is evaluated: the Gaussian runs on a grid `factor` times coarser than
 /// the image, with the factor growing with the radius.
@@ -214,8 +216,17 @@ impl BlurPlan {
     /// The `(mode, grid factor)` of each pass, in drawing order (two of them): the
     /// shader's `mode` constants of the horizontal pass (which also downsamples when the grid is
     /// coarser than the image) and of the vertical one (which also upsamples).
-    pub(crate) fn modes(&self) -> [(f32, u32); 2] {
-        let first = if self.factor == 1 { MODE_HORIZONTAL_DIRECT } else { MODE_DOWNSAMPLE_HORIZONTAL };
+    ///
+    /// `premultiplied` says the source holds premultiplied colour (a rendered target, read as it
+    /// is) instead of a straight-alpha image: the horizontal pass then takes bilinear fetches
+    /// where the straight-alpha one loads and premultiplies texel by texel.
+    pub(crate) fn modes(&self, premultiplied: bool) -> [(f32, u32); 2] {
+        let first = match (self.factor == 1, premultiplied) {
+            (true, false) => MODE_HORIZONTAL_DIRECT,
+            (false, false) => MODE_DOWNSAMPLE_HORIZONTAL,
+            (true, true) => MODE_HORIZONTAL_DIRECT_PREMULTIPLIED,
+            (false, true) => MODE_DOWNSAMPLE_HORIZONTAL_PREMULTIPLIED,
+        };
         [(first, self.factor), (MODE_VERTICAL_UPSAMPLE, self.factor)]
     }
 }
@@ -415,8 +426,8 @@ mod plan_tests {
     fn test_blur_plan_picks_the_grid_from_the_radius_within_the_shader_tap_limit() {
         for (radius, factor, passes) in [(0.0, 1, 2), (4.0, 1, 2), (8.0, 1, 2), (8.5, 2, 2), (16.0, 2, 2), (17.0, 3, 2), (18.0, 3, 2), (24.0, 4, 2), (30.0, 5, 2), (32.0, 5, 2), (48.0, 5, 2)] {
             let plan = BlurPlan::new(radius);
-            assert_eq!((plan.factor, plan.modes().len()), (factor, passes), "radius {radius}");
-            assert!(plan.modes().iter().all(|&(_, f)| f == plan.factor));
+            assert_eq!((plan.factor, plan.modes(false).len()), (factor, passes), "radius {radius}");
+            assert!(plan.modes(false).iter().all(|&(_, f)| f == plan.factor));
             let taps = (plan.radius / plan.factor as f32).round() as u32;
             assert!(taps <= MAX_TAPS_PER_SIDE, "radius {radius}: {taps} taps");
         }

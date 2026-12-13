@@ -52,7 +52,7 @@ pub struct BackdropStats {
     /// Snapshots taken: each one is a copy of every captured box's region of the target (a
     /// capture takes one unless its boxes do not fit one texture).
     pub snapshots: u64,
-    /// Render passes the captures recorded (snapshot, blur and colour passes).
+    /// Render passes the captures recorded (the copy of colour-only boxes, blur and colour passes).
     pub passes: u64,
     /// Boxes drawn onto a target with `draw_backdrop`.
     pub draws: u64,
