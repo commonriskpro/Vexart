@@ -68,7 +68,7 @@ fn full_callback_and_region_readback_should_return_straight_alpha() {
     let callback = readback_full_with(&ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
         &bind_group, &storage, &readback, ReadbackPath::Staged, 64, 1, |bytes| bytes.to_vec());
     assert_eq!(callback, Some(full));
-    let mut pool = RegionalReadbackPool::new(&ctx.device, 1024 * 1024);
+    let mut pool = RegionalReadbackPool::new(&ctx.device, ctx.readback_path, 1024 * 1024);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut region = [0; 4];
     assert_eq!(readback_region(&mut pool, &ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
@@ -249,7 +249,7 @@ fn test_padded_row_formula() {
 fn readback_region_should_return_zero_when_dimensions_overflow() {
     let pctx = crate::paint::PaintContext::new();
     let mut dst = [0u8; 16];
-    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, pctx.wgpu.readback_path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
 
     // Case 1: w * h overflows u32
     let res1 = readback_region(
@@ -317,7 +317,7 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
 fn readback_region_should_return_zero_when_buffer_too_small_or_null() {
     let pctx = crate::paint::PaintContext::new();
     let mut dst = [0u8; 64];
-    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, pctx.wgpu.readback_path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
 
     // Buffer too small: 10 * 10 * 4 = 400 bytes needed, but capacity is 64
     let res = readback_region(
@@ -383,7 +383,7 @@ fn readback_region_gpu_unpremultiply_accurate() {
     );
 
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, pctx.wgpu.readback_path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
 
     // Read a 2x2 sub-region starting at (2, 1)
     let mut region_out = [0u8; 2 * 2 * 4];
@@ -408,43 +408,50 @@ fn readback_region_gpu_unpremultiply_accurate() {
 }
 
 #[test]
-fn test_regional_pool_initial_capacity_and_ping_pong() {
+fn test_regional_pool_initial_capacity_and_buffers_follow_the_path() {
     let pctx = crate::paint::PaintContext::new();
-    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, 512 * 512 * 4);
-    assert_eq!(pool.capacity_bytes, 1024 * 1024);
-    assert_eq!(pool.staging_index, 0);
-
-    let slot0 = pool.advance_staging_slot();
-    assert_eq!(slot0, 0);
-    assert_eq!(pool.staging_index, 1);
-
-    let slot1 = pool.advance_staging_slot();
-    assert_eq!(slot1, 1);
-    assert_eq!(pool.staging_index, 0);
-
-    let slot2 = pool.advance_staging_slot();
-    assert_eq!(slot2, 0);
-    assert_eq!(pool.staging_index, 1);
+    for path in [ReadbackPath::Staged, ReadbackPath::Mappable] {
+        if path == ReadbackPath::Mappable && pctx.wgpu.readback_path != ReadbackPath::Mappable {
+            continue;
+        }
+        let pool = RegionalReadbackPool::new(&pctx.wgpu.device, path, 512 * 512 * 4);
+        assert_eq!(pool.capacity_bytes, 1024 * 1024);
+        match path {
+            ReadbackPath::Staged => {
+                assert!(pool.staging_buffer.is_some());
+                assert_eq!(pool.gpu_bytes(), 2 * 1024 * 1024);
+            }
+            ReadbackPath::Mappable => {
+                assert!(pool.staging_buffer.is_none(), "the mappable path allocates no staging buffer");
+                assert_eq!(pool.gpu_bytes(), 1024 * 1024);
+            }
+        }
+    }
 }
 
 #[test]
-fn test_regional_pool_geometric_growth() {
+fn test_regional_pool_geometric_growth_is_bounded_by_the_target() {
     let pctx = crate::paint::PaintContext::new();
-    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, 1024 * 1024);
+    let path = pctx.wgpu.readback_path;
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, path, 1024 * 1024);
     assert_eq!(pool.capacity_bytes, 1024 * 1024);
 
-    // Growth request exceeding 1MB (e.g. 1024x1024x4 = 4MB)
-    let needed = 4 * 1024 * 1024;
-    pool.ensure_capacity(&pctx.wgpu.device, needed);
-    assert!(pool.capacity_bytes >= needed);
+    // A request past 1 MB doubles up to what it needs (4 MB) when the target is that big.
+    let target_bytes = 5 * 1024 * 1024;
+    pool.ensure_capacity(&pctx.wgpu.device, 4 * 1024 * 1024, target_bytes);
     assert_eq!(pool.capacity_bytes, 4 * 1024 * 1024);
     assert_eq!(pool.storage_buffer.size(), 4 * 1024 * 1024);
-    assert_eq!(pool.staging_buffers[0].size(), 4 * 1024 * 1024);
-    assert_eq!(pool.staging_buffers[1].size(), 4 * 1024 * 1024);
+    if let Some(staging) = pool.staging_buffer.as_ref() {
+        assert_eq!(staging.size(), 4 * 1024 * 1024);
+    }
 
-    // Subsequent request within capacity must not reallocate
-    pool.ensure_capacity(&pctx.wgpu.device, 2 * 1024 * 1024);
+    // Within capacity: no reallocation.
+    pool.ensure_capacity(&pctx.wgpu.device, 2 * 1024 * 1024, target_bytes);
     assert_eq!(pool.capacity_bytes, 4 * 1024 * 1024);
+
+    // Doubling would give 8 MB, but no region is larger than the 5 MB target.
+    pool.ensure_capacity(&pctx.wgpu.device, 4 * 1024 * 1024 + 4, target_bytes);
+    assert_eq!(pool.capacity_bytes, target_bytes);
 }
 
 #[test]
@@ -894,4 +901,157 @@ fn readback_path_defaults_to_the_adapter_capability() {
         pctx.wgpu.readback_path == ReadbackPath::Mappable,
         features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
     );
+}
+
+// ─── Regional readback pool: byte equivalence and lifecycle ───────────────────────────────
+
+/// Upload `pixels` to a fresh target of the paint context's current readback path.
+fn target_with(pctx: &mut crate::paint::PaintContext, pixels: &[u8], width: u32, height: u32) -> u64 {
+    let handle = crate::composite::target_create(pctx, width, height).unwrap();
+    let rec = pctx.targets.get(handle).unwrap();
+    pctx.wgpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &rec.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    handle
+}
+
+/// One region readback through the pool, as the partial emitter does it.
+fn region(pctx: &mut crate::paint::PaintContext, handle: u64, rect: [u32; 4]) -> Vec<u8> {
+    let bytes: Vec<u8> = rect.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut dst = vec![0xA5u8; (rect[2] * rect[3] * 4) as usize];
+    crate::composite::copy::readback_region_rgba(pctx, handle, &bytes, &mut dst).unwrap();
+    dst
+}
+
+/// The rows of `rect` cut out of a packed full frame `width` pixels wide.
+fn crop(full: &[u8], width: u32, rect: [u32; 4]) -> Vec<u8> {
+    let [x, y, w, h] = rect;
+    (y..y + h)
+        .flat_map(|row| {
+            let start = ((row * width + x) * 4) as usize;
+            full[start..start + (w * 4) as usize].iter().copied()
+        })
+        .collect()
+}
+
+fn supported_paths(pctx: &crate::paint::PaintContext) -> Vec<ReadbackPath> {
+    let mut paths = vec![ReadbackPath::Staged];
+    if pctx.wgpu.readback_path == ReadbackPath::Mappable {
+        paths.push(ReadbackPath::Mappable);
+    }
+    paths
+}
+
+#[test]
+fn region_readback_matches_the_full_readback_for_varying_rects_on_both_paths() {
+    let mut pctx = crate::paint::PaintContext::new();
+    let (width, height) = (1200u32, 900u32);
+    let mut state = 0x1234_5678_9ABC_DEF1u64;
+    let pixels = noise(&mut state, (width * height * 4) as usize);
+    let target_bytes = u64::from(width) * u64::from(height) * 4;
+    for path in supported_paths(&pctx) {
+        pctx.wgpu.force_readback_path(path);
+        let handle = target_with(&mut pctx, &pixels, width, height);
+        let mut reference = vec![0u8; pixels.len()];
+        crate::composite::readback_rgba(&mut pctx, handle, &mut reference).unwrap();
+        // Sizes shrink and grow frame to frame: past the pool's 1 MB start (growth), back to
+        // 1x1, whole target, odd widths and heights, thin strips.
+        let mut frames: Vec<Vec<[u32; 4]>> = vec![
+            vec![[3, 4, 1, 1]],
+            vec![[5, 7, 300, 200]],
+            vec![[100, 100, 1000, 700]],
+            vec![[0, 0, width, height]],
+            vec![[1, 1, 17, 3]],
+            vec![[0, 0, width, 1], [0, 899, width, 1], [0, 0, 1, height], [1199, 0, 1, height]],
+        ];
+        // Many rectangles in one frame, every readback of different size.
+        frames.push((0..24).map(|i| [i * 7, i * 5, 13 + i * 11, 9 + i * 7]).collect());
+        for frame in &frames {
+            for rect in frame {
+                assert_eq!(region(&mut pctx, handle, *rect), crop(&reference, width, *rect), "{path:?} {rect:?}");
+                let pool = pctx.regional_pool.as_ref().unwrap();
+                assert!(pool.capacity_bytes <= target_bytes.max(1024 * 1024), "pool outgrew its target");
+            }
+        }
+        crate::composite::target_destroy(&mut pctx, handle).unwrap();
+    }
+}
+
+#[test]
+fn region_pool_stops_growing_over_a_long_run_of_varying_sizes() {
+    let mut pctx = crate::paint::PaintContext::new();
+    let (width, height) = (640u32, 480u32);
+    let mut state = 0x0DDB_1A5E_5BAD_5EEDu64;
+    let pixels = noise(&mut state, (width * height * 4) as usize);
+    let handle = target_with(&mut pctx, &pixels, width, height);
+    let mut peak = 0u64;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |bound: u32| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 33) as u32 % bound
+    };
+    for _ in 0..600 {
+        let (w, h) = (1 + next(width), 1 + next(height));
+        let (x, y) = (next(width - w + 1), next(height - h + 1));
+        let _ = region(&mut pctx, handle, [x, y, w, h]);
+        peak = peak.max(pctx.regional_pool.as_ref().unwrap().gpu_bytes());
+    }
+    let settled = pctx.regional_pool.as_ref().unwrap().gpu_bytes();
+    // The pool started at 1 MB and the target is 1.2 MB: it grew once, to the target's size, and
+    // never past it (storage, plus staging on the staged path).
+    assert_eq!(settled, peak);
+    let buffers = if pctx.regional_pool.as_ref().unwrap().staging_buffer.is_some() { 2 } else { 1 };
+    assert_eq!(settled, buffers * u64::from(width) * u64::from(height) * 4);
+    for _ in 0..600 {
+        let (w, h) = (1 + next(width), 1 + next(height));
+        let _ = region(&mut pctx, handle, [0, 0, w, h]);
+    }
+    assert_eq!(pctx.regional_pool.as_ref().unwrap().gpu_bytes(), settled);
+    crate::composite::target_destroy(&mut pctx, handle).unwrap();
+}
+
+#[test]
+fn region_pool_is_released_with_the_target_that_sized_it_and_by_trim() {
+    let mut pctx = crate::paint::PaintContext::new();
+    let mut state = 0xFEED_FACE_CAFE_BEEFu64;
+    let (big_w, big_h) = (1000u32, 800u32);
+    let (small_w, small_h) = (64u32, 64u32);
+    let big = target_with(&mut pctx, &noise(&mut state, (big_w * big_h * 4) as usize), big_w, big_h);
+    let small = target_with(&mut pctx, &noise(&mut state, (small_w * small_h * 4) as usize), small_w, small_h);
+
+    // A region of the big target grows the pool past the 1 MB it starts with.
+    let _ = region(&mut pctx, big, [0, 0, big_w, big_h]);
+    assert!(pctx.regional_pool.as_ref().unwrap().capacity_bytes > RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+
+    // Destroying the small target changes nothing: the big one can still ask for the pool.
+    crate::composite::target_destroy(&mut pctx, small).unwrap();
+    assert!(pctx.regional_pool.is_some());
+
+    // A resize (the old target destroyed once its replacement exists) releases what only the old
+    // size needed; the replacement's first region readback builds a pool of its own size.
+    let replacement = target_with(&mut pctx, &noise(&mut state, (small_w * small_h * 4) as usize), small_w, small_h);
+    crate::composite::target_destroy(&mut pctx, big).unwrap();
+    assert!(pctx.regional_pool.is_none(), "the pool outlived the target that sized it");
+    let _ = region(&mut pctx, replacement, [0, 0, small_w, small_h]);
+    assert_eq!(pctx.regional_pool.as_ref().unwrap().capacity_bytes, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+
+    // Switching readback path rebuilds the pool for the new path instead of mixing buffers.
+    for path in supported_paths(&pctx) {
+        pctx.wgpu.force_readback_path(path);
+        let _ = region(&mut pctx, replacement, [0, 0, small_w, small_h]);
+        let pool = pctx.regional_pool.as_ref().unwrap();
+        assert_eq!(pool.path(), path);
+        assert_eq!(pool.staging_buffer.is_some(), path == ReadbackPath::Staged);
+    }
+    crate::composite::target_destroy(&mut pctx, replacement).unwrap();
 }

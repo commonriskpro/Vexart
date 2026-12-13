@@ -44,6 +44,7 @@ pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()>
             height,
             current_frame,
         );
+        pctx.shrink_regional_pool();
         Ok(())
     } else {
         Err(Error::InvalidHandle)

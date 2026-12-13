@@ -352,15 +352,28 @@ impl PaintContext {
         }
     }
 
-    /// Ensure regional readback pool is allocated and return a mutable reference.
+    /// The regional readback pool, created on first use for this device's readback path (and
+    /// rebuilt if that path changed, which only a test can do).
     pub(crate) fn ensure_regional_pool(&mut self) -> &mut crate::composite::readback::RegionalReadbackPool {
-        if self.regional_pool.is_none() {
-            self.regional_pool = Some(crate::composite::readback::RegionalReadbackPool::new(
-                &self.wgpu.device,
-                crate::composite::readback::RegionalReadbackPool::DEFAULT_CAPACITY_BYTES,
-            ));
+        use crate::composite::readback::RegionalReadbackPool;
+        let path = self.wgpu.readback_path;
+        if self.regional_pool.as_ref().is_some_and(|pool| pool.path() != path) {
+            self.regional_pool = None;
         }
-        self.regional_pool.as_mut().unwrap()
+        let device = &self.wgpu.device;
+        self.regional_pool
+            .get_or_insert_with(|| RegionalReadbackPool::new(device, path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES))
+    }
+
+    /// Release the regional readback pool when it holds more than any live target could ask
+    /// of it (a region is at most a whole target), so destroying or replacing the largest
+    /// target (a resize) gives the memory back. Called whenever a target goes away.
+    pub(crate) fn shrink_regional_pool(&mut self) {
+        use crate::composite::readback::RegionalReadbackPool;
+        let bound = self.targets.largest_bytes().max(RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+        if self.regional_pool.as_ref().is_some_and(|pool| pool.capacity_bytes > bound) {
+            self.regional_pool = None;
+        }
     }
 
     /// Allocate space in the persistent vertex buffer, aligning to 16 bytes.

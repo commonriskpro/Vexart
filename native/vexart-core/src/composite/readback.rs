@@ -354,25 +354,33 @@ impl<B: BufferUnmap> Drop for UnmapGuard<'_, B> {
     }
 }
 
-/// Reusable GPU buffer pool for regional readback passes (partial emission).
+/// The GPU buffers of regional readback passes (partial emission), owned by the paint context.
 ///
-/// Eliminates per-frame buffer allocation thrashing (uniform, storage, and staging)
-/// and enables double-buffering ping-pong across regional damage dispatches.
+/// A region readback is synchronous (submit, wait, consume, unmap), so one set of buffers is
+/// enough: the uniform buffer, the storage buffer the compute pass writes and, on the
+/// `Staged` path only, the `MAP_READ` staging buffer it is copied into. On the `Mappable`
+/// path (the same `ReadbackPath` the full-frame readback uses) the storage buffer is itself
+/// mapped, so there is no staging buffer and no GPU copy.
+///
+/// Lifetime: the buffers are created on the first region readback and grow, geometrically,
+/// only when a region needs more than they hold; they never grow past the target being read
+/// (a region is at most the whole target). `Context::trim` drops the pool, and so does the
+/// paint context; the next region readback builds it again.
 pub(crate) struct RegionalReadbackPool {
+    path: ReadbackPath,
     pub(crate) uniform_buffer: wgpu::Buffer,
     pub(crate) storage_buffer: wgpu::Buffer,
-    pub(crate) staging_buffers: [wgpu::Buffer; 2],
-    pub(crate) staging_rx: [Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>; 2],
-    pub(crate) staging_index: usize,
+    /// `Some` on the `Staged` path, `None` on the `Mappable` path.
+    pub(crate) staging_buffer: Option<wgpu::Buffer>,
     pub(crate) capacity_bytes: u64,
 }
 
 impl RegionalReadbackPool {
-    /// Default initial capacity: 1MB (512x512x4 RGBA bytes).
+    /// Smallest capacity a pool is created with: 1 MB (512x512x4 RGBA bytes).
     pub(crate) const DEFAULT_CAPACITY_BYTES: u64 = 512 * 512 * 4;
 
-    /// Create a new regional readback pool with the specified initial capacity.
-    pub(crate) fn new(device: &wgpu::Device, initial_capacity_bytes: u64) -> Self {
+    /// Create a pool for `path` with at least `initial_capacity_bytes` of capacity.
+    pub(crate) fn new(device: &wgpu::Device, path: ReadbackPath, initial_capacity_bytes: u64) -> Self {
         let capacity = initial_capacity_bytes.max(1024 * 1024);
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vexart-regional-pool-uniform-buffer"),
@@ -380,89 +388,58 @@ impl RegionalReadbackPool {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let storage_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vexart-regional-pool-storage-buffer"),
-            size: capacity,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let staging_buffers = [
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vexart-regional-pool-staging-buffer-0"),
-                size: capacity,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vexart-regional-pool-staging-buffer-1"),
-                size: capacity,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-        ];
-
-        Self {
-            uniform_buffer,
-            storage_buffer,
-            staging_buffers,
-            staging_rx: [None, None],
-            staging_index: 0,
-            capacity_bytes: capacity,
-        }
+        let (storage_buffer, staging_buffer) = Self::create_data_buffers(device, path, capacity);
+        Self { path, uniform_buffer, storage_buffer, staging_buffer, capacity_bytes: capacity }
     }
 
-    /// Ensure buffers have at least needed_bytes capacity, geometrically growing if necessary.
-    pub(crate) fn ensure_capacity(&mut self, device: &wgpu::Device, needed_bytes: u64) {
+    fn create_data_buffers(device: &wgpu::Device, path: ReadbackPath, size: u64) -> (wgpu::Buffer, Option<wgpu::Buffer>) {
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vexart-regional-pool-storage-buffer"),
+            size,
+            usage: path.storage_usage(),
+            mapped_at_creation: false,
+        });
+        let staging = (path == ReadbackPath::Staged).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vexart-regional-pool-staging-buffer"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        (storage, staging)
+    }
+
+    /// The readback path the pool's buffers were made for.
+    pub(crate) fn path(&self) -> ReadbackPath {
+        self.path
+    }
+
+    /// GPU bytes the pool holds.
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        self.storage_buffer.size() + self.staging_buffer.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+
+    /// The buffer a readback maps.
+    fn mapped_buffer(&self) -> &wgpu::Buffer {
+        self.path.mapped_buffer(&self.storage_buffer, self.staging_buffer.as_ref()).unwrap_or(&self.storage_buffer)
+    }
+
+    /// Ensure the buffers hold at least `needed_bytes`, growing geometrically but never past
+    /// `limit_bytes` (the size of the target being read, which bounds every region of it).
+    pub(crate) fn ensure_capacity(&mut self, device: &wgpu::Device, needed_bytes: u64, limit_bytes: u64) {
         if needed_bytes <= self.capacity_bytes {
             return;
         }
-
         let mut new_capacity = self.capacity_bytes.max(1024 * 1024);
         while new_capacity < needed_bytes {
-            new_capacity = match new_capacity.checked_mul(2) {
-                Some(cap) => cap,
-                None => {
-                    new_capacity = needed_bytes;
-                    break;
-                }
-            };
+            new_capacity = new_capacity.saturating_mul(2);
         }
-
-        self.storage_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vexart-regional-pool-storage-buffer"),
-            size: new_capacity,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        self.staging_buffers = [
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vexart-regional-pool-staging-buffer-0"),
-                size: new_capacity,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vexart-regional-pool-staging-buffer-1"),
-                size: new_capacity,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-        ];
-
-        self.staging_rx = [None, None];
-        self.staging_index = 0;
+        new_capacity = new_capacity.min(limit_bytes.max(needed_bytes));
+        let (storage, staging) = Self::create_data_buffers(device, self.path, new_capacity);
+        self.storage_buffer = storage;
+        self.staging_buffer = staging;
         self.capacity_bytes = new_capacity;
-    }
-
-    /// Advance the ping-pong staging slot (alternating 0 and 1) and reset the slot's receiver.
-    pub(crate) fn advance_staging_slot(&mut self) -> usize {
-        let slot = self.staging_index;
-        self.staging_index = (self.staging_index + 1) % 2;
-        self.staging_rx[slot] = None;
-        slot
     }
 }
 
@@ -502,7 +479,7 @@ where
     let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let needed_u64 = needed as u64;
 
-    pool.ensure_capacity(device, needed_u64);
+    pool.ensure_capacity(device, needed_u64, u64::from(target_width) * u64::from(target_height) * 4);
 
     let uniforms: [u32; 4] = [w, h, x, y];
     queue.write_buffer(&pool.uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
@@ -542,19 +519,17 @@ where
         cpass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     }
 
-    let slot = pool.advance_staging_slot();
-    encoder.copy_buffer_to_buffer(&pool.storage_buffer, 0, &pool.staging_buffers[slot], 0, needed_u64);
+    if let Some(staging) = pool.staging_buffer.as_ref() {
+        encoder.copy_buffer_to_buffer(&pool.storage_buffer, 0, staging, 0, needed_u64);
+    }
     queue.submit(std::iter::once(encoder.finish()));
 
-    let slice = pool.staging_buffers[slot].slice(..);
+    let mapped = pool.mapped_buffer();
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
+    mapped.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    pool.staging_rx[slot] = Some(rx);
-
-    let rx = pool.staging_rx[slot].take()?;
-    consume_staging_slot(device, &pool.staging_buffers[slot], rx, needed, callback)
+    consume_staging_slot(device, mapped, rx, needed, callback)
 }
 
 /// Region GPU→CPU readback using compute unpremultiply+pack shader.

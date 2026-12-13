@@ -404,7 +404,7 @@ impl Context {
             Some(paint) => {
                 let pooled = paint.texture_pool.total_bytes as u64;
                 paint.texture_pool.clear();
-                let regional = paint.regional_pool.take().map_or(0, |pool| pool.capacity_bytes * 3);
+                let regional = paint.regional_pool.take().map_or(0, |pool| pool.gpu_bytes());
                 let readback = paint.targets.release_readback_buffers();
                 pooled + regional + readback
             }
@@ -658,9 +658,9 @@ impl Context {
         composite::image_mask_rounded_rect(paint, image.0, mask).map(ImageId)
     }
 
-    /// Snapshot the pixels under `boxes` of `target` and filter each box's region: one copy of the
-    /// target shared by every box, a few render passes for all of them (a blur-only set is three,
-    /// however many boxes it has). The images are drawn onto the target with
+    /// Filter the pixels under `boxes` of `target`, each box's region: a few render passes for all
+    /// of them (a blur-only set is two, however many boxes it has; the blur reads the target as it
+    /// is, and a box that only has a colour filter is copied to straight alpha first, one more pass). The images are drawn onto the target with
     /// [`draw_backdrop`](Self::draw_backdrop), in paint order, and released with
     /// [`release_backdrops`](Self::release_backdrops).
     ///
@@ -697,8 +697,8 @@ impl Context {
         composite::backdrop::release(paint, set.0)
     }
 
-    /// Filter finished offscreen surfaces together: one snapshot of all of them, a few render passes
-    /// for all of them (a blur-only batch is three, however many surfaces it has). Each surface is
+    /// Filter finished offscreen surfaces together: a few render passes
+    /// for all of them (a blur-only batch is two, however many surfaces it has). Each surface is
     /// drawn with [`draw_filtered_surface`](Self::draw_filtered_surface), in paint order, and the
     /// set is released with [`release_backdrops`](Self::release_backdrops).
     ///
