@@ -53,7 +53,7 @@ use crate::error::{Error, Result};
 use crate::kitty::partial::PartialEmit;
 use crate::kitty::transport::{Transport, TransportMode};
 use crate::kitty::writer::Sink;
-use crate::paint::{Color, CommandBuffer, Dispatch, LoadMode, PaintContext};
+use crate::paint::{Color, CommandBuffer, Dispatch, GpuStats, LoadMode, PaintContext};
 use crate::types::FrameStats;
 
 pub use partial::Recomposed;
@@ -418,10 +418,29 @@ impl Context {
         composite::target_begin_layer(paint, target.0, load)
     }
 
-    /// End the active layer and submit its GPU work.
+    /// End the active layer. Its GPU work is recorded into the frame's command encoder together
+    /// with every other layer, composite and readback of the frame, and submitted once: by the
+    /// readback that presents the frame (`present`, `readback_rgba`), by `flush`, or by
+    /// `advance_presentation_frame` at the latest. Nothing is submitted here.
     pub fn end_layer(&mut self, target: TargetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::target_end_layer(paint, target.0)
+    }
+
+    /// Submit what the frame has recorded so far (layers, composites, filters, copies) without
+    /// reading anything back. The presenting calls do this themselves; call it to bound the
+    /// latency of GPU work that is not presented, or to make a frame's GPU work start early.
+    /// A layer that is still open stays open: only what it has recorded is submitted.
+    pub fn flush(&mut self) -> Result<()> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        paint.submit_recorded();
+        Ok(())
+    }
+
+    /// What the context has submitted, recorded and uploaded since it was created (cumulative:
+    /// take a reading before and after a frame and use [`GpuStats::since`]). Zeroes without a GPU.
+    pub fn gpu_stats(&self) -> GpuStats {
+        self.paint.as_ref().map_or_else(GpuStats::default, |paint| paint.gpu_stats())
     }
 
     /// Set the hardware scissor rectangle of a target.

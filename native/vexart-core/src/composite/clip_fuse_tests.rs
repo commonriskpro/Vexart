@@ -27,7 +27,9 @@ fn write_tex(pctx: &PaintContext, target: u64, data: &[u8], w: u32, h: u32) {
     );
 }
 
-fn read_tex(pctx: &PaintContext, target: u64, w: u32, h: u32) -> Vec<u8> {
+fn read_tex(pctx: &mut PaintContext, target: u64, w: u32, h: u32) -> Vec<u8> {
+    // The copy below is submitted on its own: what the frame recorded goes first.
+    pctx.submit_recorded();
     let rec = pctx.targets.get(target).unwrap();
     let bpr = (w * 4 + 255) & !255;
     let buf = pctx.wgpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -172,7 +174,7 @@ fn consumed_source_is_not_reused_before_submit() {
     write_tex(&pctx, s3, &c, w, h);
     composite_render_clipped_region(&mut pctx, d, s2, ClippedRegion { dest_x: w, dest_y: 0, w, h, src_x: 0, src_y: 0 }).unwrap();
     target_end_layer(&mut pctx, d).unwrap();
-    let out = read_tex(&pctx, d, 64, 32);
+    let out = read_tex(&mut pctx, d, 64, 32);
     assert_eq!(&out[0..4], &[255, 0, 0, 255]);
     assert_eq!(&out[(w as usize) * 4..(w as usize) * 4 + 4], &[0, 0, 255, 255]);
     // Errors leave ownership with the caller.

@@ -111,9 +111,10 @@ fn boxes_captured_together_look_like_boxes_captured_alone() {
     context.release_backdrops(set).expect("release");
     let shared = finish(&mut context, target);
     let together = since(before, &context);
-    // One snapshot; snapshot, horizontal blur, vertical blur and colour pass. The inert box draws
-    // nothing.
-    assert_eq!((together.captures, together.snapshots, together.passes), (1, 1, 4), "{together:?}");
+    // One snapshot; snapshot, first blur pass (horizontal, or the box average down to the grid),
+    // the Gaussian on the grid in two passes (for the wide blurs: this set has radii 16 and 10),
+    // last blur pass (vertical, or the upsample) and colour pass. The inert box draws nothing.
+    assert_eq!((together.captures, together.snapshots, together.passes), (1, 1, 6), "{together:?}");
     assert_eq!(together.draws, 4);
 
     let before = context.backdrop_stats();

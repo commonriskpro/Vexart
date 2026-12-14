@@ -35,6 +35,8 @@ pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()>
         return Err(Error::invalid("target handle must be non-zero"));
     }
     if let Some(rec) = pctx.targets.remove(handle) {
+        // A pass of the frame that draws into the target ends before its texture goes to the pool.
+        pctx.recorder.close_pass_of(handle);
         let (texture, view, width, height) = rec.into_texture_and_view();
         let current_frame = pctx.frame;
         pctx.texture_pool.release(
@@ -51,7 +53,7 @@ pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()>
     }
 }
 
-/// Begin a layer on a target: create CommandEncoder for subsequent dispatch calls.
+/// Begin a layer on a target: its draws are recorded into the frame's encoder until the layer ends.
 pub(crate) fn target_begin_layer(
     pctx: &mut PaintContext,
     handle: u64,
@@ -60,36 +62,29 @@ pub(crate) fn target_begin_layer(
     if handle == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
-    // Extract device pointer before borrowing pctx.targets.
-    // SAFETY: pctx.wgpu.device is stable; the raw pointer is valid for this call.
-    let device_ptr: *const wgpu::Device = &pctx.wgpu.device as *const wgpu::Device;
-    pctx.targets
-        .begin_layer(unsafe { &*device_ptr }, handle, load)
+    pctx.targets.begin_layer(handle, load)
 }
 
-/// End a layer: submit the encoder to the queue and return the target to rested state.
+/// End a layer and return the target to rested state. The layer's work stays recorded in the
+/// frame's encoder, which is submitted once, when the frame is presented (`submit_recorded`).
 pub(crate) fn target_end_layer(pctx: &mut PaintContext, handle: u64) -> Result<()> {
     if handle == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
-    // Extract queue pointer before borrowing pctx.targets.
-    // SAFETY: pctx.wgpu.queue is stable; the raw pointer is valid for this call.
-    let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue as *const wgpu::Queue;
-    let res = pctx.targets.end_layer(unsafe { &*queue_ptr }, handle).map(|ended| {
-        let current_frame = pctx.frame;
-        for rec in ended.retained {
-            let (texture, view, width, height) = rec.into_texture_and_view();
-            pctx.texture_pool
-                .release(texture, view, width, height, current_frame);
-        }
-        // The submission samples the atlases of the backdrop sets it drew: a release that
-        // asked to wait for it completes now.
-        for set in ended.backdrop_sets {
-            crate::composite::backdrop::layer_ended(pctx, set);
-        }
-    });
-    pctx.on_frame_complete();
-    res
+    let PaintContext { targets, recorder, wgpu, .. } = pctx;
+    let ended = targets.end_layer(recorder, &wgpu.device, handle)?;
+    let current_frame = pctx.frame;
+    for rec in ended.retained {
+        let (texture, view, width, height) = rec.into_texture_and_view();
+        pctx.texture_pool
+            .release(texture, view, width, height, current_frame);
+    }
+    // The passes recorded for the layer sampled the atlases of the backdrop sets it drew: a
+    // release that asked to wait for the layer completes now.
+    for set in ended.backdrop_sets {
+        crate::composite::backdrop::layer_ended(pctx, set);
+    }
+    Ok(())
 }
 
 /// Set hardware scissor rectangle on an offscreen render target.

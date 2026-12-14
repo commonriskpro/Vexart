@@ -27,15 +27,19 @@ pub(crate) const SHM_RING_SLOTS: usize = 3;
 // stride.
 static NEXT_RING_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// A slot in the POSIX SHM ring buffer.
+/// A slot in the POSIX SHM ring buffer: the segments of one presentation. A whole frame is one
+/// segment; a frame sent as patches is one segment per rectangle, because the terminal unlinks
+/// a segment by name as soon as it has read it, so one segment cannot carry two escapes.
 #[derive(Debug)]
 pub(crate) struct ShmRingSlot {
     pub(crate) slot_index: usize,
+    /// Generation of the slot's first segment (each segment takes the next one for its name).
     pub(crate) generation: u64,
-    /// The segment's name while it awaits the terminal. The slot keeps no descriptor and no
-    /// mapping: both are released as soon as the frame is written, because a descriptor or
-    /// mapping on an unlinked segment would keep its pages alive after the terminal is done.
-    pub(crate) name: Option<CString>,
+    /// The names of the slot's segments while they await the terminal. The slot keeps no
+    /// descriptor and no mapping: both are released as soon as the frame is written, because
+    /// a descriptor or mapping on an unlinked segment would keep its pages alive after the
+    /// terminal is done.
+    pub(crate) names: Vec<CString>,
     pub(crate) in_use: bool,
     pub(crate) handle: u64,
 }
@@ -50,14 +54,16 @@ impl ShmRingSlot {
         Self {
             slot_index,
             generation: 0,
-            name: None,
+            names: Vec::new(),
             in_use: false,
             handle: 0,
         }
     }
 }
 
-/// Fixed-pool Ring Buffer (N = 3 slots) for Kitty SHM segments.
+/// Fixed-pool Ring Buffer (N = 3 slots, each holding the segments of one presentation) for
+/// Kitty SHM segments. Bounds the presentations in flight, not the segments: a frame of k
+/// patches holds one slot and k segments.
 pub(crate) struct ShmRingBuffer {
     slots: [ShmRingSlot; SHM_RING_SLOTS],
     current: usize,
@@ -103,14 +109,22 @@ impl ShmRingBuffer {
         for offset in 1..=SHM_RING_SLOTS {
             let index = (self.current + offset) % SHM_RING_SLOTS;
             let slot = &self.slots[index];
-            if let Some(name) = &slot.name {
+            let mut awaiting = false;
+            for name in &slot.names {
                 match posix_shm_probe(name.as_c_str()) {
-                    Ok(true) => continue,
-                    Ok(false) => {},
+                    // The terminal has not read this segment yet: the slot is still busy.
+                    Ok(true) => {
+                        awaiting = true;
+                        break;
+                    }
+                    Ok(false) => {}
                     Err(error) => {
                         return Err(Error::transport(format!("SHM consumption probe failed: {error}")));
                     }
                 }
+            }
+            if awaiting {
+                continue;
             }
             available = Some(index);
             break;
@@ -120,16 +134,45 @@ impl ShmRingBuffer {
         };
         self.current = slot_idx;
         let slot = &mut self.slots[slot_idx];
-        slot.name = None;
+        slot.names.clear();
         slot.in_use = false;
+        let name = Self::create_segment(slot, len, fill)?;
+        let handle_id = *next_handle;
+        *next_handle += 1;
+        slot.handle = handle_id;
+        slot.in_use = true;
+        Ok((slot_idx, name))
+    }
 
-        slot.generation = NEXT_RING_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    /// Add one more `len`-byte segment, written by `fill`, to the presentation that holds
+    /// `slot_idx` (claimed by `acquire_with`), and return its name. Failing leaves the slot
+    /// as it was; the caller releases the whole presentation with `fail_closed`.
+    pub(crate) fn append_with(
+        &mut self,
+        slot_idx: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<CString, Error> {
+        if len == 0 {
+            return Err(Error::invalid("SHM payload must be non-empty"));
+        }
+        if len > u32::MAX as usize {
+            return Err(Error::invalid("SHM payload exceeds u32 bound"));
+        }
+        let slot = self.slots.get_mut(slot_idx).ok_or_else(|| Error::invalid("SHM ring slot out of range"))?;
+        Self::create_segment(slot, len, fill)
+    }
+
+    /// Create a fresh segment named for `slot` with the process's next generation, size it, map
+    /// it, let `fill` write it, release the mapping and descriptor, and record its name in the
+    /// slot. The segment lives on under its name until the terminal unlinks it.
+    fn create_segment(slot: &mut ShmRingSlot, len: usize, fill: impl FnOnce(&mut [u8])) -> Result<CString, Error> {
+        let generation = NEXT_RING_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if slot.names.is_empty() {
+            slot.generation = generation;
+        }
         let pid = std::process::id();
-        let name_str = format!(
-            "/vx-{pid:x}-s{:x}-g{:x}",
-            slot.slot_index,
-            (slot.generation & 0xffff_ffff) as u32
-        );
+        let name_str = format!("/vx-{pid:x}-s{:x}-g{:x}", slot.slot_index, (generation & 0xffff_ffff) as u32);
         if name_str.len() > 31 {
             return Err(Error::transport("SHM ring buffer name exceeds 31 bytes"));
         }
@@ -197,13 +240,8 @@ impl ShmRingBuffer {
         }
         drop(fd);
 
-        let handle_id = *next_handle;
-        *next_handle += 1;
-        slot.handle = handle_id;
-        slot.name = Some(c_name.clone());
-        slot.in_use = true;
-
-        Ok((slot_idx, c_name))
+        slot.names.push(c_name.clone());
+        Ok(c_name)
     }
 
     pub(crate) fn mark_in_flight(&mut self, slot_index: usize) {
@@ -214,7 +252,7 @@ impl ShmRingBuffer {
 
     pub(crate) fn fail_closed(&mut self, slot_index: usize) {
         if let Some(slot) = self.slots.get_mut(slot_index) {
-            if let Some(ref name) = slot.name.take() {
+            for name in slot.names.drain(..) {
                 let _ = posix_shm_unlink(name.as_c_str());
             }
             slot.in_use = false;
@@ -223,7 +261,7 @@ impl ShmRingBuffer {
 
     pub(crate) fn cleanup_all(&mut self) {
         for slot in &mut self.slots {
-            if let Some(ref name) = slot.name.take() {
+            for name in slot.names.drain(..) {
                 let _ = posix_shm_unlink(name.as_c_str());
             }
             slot.in_use = false;
@@ -231,13 +269,10 @@ impl ShmRingBuffer {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        for slot in &self.slots {
-            if let Some(ref name) = slot.name {
-                match posix_shm_probe(name.as_c_str()) {
-                    Ok(true) => return false,
-                    Ok(false) => continue,
-                    Err(_) => return false,
-                }
+        for name in self.slots.iter().flat_map(|slot| &slot.names) {
+            match posix_shm_probe(name.as_c_str()) {
+                Ok(true) | Err(_) => return false,
+                Ok(false) => {}
             }
         }
         true

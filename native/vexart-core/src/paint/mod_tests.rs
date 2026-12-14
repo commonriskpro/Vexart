@@ -403,6 +403,9 @@ fn nested_layer_submission_should_preserve_pending_vertex_allocations() {
     ctx.dispatch(inner, &graph).unwrap();
     ctx.dispatch(outer, &graph).unwrap();
     crate::composite::target_end_layer(&mut ctx, outer).unwrap();
+    // Nothing is submitted by ending layers: the frame's ranges are released by its submission.
+    assert_ne!(ctx.vertex_buffer_offset, 0);
+    ctx.submit_recorded();
     assert_eq!(ctx.vertex_buffer_offset, 0);
     let mut pixels = vec![0; 64 * 64 * 4];
     crate::composite::readback_rgba(&mut ctx, outer, &mut pixels).unwrap();
@@ -448,7 +451,9 @@ fn test_dispatch_multi_batch_pipeline_switching_and_ring_reset() {
     let stats = ctx.dispatch(0, &buf).expect("dispatch succeeds").stats;
     assert_eq!(stats.draw_calls, 3);
     assert_eq!(stats.primitives, 3);
-    // Offset must be reset to 0 by on_frame_complete() in standalone dispatch
+    // The standalone pass is recorded, not submitted: the submission releases the ranges.
+    assert_ne!(ctx.vertex_buffer_offset, 0);
+    ctx.submit_recorded();
     assert_eq!(ctx.vertex_buffer_offset, 0);
 }
 
@@ -463,7 +468,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     {
         let rec = ctx.targets.get(target).unwrap();
         let layer = rec.active_layer.as_ref().unwrap();
-        assert!(layer.pass.is_none(), "Render pass must start as None (lazy creation)");
+        assert!(ctx.recorder.open_target().is_none(), "Render pass must start as None (lazy creation)");
         assert!(layer.first_pass, "first_pass flag must be true initially");
     }
 
@@ -489,7 +494,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     {
         let rec = ctx.targets.get(target).unwrap();
         let layer = rec.active_layer.as_ref().unwrap();
-        assert!(layer.pass.is_some(), "Render pass must be Some after first dispatch");
+        assert_eq!(ctx.recorder.open_target(), Some(target), "Render pass must be Some after first dispatch");
         assert!(!layer.first_pass, "first_pass must be false after first pass creation");
     }
 
@@ -519,7 +524,7 @@ fn test_persistent_render_pass_across_layer_dispatches() {
     {
         let rec = ctx.targets.get(target).unwrap();
         let layer = rec.active_layer.as_ref().unwrap();
-        assert!(layer.pass.is_some(), "Render pass must persist across dispatches");
+        assert_eq!(ctx.recorder.open_target(), Some(target), "Render pass must persist across dispatches");
     }
 
     // 5. Reset scissor
@@ -651,4 +656,74 @@ fn test_instream_scissor_dispatch_lifecycle() {
     assert_eq!(&pixels[right_pixel_idx..right_pixel_idx + 4], &[0, 255, 0, 255]);
 
     crate::composite::target_destroy(&mut ctx, target).unwrap();
+}
+
+/// A rect instance covering the whole target, as a graph.
+#[cfg(feature = "gpu-tests")]
+fn full_rect_graph() -> Vec<u8> {
+    let red = instances::BridgeShapeRectInstance { x: -1.0, y: 1.0, w: 2.0, h: -2.0, fill_r: 1.0, fill_a: 1.0, has_fill: 1.0, ..Default::default() };
+    make_graph_buf(1, bytemuck::bytes_of(&red))
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn staged_ranges_reach_the_gpu_in_one_write_per_submission() {
+    let mut ctx = PaintContext::new();
+    let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
+    let before = ctx.gpu_stats();
+    crate::composite::target_begin_layer(&mut ctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    for _ in 0..5 {
+        ctx.dispatch(target, &full_rect_graph()).unwrap();
+    }
+    crate::composite::target_end_layer(&mut ctx, target).unwrap();
+    // Five ranges are allocated, none of them written yet.
+    assert_eq!(ctx.gpu_stats().since(before).uploads, 0);
+    assert!(ctx.staged.len() >= 5 * std::mem::size_of::<instances::BridgeShapeRectInstance>());
+    ctx.submit_recorded();
+    let cost = ctx.gpu_stats().since(before);
+    assert_eq!((cost.submits, cost.uploads), (1, 1), "{cost:?}");
+    assert_eq!(cost.upload_bytes as usize, ctx.staged_flushed.max(cost.upload_bytes as usize));
+    // The submission released the frame's ranges and its mirror; an empty one costs nothing.
+    assert_eq!((ctx.vertex_buffer_offset, ctx.staged.len(), ctx.staged_flushed), (0, 0, 0));
+    ctx.submit_recorded();
+    assert_eq!(ctx.gpu_stats().since(before), cost);
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn growing_the_upload_buffer_mid_frame_flushes_into_the_buffer_the_passes_use() {
+    let mut ctx = PaintContext::new();
+    let first = ctx.alloc_vertex_space(1024);
+    ctx.stage_upload(first, &[7u8; 1024]);
+    let grown = ctx.alloc_vertex_space(BASE_VERTEX_BUFFER_CAPACITY + 512);
+    assert!(ctx.vertex_buffer_capacity > BASE_VERTEX_BUFFER_CAPACITY);
+    assert_eq!(ctx.gpu_stats().uploads, 1, "what was staged before the growth is written to the old buffer");
+    ctx.stage_upload(grown, &[9u8; 512]);
+    ctx.flush_uploads();
+    assert_eq!(ctx.gpu_stats().uploads, 2, "the rest goes to the new buffer, once");
+    ctx.flush_uploads();
+    assert_eq!(ctx.gpu_stats().uploads, 2, "a flush with nothing new staged writes nothing");
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn the_upload_buffer_decays_after_small_frames_and_dropping_releases_unsubmitted_work() {
+    let mut ctx = PaintContext::new();
+    ctx.alloc_vertex_space(BASE_VERTEX_BUFFER_CAPACITY + 512);
+    ctx.submit_recorded();
+    let grown = ctx.vertex_buffer_capacity;
+    assert!(grown > BASE_VERTEX_BUFFER_CAPACITY);
+    for _ in 0..VERTEX_BUFFER_COOLDOWN_FRAMES + 2 {
+        ctx.alloc_vertex_space(64);
+        ctx.submit_recorded();
+    }
+    assert_eq!(ctx.vertex_buffer_capacity, BASE_VERTEX_BUFFER_CAPACITY, "capacity returns to base after a run of small frames");
+
+    // Work recorded and never submitted: dropping the context releases the encoder (and a pass
+    // that is still open) without a panic or a validation error.
+    let target = crate::composite::target_create(&mut ctx, 64, 64).unwrap();
+    crate::composite::target_begin_layer(&mut ctx, target, LoadMode::Clear(Color::TRANSPARENT)).unwrap();
+    ctx.dispatch(target, &full_rect_graph()).unwrap();
+    assert_eq!(ctx.recorder.open_target(), Some(target));
+    drop(ctx);
 }

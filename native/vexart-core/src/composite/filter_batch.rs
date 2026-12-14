@@ -9,10 +9,15 @@
 //   snapshot  (only when the source is a target, or several, and some job is not blurred) the
 //             regions of the target(s) that a colour filter alone reads, premultiplied to
 //             straight alpha, into the atlas `S`;
-//   blur H    the source image, or the target(s) as they are (they hold premultiplied colour,
-//             which the horizontal pass reads with bilinear fetches: no copy), into the
-//             intermediate atlas `I`;
-//   blur V    `I` into the result atlas `R`;
+//   blur 1    the source image, or the target(s) as they are (they hold premultiplied colour,
+//             which the pass reads with bilinear fetches: no copy), into the intermediate atlas
+//             `I`: the horizontal Gaussian of a narrow blur, the box average down to the coarse
+//             grid of a wide one (see `BlurPlan`);
+//   blur 2, 3 (only when some blur runs on a coarse grid) the horizontal then the vertical
+//             Gaussian on the grid, `I` into `H` and `H` into `V`, atlases of the coarse images
+//             only;
+//   blur last the vertical Gaussian of a narrow blur (`I`), the bilinear upsample of a wide one
+//             (`V`), into the result atlas `R`;
 //   colour    `R` (or `S`, for an image that is not blurred) into the result atlas `Y`.
 //
 // `S`, `R` and `Y` share one size and one placement of the images, which is what lets the colour
@@ -24,7 +29,7 @@
 // filters exactly as it would alone.
 
 use crate::composite::effects::{
-    begin_effect_pass, create_effect_destination, create_image_bind_group, BlurPlan, ColorFilterParams, MODE_VERTICAL_UPSAMPLE,
+    begin_effect_pass, create_effect_destination, create_image_bind_group, BlurPlan, ColorFilterParams,
 };
 use crate::error::{Error, Result};
 use crate::paint::instances::{BackdropFilterInstance, BlurPassInstance, ImageCopyInstance};
@@ -49,13 +54,18 @@ impl FilterJob {
     fn is_blurred(&self) -> bool {
         self.blur.is_some()
     }
+
+    /// Whether the blur runs on a coarse grid (four passes rather than two).
+    fn is_reduced(&self) -> bool {
+        self.blur.is_some_and(|plan| plan.is_reduced())
+    }
 }
 
 /// Where the source of a batch is.
 pub(crate) enum Source {
     /// A straight-alpha image, filtered whole: the batch is exactly one job covering the image.
     Image { bind_group: wgpu::BindGroup },
-    /// A target, in the state it is in when the batch is submitted (its layer was ended): blurred
+    /// A target, in the state it is in when the batch is recorded (its layer was ended): blurred
     /// regions are read from it directly, regions that only a colour filter reads are copied to
     /// straight alpha first (the snapshot pass).
     Target { bind_group: wgpu::BindGroup, size: (u32, u32) },
@@ -110,6 +120,11 @@ struct Layout {
     mid: (u32, u32),
     /// Top-left corner of each blurred job's intermediate image in `I` (zero for the others).
     mid_at: Vec<[u32; 2]>,
+    /// Size of the atlases of the blur on a coarse grid (`H` and `V`), which hold the coarse images
+    /// of the jobs that have one.
+    coarse: (u32, u32),
+    /// Top-left corner of each such job's coarse image in them (zero for the others).
+    coarse_at: Vec<[u32; 2]>,
 }
 
 impl Layout {
@@ -123,11 +138,18 @@ impl Layout {
         for (&i, p) in blurred.iter().zip(placed) {
             mid_at[i] = p;
         }
-        Self { atlas, at, mid, mid_at }
+        let reduced: Vec<usize> = blurred.iter().copied().filter(|&i| jobs[i].is_reduced()).collect();
+        let coarse_sizes: Vec<(u32, u32)> = reduced.iter().filter_map(|&i| jobs[i].blur.map(|p| p.intermediate_size(sizes[i].0, sizes[i].1))).collect();
+        let (placed, coarse) = shelf_pack(&coarse_sizes);
+        let mut coarse_at = vec![[0, 0]; jobs.len()];
+        for (&i, p) in reduced.iter().zip(placed) {
+            coarse_at[i] = p;
+        }
+        Self { atlas, at, mid, mid_at, coarse, coarse_at }
     }
 
     fn fits(&self, max_dim: u32) -> bool {
-        [self.atlas, self.mid].iter().all(|&(w, h)| w <= max_dim && h <= max_dim)
+        [self.atlas, self.mid, self.coarse].iter().all(|&(w, h)| w <= max_dim && h <= max_dim)
     }
 }
 
@@ -229,11 +251,11 @@ pub(crate) fn release_atlas(pctx: &mut PaintContext, atlas: Atlas) {
     recycle(pctx, atlas);
 }
 
-/// Filter `jobs` (at least one; every job has a blur or a colour filter) in one command encoder and
-/// one submission. `jobs` must fit one set of atlases: see [`pages`].
+/// Filter `jobs` (at least one; every job has a blur or a colour filter) with passes recorded into
+/// the frame's encoder (nothing is submitted here). `jobs` must fit one set of atlases: see [`pages`].
 ///
-/// Every texture the batch only needs while it runs goes back to the pool once the submission is
-/// recorded; the textures holding finished images are returned in `Filtered`.
+/// Every texture the batch only needs while it runs goes back to the pool once its passes are
+/// recorded (a pass that reuses the texture is recorded after them); the textures holding finished images are returned in `Filtered`.
 pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) -> Result<Filtered> {
     debug_assert!(!jobs.is_empty() && jobs.iter().all(|j| j.blur.is_some() || j.color.is_some()));
     let layout = Layout::new(jobs);
@@ -277,33 +299,59 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
             );
         }
     }
-    let horizontal_at = bytes.len();
+    // Narrow blurs (full resolution) and wide ones (on a coarse grid) of one batch.
+    let reduced: Vec<usize> = blurred.iter().copied().filter(|&i| jobs[i].is_reduced()).collect();
+    let direct: Vec<usize> = blurred.iter().copied().filter(|&i| !jobs[i].is_reduced()).collect();
+    // First pass, every blurred job: reads the source, writes `I`.
+    let first_at = bytes.len();
     for &i in &blurred {
         let Some(plan) = jobs[i].blur else { continue };
         let (w, h) = jobs[i].size();
-        let mid_size = plan.intermediate_size(w, h);
-        let [first, _] = plan.modes(premultiplied);
         append(
             &mut bytes,
             &BlurPassInstance {
-                rect: ndc(layout.mid_at[i], mid_size, layout.mid),
-                blur: [plan.radius, first.0, first.1 as f32, 0.0],
+                rect: ndc(layout.mid_at[i], plan.intermediate_size(w, h), layout.mid),
+                blur: plan.first_pass(premultiplied).params,
                 source: jobs[i].source.map(|v| v as f32),
                 origin: [layout.mid_at[i][0] as f32, layout.mid_at[i][1] as f32, 0.0, 0.0],
             },
         );
     }
-    let vertical_at = bytes.len();
-    for &i in &blurred {
+    // Second and third pass, the coarse images only: the Gaussian on the grid, `I` -> `H` -> `V`.
+    let grid_instance = |i: usize, plan: BlurPlan, pass: [f32; 4], from: [u32; 2]| {
+        let (w, h) = jobs[i].size();
+        let size = plan.intermediate_size(w, h);
+        BlurPassInstance {
+            rect: ndc(layout.coarse_at[i], size, layout.coarse),
+            blur: pass,
+            source: [from[0] as f32, from[1] as f32, size.0 as f32, size.1 as f32],
+            origin: [layout.coarse_at[i][0] as f32, layout.coarse_at[i][1] as f32, 0.0, 0.0],
+        }
+    };
+    let grid_horizontal_at = bytes.len();
+    for &i in &reduced {
+        let Some(plan) = jobs[i].blur else { continue };
+        append(&mut bytes, &grid_instance(i, plan, plan.horizontal_pass().params, layout.mid_at[i]));
+    }
+    let grid_vertical_at = bytes.len();
+    for &i in &reduced {
+        let Some(plan) = jobs[i].blur else { continue };
+        append(&mut bytes, &grid_instance(i, plan, plan.vertical_pass().params, layout.coarse_at[i]));
+    }
+    // Last pass, every blurred job, at the final size into `R`: the narrow ones first (they read
+    // `I`), then the wide ones (they read `V`).
+    let last_at = bytes.len();
+    for &i in direct.iter().chain(&reduced) {
         let Some(plan) = jobs[i].blur else { continue };
         let (w, h) = jobs[i].size();
-        let mid_size = plan.intermediate_size(w, h);
+        let from = if plan.is_reduced() { layout.coarse_at[i] } else { layout.mid_at[i] };
+        let size = plan.intermediate_size(w, h);
         append(
             &mut bytes,
             &BlurPassInstance {
                 rect: ndc(layout.at[i], (w, h), layout.atlas),
-                blur: [plan.radius, MODE_VERTICAL_UPSAMPLE, plan.factor as f32, 0.0],
-                source: [layout.mid_at[i][0] as f32, layout.mid_at[i][1] as f32, mid_size.0 as f32, mid_size.1 as f32],
+                blur: plan.last_pass().params,
+                source: [from[0] as f32, from[1] as f32, size.0 as f32, size.1 as f32],
                 origin: [layout.at[i][0] as f32, layout.at[i][1] as f32, 0.0, 0.0],
             },
         );
@@ -331,17 +379,20 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
         );
     }
     let base = pctx.alloc_vertex_space(bytes.len());
-    pctx.wgpu.queue.write_buffer(&pctx.vertex_buffer, base as u64, &bytes);
+    pctx.stage_upload(base, &bytes);
     let slice = |from: usize, count: usize, stride: usize| (base + from) as u64..(base + from + count * stride) as u64;
 
     // ── Textures.
     let snapshot_atlas = (!snapshotted.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-snapshot"));
     let mid_atlas = (!blurred.is_empty()).then(|| atlas(pctx, layout.mid, "vexart-filter-intermediate"));
+    let grid_horizontal_atlas = (!reduced.is_empty()).then(|| atlas(pctx, layout.coarse, "vexart-filter-grid-horizontal"));
+    let grid_vertical_atlas = (!reduced.is_empty()).then(|| atlas(pctx, layout.coarse, "vexart-filter-grid-vertical"));
     let blur_atlas = (!blurred.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-blur"));
     let color_atlas = (!color_after_blur.is_empty() || !color_plain.is_empty()).then(|| atlas(pctx, layout.atlas, "vexart-filter-colour"));
 
-    let mut encoder = pctx.wgpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vexart-filter-batch-encoder") });
     let mut passes = 0u32;
+    // Recorded into the frame's encoder, after whatever drew the source; nothing is submitted here.
+    let PaintContext { recorder, wgpu, vertex_buffer, .. } = &mut *pctx;
     // What the colour stage reads for a job that is not blurred: the snapshot, or the image itself.
     let plain_bind_group = match (&snapshot_atlas, source) {
         (Some(s), _) => Some(&s.bind_group),
@@ -351,9 +402,9 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
 
     if let Some(s) = &snapshot_atlas {
         let stride = std::mem::size_of::<ImageCopyInstance>();
-        let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-snapshot-pass", &s.view);
-        pass.set_pipeline(pctx.wgpu.pipelines.image_unpremultiply());
-        pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(snapshot_at, snapshotted.len(), stride)));
+        let mut pass = begin_effect_pass(recorder, &wgpu.device, "vexart-filter-snapshot-pass", &s.view);
+        pass.set_pipeline(wgpu.pipelines.image_unpremultiply());
+        pass.set_vertex_buffer(0, vertex_buffer.slice(slice(snapshot_at, snapshotted.len(), stride)));
         match source {
             Source::Target { bind_group, .. } => {
                 pass.set_bind_group(0, bind_group, &[]);
@@ -373,9 +424,9 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
     if let (Some(mid), Some(out)) = (&mid_atlas, &blur_atlas) {
         let stride = std::mem::size_of::<BlurPassInstance>();
         {
-            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-horizontal-pass", &mid.view);
-            pass.set_pipeline(pctx.wgpu.pipelines.backdrop_blur_atlas());
-            pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(horizontal_at, blurred.len(), stride)));
+            let mut pass = begin_effect_pass(recorder, &wgpu.device, "vexart-blur-first-pass", &mid.view);
+            pass.set_pipeline(wgpu.pipelines.backdrop_blur_atlas());
+            pass.set_vertex_buffer(0, vertex_buffer.slice(slice(first_at, blurred.len(), stride)));
             match source {
                 Source::Image { bind_group } => {
                     pass.set_bind_group(0, bind_group, &[]);
@@ -394,40 +445,60 @@ pub(crate) fn run(pctx: &mut PaintContext, source: &Source, jobs: &[FilterJob]) 
                 }
             }
         }
-        {
-            let mut pass = begin_effect_pass(&mut encoder, "vexart-blur-vertical-pass", &out.view);
-            pass.set_pipeline(pctx.wgpu.pipelines.backdrop_blur_atlas());
-            pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(vertical_at, blurred.len(), stride)));
-            pass.set_bind_group(0, &mid.bind_group, &[]);
-            pass.draw(0..6, 0..blurred.len() as u32);
+        passes += 1;
+        // The Gaussian on the coarse grid: `I` -> `H` -> `V`.
+        let mut last_input = &mid.bind_group;
+        if let (Some(h), Some(v)) = (&grid_horizontal_atlas, &grid_vertical_atlas) {
+            for (label, from, to, at) in [("vexart-blur-grid-horizontal-pass", &mid.bind_group, h, grid_horizontal_at), ("vexart-blur-grid-vertical-pass", &h.bind_group, v, grid_vertical_at)] {
+                let mut pass = begin_effect_pass(recorder, &wgpu.device, label, &to.view);
+                pass.set_pipeline(wgpu.pipelines.backdrop_blur_atlas());
+                pass.set_vertex_buffer(0, vertex_buffer.slice(slice(at, reduced.len(), stride)));
+                pass.set_bind_group(0, from, &[]);
+                pass.draw(0..6, 0..reduced.len() as u32);
+            }
+            passes += 2;
+            last_input = &v.bind_group;
         }
-        passes += 2;
+        {
+            let mut pass = begin_effect_pass(recorder, &wgpu.device, "vexart-blur-last-pass", &out.view);
+            pass.set_pipeline(wgpu.pipelines.backdrop_blur_atlas());
+            if !direct.is_empty() {
+                pass.set_vertex_buffer(0, vertex_buffer.slice(slice(last_at, direct.len(), stride)));
+                pass.set_bind_group(0, &mid.bind_group, &[]);
+                pass.draw(0..6, 0..direct.len() as u32);
+            }
+            if !reduced.is_empty() {
+                pass.set_vertex_buffer(0, vertex_buffer.slice(slice(last_at + direct.len() * stride, reduced.len(), stride)));
+                pass.set_bind_group(0, last_input, &[]);
+                pass.draw(0..6, 0..reduced.len() as u32);
+            }
+        }
+        passes += 1;
     }
     if let Some(out) = &color_atlas {
         let stride = std::mem::size_of::<BackdropFilterInstance>();
-        let mut pass = begin_effect_pass(&mut encoder, "vexart-filter-colour-pass", &out.view);
-        pass.set_pipeline(pctx.wgpu.pipelines.backdrop_filter());
+        let mut pass = begin_effect_pass(recorder, &wgpu.device, "vexart-filter-colour-pass", &out.view);
+        pass.set_pipeline(wgpu.pipelines.backdrop_filter());
         if let (false, Some(blur)) = (color_after_blur.is_empty(), &blur_atlas) {
-            pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(color_at, color_after_blur.len(), stride)));
+            pass.set_vertex_buffer(0, vertex_buffer.slice(slice(color_at, color_after_blur.len(), stride)));
             pass.set_bind_group(0, &blur.bind_group, &[]);
             pass.draw(0..6, 0..color_after_blur.len() as u32);
         }
         if !color_plain.is_empty() {
-            pass.set_vertex_buffer(0, pctx.vertex_buffer.slice(slice(color_at + color_after_blur.len() * stride, color_plain.len(), stride)));
+            pass.set_vertex_buffer(0, vertex_buffer.slice(slice(color_at + color_after_blur.len() * stride, color_plain.len(), stride)));
             let bind_group = plain_bind_group.ok_or_else(|| Error::invalid("a colour-only job has no source"))?;
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..6, 0..color_plain.len() as u32);
         }
         passes += 1;
     }
-    pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
 
     // ── What stays is what some image ends in; the rest was only an input of a later pass.
     if let Some(s) = snapshot_atlas {
         recycle(pctx, s);
     }
-    if let Some(m) = mid_atlas {
-        recycle(pctx, m);
+    for a in [mid_atlas, grid_horizontal_atlas, grid_vertical_atlas].into_iter().flatten() {
+        recycle(pctx, a);
     }
     let blur_is_result = jobs.iter().any(|j| j.is_blurred() && j.color.is_none());
     let mut atlases = Vec::with_capacity(2);

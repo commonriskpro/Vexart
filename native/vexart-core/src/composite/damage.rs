@@ -74,52 +74,70 @@ impl PixelRect {
     }
 }
 
-/// Pixels of waste (bounding box minus the two rectangles) below which merging two
-/// rectangles is cheaper than a second patch command: a patch costs a header, an extra
-/// zlib/SHM segment and a terminal-side upload, worth roughly this many pixels of payload.
-pub(crate) const MERGE_WASTE_PIXELS: u64 = 8192;
-
-/// How damage is turned into patches. Part of `PartialEmit` (see `kitty::partial`).
+/// What a patch frame and a whole frame cost, in the units the planner compares them in. The
+/// planner has no thresholds of its own: every decision (merge two rectangles, send a frame
+/// whole) is "which of the two options costs less under these three numbers".
+///
+/// * A frame sent as patches pays `rect_ns` for every rectangle (a render-pass scissor, a
+///   compute slice, a shared-memory segment created, mapped, written and unlinked by the
+///   terminal, an escape sequence) and `patch_pixel_ps` for every pixel of every rectangle
+///   (recomposed, unpremultiplied and read back, copied into the segment, copied again by the
+///   terminal).
+/// * A whole frame pays `full_pixel_ps` for every pixel of the target (read back, hashed
+///   while it is copied, copied by the terminal) and nothing per rectangle.
+///
+/// The defaults are measured (producer wall clock plus the CPU of an emulated SHM consumer, on an
+/// Apple M-series GPU, 1920x1080, SHM ring): 7.4 us per rectangle, 1.85 ns per patched pixel,
+/// 0.80 ns per pixel of a whole frame. `full_pixel_ps` is net of the fixed cost a patch frame
+/// pays as well, so the two sides of the comparison are what differs between the options. How
+/// they were measured and how to repeat it is in `docs/NATIVE-ENGINE.md` (6.5, "The patch-or-whole decision").
+/// A terminal or machine whose costs differ materially can pass its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DamagePolicy {
-    /// Most patch commands one frame may use. Rectangles beyond this are merged.
-    pub max_rects: u8,
-    /// Total damaged area, as a percentage of the target, above which the whole frame is
-    /// emitted instead: past this point the readback, compression and terminal-side upload
-    /// of the patches approach a full frame's cost and a single full transmit is simpler.
-    pub max_area_percent: u8,
-    /// Pixels of waste (the box around the rectangles minus the rectangles) above which each
-    /// rectangle is read back on its own instead of reading the box. A readback has a fixed
-    /// cost (about 0.55 ms: submit, map, wait) and a per-pixel one (about 0.8 ns); the box wins
-    /// while the gap is cheaper than another readback. Measured on a 1920x1080 target with
-    /// `examples/partial_sweep.rs`: two rectangles read as one box up to a waste of about 1.4M
-    /// pixels, one by one beyond ~1.5M.
-    pub split_readback_pixels: u32,
+    /// Fixed cost of one more patch rectangle, in nanoseconds.
+    pub rect_ns: u32,
+    /// Cost of one pixel of a patch rectangle, in picoseconds.
+    pub patch_pixel_ps: u32,
+    /// Cost of one pixel of a whole frame, in picoseconds.
+    pub full_pixel_ps: u32,
 }
 
 impl Default for DamagePolicy {
     fn default() -> Self {
-        Self { max_rects: 3, max_area_percent: 50, split_readback_pixels: 1_500_000 }
+        Self { rect_ns: 7_400, patch_pixel_ps: 1_850, full_pixel_ps: 800 }
     }
 }
 
-/// How the pixels of a frame's patches are read from the GPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadbackPlan {
-    /// One readback of the bounding box of all rectangles.
-    Union(PixelRect),
-    /// One readback per rectangle.
-    PerRect,
-}
+impl DamagePolicy {
+    fn rect_ps(&self) -> i64 {
+        i64::from(self.rect_ns) * 1_000
+    }
 
-/// Choose between reading the box around `rects` and reading each of them (`rects` is non-empty).
-pub(crate) fn plan_readback(rects: &[PixelRect], policy: DamagePolicy) -> ReadbackPlan {
-    let bounds = rects.iter().skip(1).fold(rects[0], |all, rect| all.union(rect));
-    let waste = bounds.area().saturating_sub(rects.iter().map(PixelRect::area).sum());
-    if rects.len() > 1 && waste > u64::from(policy.split_readback_pixels) {
-        ReadbackPlan::PerRect
-    } else {
-        ReadbackPlan::Union(bounds)
+    /// Cost of presenting exactly `rects` as patches, in picoseconds.
+    pub(crate) fn patch_cost_ps(&self, rects: &[PixelRect]) -> u64 {
+        let pixels: u64 = rects.iter().map(PixelRect::area).sum();
+        rects.len() as u64 * self.rect_ps() as u64 + pixels * u64::from(self.patch_pixel_ps)
+    }
+
+    /// Cost of presenting a `width` x `height` target whole, in picoseconds.
+    pub(crate) fn full_cost_ps(&self, width: u32, height: u32) -> u64 {
+        u64::from(width) * u64::from(height) * u64::from(self.full_pixel_ps)
+    }
+
+    /// Whether patching `rects` costs no more than a whole frame of the target (a tie goes to
+    /// the patches: the terminal is sent fewer bytes).
+    pub(crate) fn patching_wins(&self, rects: &[PixelRect], width: u32, height: u32) -> bool {
+        self.patch_cost_ps(rects) <= self.full_cost_ps(width, height)
+    }
+
+    /// What merging `a` and `b` into their bounding box saves, in picoseconds (negative: it
+    /// costs). One rectangle fewer saves `rect_ns`; the pixels they have in common are no
+    /// longer sent twice (a saving); the pixels of the box that belong to neither are sent
+    /// without need (a cost). Exact, in integers, so the decision is reproducible.
+    fn merge_gain_ps(&self, a: &PixelRect, b: &PixelRect) -> i64 {
+        let separate = a.area() + b.area();
+        let merged = a.union(b).area();
+        self.rect_ps() + (separate as i64 - merged as i64) * i64::from(self.patch_pixel_ps)
     }
 }
 
@@ -128,82 +146,71 @@ pub(crate) fn plan_readback(rects: &[PixelRect], policy: DamagePolicy) -> Readba
 pub(crate) enum DamagePlan {
     /// Nothing changed.
     Nothing,
-    /// These disjoint rectangles, at most `max_rects` of them, cover all damage.
+    /// These rectangles cover all damage and cost less than a whole frame.
     Rects(Vec<PixelRect>),
     /// Too much changed: emit the whole frame.
     Full,
 }
 
-/// Merge `rects` (already inside the target) until they are disjoint, wasteful gaps are
-/// closed and at most `max_rects` remain. The result always covers every input pixel:
-/// merging only ever grows a rectangle.
-pub(crate) fn merge_rects(rects: &mut Vec<PixelRect>, max_rects: usize) {
+/// Merge `rects` (already inside the target) while merging two of them saves cost under
+/// `policy`, always taking the pair that saves most (agglomerative: a merge can make the next
+/// one cheaper or dearer, so the pairs are re-ranked after each). The result covers every input
+/// pixel, since merging only grows a rectangle, and keeps the input order of what survives.
+///
+/// Each rectangle remembers its best partner; a merge refreshes only the rectangles whose
+/// partner it touched, so a frame of k rectangles costs O(k^2) once and O(k) per merge.
+pub(crate) fn merge_rects(rects: &mut Vec<PixelRect>, policy: DamagePolicy) {
     rects.retain(|rect| !rect.is_empty());
-    let max_rects = max_rects.max(1);
-    // Phase 1: overlapping rectangles and cheap merges, to a fixed point (a merge can make
-    // the grown rectangle overlap a third one).
+    let count = rects.len();
+    if count < 2 {
+        return;
+    }
+    let mut alive = vec![true; count];
+    let best_partner = |rects: &[PixelRect], alive: &[bool], i: usize| -> Option<(i64, usize)> {
+        (0..rects.len())
+            .filter(|&j| j != i && alive[j])
+            .map(|j| (policy.merge_gain_ps(&rects[i], &rects[j]), j))
+            .max_by_key(|&(gain, _)| gain)
+    };
+    let mut best: Vec<Option<(i64, usize)>> = (0..count).map(|i| best_partner(rects, &alive, i)).collect();
     loop {
-        let mut merged = false;
-        'search: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let (a, b) = (rects[i], rects[j]);
-                let union = a.union(&b);
-                let waste = union.area().saturating_sub(a.area() + b.area());
-                if a.overlaps(&b) || waste <= MERGE_WASTE_PIXELS {
-                    rects[i] = union;
-                    rects.swap_remove(j);
-                    merged = true;
-                    break 'search;
-                }
-            }
-        }
-        if !merged {
+        let top = (0..count)
+            .filter(|&i| alive[i])
+            .filter_map(|i| best[i].map(|(gain, j)| (gain, i, j)))
+            .max_by_key(|&(gain, _, _)| gain);
+        let Some((gain, i, j)) = top else { break };
+        if gain <= 0 {
             break;
         }
-    }
-    // Phase 2: over the cap, merge the pair whose bounding box wastes the least.
-    while rects.len() > max_rects {
-        let mut best = (0usize, 1usize, u64::MAX);
-        for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let waste = rects[i].union(&rects[j]).area().saturating_sub(rects[i].area() + rects[j].area());
-                if waste < best.2 {
-                    best = (i, j, waste);
-                }
-            }
-        }
-        let (i, j, _) = best;
         rects[i] = rects[i].union(&rects[j]);
-        rects.swap_remove(j);
-        // A bigger rectangle may now overlap another one: re-run phase 1's overlap rule.
-        let mut k = 0;
-        while k < rects.len() {
-            let mut grew = false;
-            for other in 0..rects.len() {
-                if other != k && rects[k].overlaps(&rects[other]) {
-                    rects[k] = rects[k].union(&rects[other]);
-                    rects.swap_remove(other);
-                    grew = true;
-                    break;
+        alive[j] = false;
+        best[j] = None;
+        best[i] = best_partner(rects, &alive, i);
+        for k in (0..count).filter(|&k| alive[k] && k != i) {
+            match best[k] {
+                Some((_, partner)) if partner == i || partner == j => best[k] = best_partner(rects, &alive, k),
+                held => {
+                    let gain = policy.merge_gain_ps(&rects[k], &rects[i]);
+                    if held.is_none_or(|(held_gain, _)| gain > held_gain) {
+                        best[k] = Some((gain, i));
+                    }
                 }
-            }
-            if !grew {
-                k += 1;
             }
         }
     }
+    let mut keep = alive.into_iter();
+    rects.retain(|_| keep.next().unwrap_or(false));
 }
 
-/// Resolve `damage` for a `width` x `height` target under `policy`.
+/// Resolve `damage` for a `width` x `height` target under `policy`: nothing, the merged
+/// rectangles when presenting them costs less than a whole frame, or the whole frame.
 pub(crate) fn plan_damage(damage: &[PixelRect], width: u32, height: u32, policy: DamagePolicy) -> DamagePlan {
     let mut rects: Vec<PixelRect> = damage.iter().filter_map(|rect| rect.clamped(width, height)).collect();
     if rects.is_empty() {
         return DamagePlan::Nothing;
     }
-    merge_rects(&mut rects, usize::from(policy.max_rects));
-    let area: u64 = rects.iter().map(PixelRect::area).sum();
-    let total = u64::from(width) * u64::from(height);
-    if area * 100 > total * u64::from(policy.max_area_percent) {
+    merge_rects(&mut rects, policy);
+    if !policy.patching_wins(&rects, width, height) {
         return DamagePlan::Full;
     }
     DamagePlan::Rects(rects)
@@ -257,10 +264,8 @@ impl DamageLedger {
         debug_assert!(self.retained, "a damaged recompose needs a retained target");
         if let Pending::Rects(pending) = &mut self.pending {
             pending.extend_from_slice(rects);
-            merge_rects(pending, usize::from(policy.max_rects));
-            let area: u64 = pending.iter().map(PixelRect::area).sum();
-            let total = u64::from(width) * u64::from(height);
-            if area * 100 > total * u64::from(policy.max_area_percent) {
+            merge_rects(pending, policy);
+            if !policy.patching_wins(pending, width, height) {
                 self.pending = Pending::Full;
             }
         }
@@ -282,17 +287,9 @@ impl DamageLedger {
 mod tests {
     use super::*;
 
-    const POLICY: DamagePolicy = DamagePolicy { max_rects: 3, max_area_percent: 50, split_readback_pixels: 1_500_000 };
-
-    #[test]
-    fn test_readback_reads_the_box_around_close_rects_and_each_of_distant_ones() {
-        let near = [PixelRect::new(0, 0, 100, 50), PixelRect::new(120, 0, 100, 50)];
-        assert_eq!(plan_readback(&near, POLICY), ReadbackPlan::Union(PixelRect::new(0, 0, 220, 50)));
-        let far = [PixelRect::new(0, 0, 100, 50), PixelRect::new(1800, 1000, 100, 50)];
-        assert_eq!(plan_readback(&far, POLICY), ReadbackPlan::PerRect);
-        let single = [PixelRect::new(5, 5, 1000, 700)];
-        assert_eq!(plan_readback(&single, POLICY), ReadbackPlan::Union(single[0]));
-    }
+    /// A rectangle costs as much as 1000 pixels of patch, and a patch pixel costs as much as a
+    /// pixel of a whole frame: round numbers, so every boundary below is easy to read.
+    const POLICY: DamagePolicy = DamagePolicy { rect_ns: 1_000, patch_pixel_ps: 1_000, full_pixel_ps: 1_000 };
 
     fn covers(rects: &[PixelRect], original: &[PixelRect]) -> bool {
         original.iter().all(|piece| {
@@ -300,6 +297,12 @@ mod tests {
                 (piece.x..piece.right()).all(|x| rects.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom()))
             })
         })
+    }
+
+    fn merged(input: &[PixelRect], policy: DamagePolicy) -> Vec<PixelRect> {
+        let mut rects = input.to_vec();
+        merge_rects(&mut rects, policy);
+        rects
     }
 
     #[test]
@@ -316,75 +319,117 @@ mod tests {
         assert_eq!(plan_damage(&[PixelRect::new(500, 500, 4, 4)], 100, 100, POLICY), DamagePlan::Nothing);
     }
 
+    /// Merging two rectangles costs the pixels of the box that belong to neither and saves one
+    /// rectangle: at a gap of exactly one rectangle's worth (1000 pixels) it is a tie and they
+    /// stay apart, one pixel less and they merge.
     #[test]
-    fn test_overlapping_rects_merge_and_far_ones_stay_apart() {
-        let input = [PixelRect::new(0, 0, 100, 100), PixelRect::new(50, 50, 100, 100), PixelRect::new(1500, 900, 100, 100)];
-        let DamagePlan::Rects(rects) = plan_damage(&input, 1920, 1080, POLICY) else { panic!("expected rects") };
+    fn test_merge_happens_exactly_when_the_gap_costs_less_than_a_rectangle() {
+        // Two 10x10 rectangles side by side with a gap 10 pixels wide: waste = 10 x 10 = 100.
+        let (a, b) = (PixelRect::new(0, 0, 10, 10), PixelRect::new(20, 0, 10, 10));
+        assert_eq!(merged(&[a, b], POLICY), vec![PixelRect::new(0, 0, 30, 10)]);
+        // A gap of 100 between 100x10 rectangles wastes 100 x 10 = 1000 pixels: a tie, so apart.
+        let (a, b) = (PixelRect::new(0, 0, 100, 10), PixelRect::new(200, 0, 100, 10));
+        assert_eq!(merged(&[a, b], POLICY), vec![a, b]);
+        // A gap of 99 wastes 990 pixels: merge.
+        let b = PixelRect::new(199, 0, 100, 10);
+        assert_eq!(merged(&[a, b], POLICY), vec![PixelRect::new(0, 0, 299, 10)]);
+    }
+
+    #[test]
+    fn test_touching_and_overlapping_rects_always_merge_when_they_waste_nothing() {
+        let touching = [PixelRect::new(0, 0, 50, 50), PixelRect::new(50, 0, 50, 50)];
+        assert_eq!(merged(&touching, POLICY), vec![PixelRect::new(0, 0, 100, 50)]);
+        // Overlapping rectangles that are a union without waste (a row of three, each over the next).
+        let chain = [PixelRect::new(0, 0, 60, 40), PixelRect::new(50, 0, 60, 40), PixelRect::new(100, 0, 60, 40)];
+        assert_eq!(merged(&chain, POLICY), vec![PixelRect::new(0, 0, 160, 40)]);
+    }
+
+    /// An L of two thin overlapping bars wastes a whole box: the planner keeps the bars apart
+    /// (the shared pixels are sent twice, which costs 1 pixel here) instead of merging them.
+    #[test]
+    fn test_overlapping_bars_that_would_waste_a_box_stay_apart() {
+        let (horizontal, vertical) = (PixelRect::new(0, 50, 1000, 4), PixelRect::new(500, 0, 4, 1000));
+        let rects = merged(&[horizontal, vertical], POLICY);
         assert_eq!(rects.len(), 2);
-        assert!(covers(&rects, &input));
+        assert!(covers(&rects, &[horizontal, vertical]));
     }
 
     #[test]
-    fn test_near_rects_merge_when_the_gap_is_cheaper_than_a_patch() {
-        // 4x4 apart by 2px: waste is tiny, one patch.
-        let input = [PixelRect::new(10, 10, 4, 4), PixelRect::new(16, 10, 4, 4)];
-        let DamagePlan::Rects(rects) = plan_damage(&input, 1920, 1080, POLICY) else { panic!("expected rects") };
-        assert_eq!(rects, vec![PixelRect::new(10, 10, 10, 4)]);
+    fn test_a_merge_can_make_the_next_one_worth_it() {
+        // a and c are 100 apart (too much waste for a pair), b sits between them and merges with
+        // each: after a+b, the box reaches c with no more gap.
+        let (a, b, c) = (PixelRect::new(0, 0, 100, 10), PixelRect::new(100, 0, 20, 10), PixelRect::new(120, 0, 100, 10));
+        assert_eq!(merged(&[a, c, b], POLICY), vec![PixelRect::new(0, 0, 220, 10)]);
     }
 
+    /// Whatever the input: every pixel stays covered, the result is never longer, and no pair of
+    /// survivors is still worth merging (the loop ran to its fixed point).
     #[test]
-    fn test_more_rects_than_the_cap_merge_the_cheapest_pair_first() {
-        let input = [
-            PixelRect::new(0, 0, 200, 200),
-            PixelRect::new(1000, 0, 200, 200),
-            PixelRect::new(0, 600, 200, 200),
-            PixelRect::new(1000, 600, 200, 200),
-            PixelRect::new(1700, 900, 100, 100),
-        ];
-        let DamagePlan::Rects(rects) = plan_damage(&input, 1920, 1080, DamagePolicy { max_rects: 3, max_area_percent: 90, ..DamagePolicy::default() })
-        else {
-            panic!("expected rects")
+    fn test_merge_covers_the_input_and_leaves_no_profitable_pair() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as u32 % bound
         };
-        assert!(rects.len() <= 3);
-        assert!(covers(&rects, &input));
-        // The result is disjoint.
-        for (i, a) in rects.iter().enumerate() {
-            for b in &rects[i + 1..] {
-                assert!(!a.overlaps(b), "{a:?} overlaps {b:?}");
+        for _ in 0..200 {
+            let count = 1 + next(24) as usize;
+            let input: Vec<PixelRect> = (0..count).map(|_| PixelRect::new(next(180), next(120), 1 + next(40), 1 + next(30))).collect();
+            let rects = merged(&input, POLICY);
+            assert!(rects.len() <= input.len());
+            assert!(covers(&rects, &input), "{input:?} -> {rects:?}");
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    assert!(POLICY.merge_gain_ps(a, b) <= 0, "{a:?} and {b:?} are still worth merging");
+                }
             }
         }
     }
 
     #[test]
-    fn test_large_damage_falls_back_to_a_full_frame() {
-        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 1920, 600)], 1920, 1080, POLICY), DamagePlan::Full);
-        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 1920, 500)], 1920, 1080, POLICY), DamagePlan::Rects(_)));
+    fn test_empty_rects_are_dropped_and_one_rect_is_untouched() {
+        assert_eq!(merged(&[PixelRect::new(5, 5, 0, 9), PixelRect::new(1, 1, 3, 3)], POLICY), vec![PixelRect::new(1, 1, 3, 3)]);
+        assert_eq!(merged(&[], POLICY), vec![]);
     }
 
-    /// The 50 % rule, at its edge. On 1920x1080 half the target is 1920 x 540 pixels: that much
-    /// damage is patched, one pixel row more is a whole frame; and the same edge holds for the
-    /// accumulated damage a ledger keeps between emissions. Both frontends reach this rule
-    /// through the engine (`plan_damage` in `recompose` and in the emitter).
+    /// The decision is "cost of the patches against cost of the frame", with the rectangle
+    /// charged: on a 100x100 target (10000 pixel-costs) one rectangle of 8999 pixels plus its
+    /// 1000 is a tie (patches), one pixel more is a whole frame.
     #[test]
-    fn test_the_area_threshold_is_exactly_half_of_the_target() {
-        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, POLICY), DamagePlan::Rects(_)));
-        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 1920, 541)], 1920, 1080, POLICY), DamagePlan::Full);
-        // Two rectangles whose sum is half, and half plus one pixel.
-        let half = [PixelRect::new(0, 0, 960, 540), PixelRect::new(960, 540, 960, 540)];
-        assert!(matches!(plan_damage(&half, 1920, 1080, POLICY), DamagePlan::Rects(_)));
-        let over = [PixelRect::new(0, 0, 960, 540), PixelRect::new(959, 540, 961, 540)];
-        assert_eq!(plan_damage(&over, 1920, 1080, POLICY), DamagePlan::Full);
-        // A target whose half is not a whole number of pixels: 101 x 101 has 10201, half is 5100.5.
-        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 101, 50)], 101, 101, POLICY), DamagePlan::Rects(_)));
-        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 101, 51)], 101, 101, POLICY), DamagePlan::Full);
-        // The ledger applies the same edge to what accumulates before an emission.
-        let mut ledger = DamageLedger::default();
-        ledger.recomposed_fully();
-        ledger.emitted();
-        ledger.recomposed_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, POLICY);
-        assert!(matches!(ledger.pending(), Pending::Rects(_)));
-        ledger.recomposed_damage(&[PixelRect::new(0, 540, 1, 1)], 1920, 1080, POLICY);
-        assert_eq!(*ledger.pending(), Pending::Full);
+    fn test_patching_wins_exactly_when_it_costs_no_more_than_the_whole_frame() {
+        let (w, h) = (100, 100);
+        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 100, 90)], w, h, POLICY), DamagePlan::Rects(_)));
+        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 100, 91)], w, h, POLICY), DamagePlan::Full);
+        // 9000 pixels + 1000 for the rectangle is the tie.
+        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 100, 90)], w, h, POLICY), DamagePlan::Rects(_)));
+        // Two rectangles cost two rectangles: 4000 + 4000 + 2 x 1000 is a tie again, one pixel more is not.
+        let apart = [PixelRect::new(0, 0, 40, 100), PixelRect::new(60, 0, 40, 100)];
+        assert!(matches!(plan_damage(&apart, w, h, POLICY), DamagePlan::Rects(_)));
+        let over = [PixelRect::new(0, 0, 40, 100), PixelRect::new(59, 0, 41, 100)];
+        assert_eq!(plan_damage(&over, w, h, POLICY), DamagePlan::Full);
+    }
+
+    /// Each rectangle is charged, so a few pixels in two far corners cost more than a frame when a
+    /// rectangle is dear (9000 pixels' worth on a 10000-pixel target), though one rectangle does not.
+    #[test]
+    fn test_the_fixed_cost_of_rectangles_can_outweigh_a_frame() {
+        let dear = DamagePolicy { rect_ns: 9_000, ..POLICY };
+        let corners = [PixelRect::new(0, 0, 1, 1), PixelRect::new(99, 99, 1, 1)];
+        assert_eq!(merged(&corners, dear).len(), 2, "the box between them is 9998 pixels: dearer than a rectangle");
+        assert_eq!(plan_damage(&corners, 100, 100, dear), DamagePlan::Full);
+        assert!(matches!(plan_damage(&corners[..1], 100, 100, dear), DamagePlan::Rects(_)));
+        // The same corners cost almost nothing when rectangles are cheap.
+        assert!(matches!(plan_damage(&corners, 100, 100, POLICY), DamagePlan::Rects(rects) if rects.len() == 2));
+    }
+
+    /// A policy that charges nothing per rectangle and twice per pixel is the old "half of the
+    /// target" rule: on 1920x1080 exactly 1920x540 patches, one row more is a whole frame.
+    #[test]
+    fn test_the_old_half_rule_is_one_policy() {
+        let half = DamagePolicy { rect_ns: 0, patch_pixel_ps: 2_000, full_pixel_ps: 1_000 };
+        assert!(matches!(plan_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, half), DamagePlan::Rects(_)));
+        assert_eq!(plan_damage(&[PixelRect::new(0, 0, 1920, 541)], 1920, 1080, half), DamagePlan::Full);
     }
 
     #[test]
@@ -395,16 +440,32 @@ mod tests {
         assert!(ledger.is_retained());
         ledger.emitted();
         assert_eq!(*ledger.pending(), Pending::Rects(vec![]));
-        ledger.recomposed_damage(&[PixelRect::new(0, 0, 10, 10)], 1920, 1080, POLICY);
-        ledger.recomposed_damage(&[PixelRect::new(1500, 900, 10, 10)], 1920, 1080, POLICY);
+        let (w, h) = (1920, 1080);
+        let default = DamagePolicy::default();
+        ledger.recomposed_damage(&[PixelRect::new(0, 0, 10, 10)], w, h, default);
+        ledger.recomposed_damage(&[PixelRect::new(1500, 900, 10, 10)], w, h, default);
         assert_eq!(*ledger.pending(), Pending::Rects(vec![PixelRect::new(0, 0, 10, 10), PixelRect::new(1500, 900, 10, 10)]));
-        ledger.recomposed_damage(&[PixelRect::new(0, 0, 1920, 1000)], 1920, 1080, POLICY);
+        ledger.recomposed_damage(&[PixelRect::whole(w, h)], w, h, default);
         assert_eq!(*ledger.pending(), Pending::Full);
-        ledger.recomposed_damage(&[PixelRect::new(0, 0, 4, 4)], 1920, 1080, POLICY);
+        ledger.recomposed_damage(&[PixelRect::new(0, 0, 4, 4)], w, h, default);
         assert_eq!(*ledger.pending(), Pending::Full, "Full is sticky until the frame is emitted");
         ledger.invalidate();
         assert!(!ledger.is_retained());
         ledger.emitted();
         assert_eq!(*ledger.pending(), Pending::Full, "an invalid target never reports itself up to date");
+    }
+
+    /// What accumulates between emissions follows the same rule as one frame's damage: damage
+    /// that is cheap frame by frame becomes a whole frame once the sum is not.
+    #[test]
+    fn test_ledger_applies_the_frame_rule_to_the_sum() {
+        let half = DamagePolicy { rect_ns: 0, patch_pixel_ps: 2_000, full_pixel_ps: 1_000 };
+        let mut ledger = DamageLedger::default();
+        ledger.recomposed_fully();
+        ledger.emitted();
+        ledger.recomposed_damage(&[PixelRect::new(0, 0, 1920, 540)], 1920, 1080, half);
+        assert!(matches!(ledger.pending(), Pending::Rects(_)));
+        ledger.recomposed_damage(&[PixelRect::new(0, 540, 1, 1)], 1920, 1080, half);
+        assert_eq!(*ledger.pending(), Pending::Full);
     }
 }

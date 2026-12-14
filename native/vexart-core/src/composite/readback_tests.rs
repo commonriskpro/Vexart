@@ -71,8 +71,8 @@ fn full_callback_and_region_readback_should_return_straight_alpha() {
     let mut pool = RegionalReadbackPool::new(&ctx.device, ctx.readback_path, 1024 * 1024);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut region = [0; 4];
-    assert_eq!(readback_region(&mut pool, &ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack(),
-        &ctx.pipelines.unpremultiply_bgl(), &view, 64, 1, 3, 0, 1, 1,
+    assert_eq!(readback_region(&mut pool, &ctx.device, &ctx.queue, &ctx.pipelines.unpremultiply_pack_rects(),
+        &ctx.pipelines.unpremultiply_rects_bgl(), &view, 64, 1, 3, 0, 1, 1,
         region.as_mut_ptr(), 4), 4);
     assert_eq!(region, [255, 128, 0, 128]);
 }
@@ -256,8 +256,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &pctx.target_view,
         u32::MAX,
         u32::MAX,
@@ -275,8 +275,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &pctx.target_view,
         1 << 30,
         1,
@@ -295,8 +295,8 @@ fn readback_region_should_return_zero_when_dimensions_overflow() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &pctx.target_view,
         w_padded_overflow,
         1,
@@ -324,8 +324,8 @@ fn readback_region_should_return_zero_when_buffer_too_small_or_null() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &pctx.target_view,
         64,
         64,
@@ -343,8 +343,8 @@ fn readback_region_should_return_zero_when_buffer_too_small_or_null() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &pctx.target_view,
         64,
         64,
@@ -391,8 +391,8 @@ fn readback_region_gpu_unpremultiply_accurate() {
         &mut pool,
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         &view,
         width,
         height,
@@ -405,6 +405,132 @@ fn readback_region_gpu_unpremultiply_accurate() {
     );
     assert_eq!(written, 16);
     assert_eq!(region_out, [255, 128, 0, 128].repeat(4).as_slice());
+}
+
+/// Several rectangles in one readback: each one's pixels are exactly the same rectangle cut out
+/// of a whole-target readback, packed back to back in the order given, whatever their shape:
+/// not a multiple of the 16-pixel tile, one pixel, a whole row or column, touching the edges,
+/// overlapping, one inside another, and more of them than the rectangle table starts with.
+#[test]
+fn test_readback_rects_equal_the_same_rects_cut_from_a_whole_readback() {
+    let pctx = crate::paint::PaintContext::new();
+    let (width, height) = (97u32, 61u32);
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u32
+    };
+    // Premultiplied pixels: channels never above alpha.
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|_| {
+            let a = (next() % 256) as u8;
+            [0, 0, 0].map(|_| (next() % (u32::from(a) + 1)) as u8).into_iter().chain([a])
+        })
+        .collect();
+    let texture = pctx.wgpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-rects-tex"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    pctx.wgpu.queue.write_texture(
+        texture.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, pctx.wgpu.readback_path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+    let read = |pool: &mut RegionalReadbackPool, rects: &[PixelRect]| {
+        readback_rects_with(
+            pool,
+            &pctx.wgpu.device,
+            &pctx.wgpu.queue,
+            pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+            pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
+            &view,
+            width,
+            height,
+            rects,
+            |mapped| mapped.to_vec(),
+        )
+    };
+    let whole = read(&mut pool, &[PixelRect::whole(width, height)]).expect("whole readback");
+    let cut = |rect: &PixelRect| -> Vec<u8> {
+        (rect.y..rect.bottom())
+            .flat_map(|y| whole[((y * width + rect.x) * 4) as usize..((y * width + rect.right()) * 4) as usize].to_vec())
+            .collect()
+    };
+    let mut cases: Vec<Vec<PixelRect>> = vec![
+        vec![PixelRect::new(0, 0, 1, 1)],
+        vec![PixelRect::new(width - 1, height - 1, 1, 1), PixelRect::new(0, 0, 1, 1)],
+        vec![PixelRect::new(0, 7, width, 1), PixelRect::new(40, 0, 1, height)],
+        vec![PixelRect::new(3, 5, 17, 33), PixelRect::new(16, 16, 16, 16), PixelRect::new(30, 40, 67, 21)],
+        vec![PixelRect::new(10, 10, 40, 30), PixelRect::new(20, 15, 10, 10), PixelRect::new(10, 10, 40, 30)],
+        vec![PixelRect::whole(width, height), PixelRect::new(1, 1, 95, 59)],
+    ];
+    // More rectangles than the table's initial capacity (64): it must grow, and stay correct.
+    cases.push((0..150u32).map(|i| PixelRect::new(i % 90, (i * 7) % 55, 1 + i % 7, 1 + (i * 3) % 6)).collect());
+    for rects in &cases {
+        let packed = read(&mut pool, rects).expect("readback");
+        let expected: Vec<u8> = rects.iter().flat_map(&cut).collect();
+        assert_eq!(packed.len(), expected.len());
+        assert!(packed == expected, "rects {rects:?}: the packed pixels differ from the whole readback");
+    }
+    // A rectangle outside the target, an empty one or none at all read nothing.
+    assert!(read(&mut pool, &[PixelRect::new(90, 0, 10, 4)]).is_none());
+    assert!(read(&mut pool, &[PixelRect::new(0, 0, 0, 4)]).is_none());
+    assert!(read(&mut pool, &[]).is_none());
+}
+
+/// A readback of more 16x16 tiles than one dispatch dimension holds (65535) spreads them over
+/// the second dimension: every pixel of a 4112 x 4112 rectangle (66049 tiles) still arrives, in order.
+#[test]
+fn test_readback_rects_spread_more_tiles_than_one_dispatch_dimension_holds() {
+    let pctx = crate::paint::PaintContext::new();
+    let side = 4112u32;
+    let opaque = |x: u32, y: u32| [(x % 251) as u8, (y % 241) as u8, ((x / 16 + y / 16) % 256) as u8, 255];
+    let pixels: Vec<u8> = (0..side).flat_map(|y| (0..side).flat_map(move |x| opaque(x, y))).collect();
+    let texture = pctx.wgpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-rects-large-tex"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    pctx.wgpu.queue.write_texture(
+        texture.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut pool = RegionalReadbackPool::new(&pctx.wgpu.device, pctx.wgpu.readback_path, RegionalReadbackPool::DEFAULT_CAPACITY_BYTES);
+    let packed = readback_rects_with(
+        &mut pool,
+        &pctx.wgpu.device,
+        &pctx.wgpu.queue,
+        pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
+        &view,
+        side,
+        side,
+        &[PixelRect::whole(side, side)],
+        |mapped| mapped.to_vec(),
+    )
+    .expect("readback");
+    assert!(packed == pixels, "the large readback differs from the texture's pixels");
 }
 
 #[test]

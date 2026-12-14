@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use super::readback::ReadbackPath;
+use crate::paint::recorder::FrameRecorder;
 use crate::paint::LoadMode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,32 +34,28 @@ pub(crate) struct TargetRecord {
     pub(crate) sample_bind_group: Option<wgpu::BindGroup>,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// Some(encoder) when a layer is active; None when rested.
+    /// Some when a layer is active; None when rested.
     pub(crate) active_layer: Option<ActiveLayerRecord>,
     pub(crate) scissor: Option<[u32; 4]>,
     /// What changed since the terminal last showed this target (partial emission).
     pub(crate) ledger: crate::composite::damage::DamageLedger,
 }
 
-/// State held while a layer is open (between begin_layer and end_layer).
+/// State held while a layer is open (between begin_layer and end_layer). The layer owns no
+/// encoder: its draws are recorded into the frame's (`FrameRecorder`).
 pub(crate) struct ActiveLayerRecord {
-    // pass MUST be declared before encoder so it drops first!
-    pub(crate) pass: Option<wgpu::RenderPass<'static>>,
-    pub(crate) encoder: wgpu::CommandEncoder,
     /// True until the first render pass has been issued (clears on first, loads on rest).
     pub(crate) first_pass: bool,
     /// How the first render pass of this layer starts: clear to a colour or load.
     pub(crate) first_load: LoadMode,
     pub(crate) scissor: Option<[u32; 4]>,
-    /// Source targets consumed by `composite_render_clipped_region`. A pass
-    /// recorded in `encoder` samples them, so their textures must not return to
-    /// the pool (and be overwritten) before the encoder is submitted. Ownership
-    /// moves here at record time and `TargetRegistry::end_layer` hands them back
-    /// after `queue.submit`, so the invariant holds by construction.
+    /// Source targets consumed by `composite_render_clipped_region`. A pass recorded for this
+    /// layer samples them, so they are held until the layer ends and `TargetRegistry::end_layer`
+    /// hands them back for the texture pool.
     pub(crate) retained_sources: Vec<TargetRecord>,
-    /// Backdrop sets (`composite::backdrop`) a pass of this layer samples: their atlas textures
-    /// must outlive the submission, so a release asked for meanwhile waits for it (the registry
-    /// hands the list back from `end_layer`, like `retained_sources`).
+    /// Backdrop sets (`composite::backdrop`) a pass of this layer samples: a release asked for
+    /// while the layer is open waits for it to end (the registry hands the list back from
+    /// `end_layer`, like `retained_sources`).
     pub(crate) backdrop_sets: Vec<u64>,
 }
 
@@ -106,9 +103,7 @@ impl TargetRecord {
     /// Deconstructs the TargetRecord, releasing internal passes and unmapping staging buffers,
     /// and returns the texture, view, width, and height for reuse in the texture pool.
     pub(crate) fn into_texture_and_view(mut self) -> (wgpu::Texture, wgpu::TextureView, u32, u32) {
-        if let Some(mut layer) = self.active_layer.take() {
-            layer.finish_pass();
-        }
+        self.active_layer = None;
         self.compute_bind_group = None;
         self.sample_bind_group = None;
         self.unmap_all_staging();
@@ -319,6 +314,39 @@ impl TargetRecord {
         Some((storage, mapped, self.compute_bind_group.as_ref().unwrap()))
     }
 
+    /// A render pass of its own on this target, recorded into the frame and ended when the caller
+    /// drops it (the layer's shared pass is closed first). It starts as the layer's next pass
+    /// would (clearing if the layer's clear is still pending, else loading); a target without an
+    /// open layer starts it with `rested`.
+    pub(crate) fn begin_pass<'a>(
+        &mut self,
+        recorder: &'a mut FrameRecorder,
+        device: &wgpu::Device,
+        label: &'static str,
+        rested: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'a> {
+        let load = match self.active_layer.as_mut() {
+            Some(layer) => layer.take_first_load_op(),
+            None => rested,
+        };
+        recorder.render_pass(
+            device,
+            &wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            },
+        )
+    }
+
     pub(crate) fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
         self.scissor = Some([x, y, width, height]);
         if let Some(layer) = self.active_layer.as_mut() {
@@ -341,44 +369,8 @@ impl Drop for TargetRecord {
 }
 
 impl ActiveLayerRecord {
-    pub(crate) fn new(
-        encoder: wgpu::CommandEncoder,
-        first_load: LoadMode,
-        scissor: Option<[u32; 4]>,
-    ) -> Self {
-        Self {
-            pass: None,
-            encoder,
-            first_pass: true,
-            first_load,
-            scissor,
-            retained_sources: Vec::new(),
-            backdrop_sets: Vec::new(),
-        }
-    }
-
-    /// The layer's persistent render pass, opened on `view` with the layer's pending load
-    /// operation when no pass is open (every draw into the layer shares it until something
-    /// else records a pass of its own).
-    pub(crate) fn pass(&mut self, view: &wgpu::TextureView) -> &mut wgpu::RenderPass<'static> {
-        if self.pass.is_none() {
-            let load = self.take_first_load_op();
-            let pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-layer-render-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.pass = Some(pass.forget_lifetime());
-        }
-        self.pass.as_mut().expect("the pass was just opened")
+    pub(crate) fn new(first_load: LoadMode, scissor: Option<[u32; 4]>) -> Self {
+        Self { first_pass: true, first_load, scissor, retained_sources: Vec::new(), backdrop_sets: Vec::new() }
     }
 
     /// The load operation for the next render pass: the layer's first pass honours
@@ -396,21 +388,19 @@ impl ActiveLayerRecord {
     /// whatever a pooled texture last held. Ending the layer opens that pass empty, with the
     /// layer's clear, and closes it; a layer that drew (or that loads) has nothing pending and
     /// records nothing extra.
-    pub(crate) fn resolve_pending_clear(&mut self, view: &wgpu::TextureView) {
+    pub(crate) fn resolve_pending_clear(
+        &mut self,
+        recorder: &mut FrameRecorder,
+        device: &wgpu::Device,
+        target: u64,
+        view: &wgpu::TextureView,
+    ) {
         if !self.first_pass || matches!(self.first_load, LoadMode::Load) {
             return;
         }
-        self.pass(view);
-        self.finish_pass();
-    }
-
-    /// Drop the persistent render pass (if any) so that other operations
-    /// can open their own render passes on the same encoder.
-    /// The next paint dispatch will lazily re-create the persistent pass.
-    pub(crate) fn finish_pass(&mut self) {
-        if let Some(pass) = self.pass.take() {
-            drop(pass);
-        }
+        let load = self.take_first_load_op();
+        recorder.shared_pass(device, target, view, || load);
+        recorder.close_pass();
     }
 
     pub(crate) fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
@@ -481,14 +471,6 @@ impl TargetRegistry {
         self.targets
             .values()
             .any(|target| target.active_layer.is_some())
-    }
-
-    pub(crate) fn finish_active_passes(&mut self) {
-        for target in self.targets.values_mut() {
-            if let Some(layer) = target.active_layer.as_mut() {
-                layer.finish_pass();
-            }
-        }
     }
 
     /// Allocate a new offscreen RGBA8 target of the given dimensions.
@@ -575,26 +557,16 @@ impl TargetRegistry {
         self.targets.get_mut(&handle)
     }
 
-    /// Begin a layer on the target: create a CommandEncoder and mark it active.
+    /// Begin a layer on the target and mark it active: its draws are recorded into the frame's
+    /// encoder until `end_layer`.
     /// Returns Err if the handle is invalid or a layer is already active.
-    pub(crate) fn begin_layer(
-        &mut self,
-        device: &wgpu::Device,
-        handle: u64,
-        load: LoadMode,
-    ) -> crate::error::Result<()> {
-        self.begin_layer_tracked(device, handle, load, true)
+    pub(crate) fn begin_layer(&mut self, handle: u64, load: LoadMode) -> crate::error::Result<()> {
+        self.begin_layer_tracked(handle, load, true)
     }
 
     /// `begin_layer`; `invalidate` says whether the caller may write anything the retained
     /// partial-emission ledger does not know about (every caller but `recompose` does).
-    pub(crate) fn begin_layer_tracked(
-        &mut self,
-        device: &wgpu::Device,
-        handle: u64,
-        load: LoadMode,
-        invalidate: bool,
-    ) -> crate::error::Result<()> {
+    pub(crate) fn begin_layer_tracked(&mut self, handle: u64, load: LoadMode, invalidate: bool) -> crate::error::Result<()> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
         if invalidate {
@@ -603,23 +575,23 @@ impl TargetRegistry {
         if rec.active_layer.is_some() {
             return Err(Error::invalid("target already has an active layer"));
         }
-        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vexart-layer-encoder"),
-        });
-        rec.active_layer = Some(ActiveLayerRecord::new(
-            encoder,
-            load,
-            rec.scissor,
-        ));
+        rec.active_layer = Some(ActiveLayerRecord::new(load, rec.scissor));
         Ok(())
     }
 
-    /// End a layer: submit the encoder to `queue` and return the target to rested state.
+    /// End a layer and return the target to rested state: a clear that no draw took is settled
+    /// first (see `ActiveLayerRecord::resolve_pending_clear`), and the shared pass is closed so the
+    /// next thing recorded (a pass that samples this target, say) starts clean. Nothing is
+    /// submitted: the layer's work is part of the frame's encoder.
     /// Returns Err if the handle is invalid or no layer is active.
     ///
-    /// Returns the source targets the layer retained; the caller releases them
-    /// to the texture pool now that the encoder that samples them was submitted.
-    pub(crate) fn end_layer(&mut self, queue: &wgpu::Queue, handle: u64) -> crate::error::Result<EndedLayer> {
+    /// Returns the source targets the layer retained for the caller to release to the texture pool.
+    pub(crate) fn end_layer(
+        &mut self,
+        recorder: &mut FrameRecorder,
+        device: &wgpu::Device,
+        handle: u64,
+    ) -> crate::error::Result<EndedLayer> {
         use crate::error::Error;
         let rec = self.targets.get_mut(&handle).ok_or(Error::InvalidHandle)?;
         let mut layer = rec
@@ -627,11 +599,8 @@ impl TargetRegistry {
             .take()
             .ok_or_else(|| Error::invalid("target has no active layer"))?;
         // A clear no draw took must still happen before anything reads the target.
-        layer.resolve_pending_clear(&rec.view);
-        // Explicitly drop the render pass BEFORE finishing the encoder!
-        layer.finish_pass();
-        let cmd = layer.encoder.finish();
-        queue.submit(std::iter::once(cmd));
+        layer.resolve_pending_clear(recorder, device, handle, &rec.view);
+        recorder.close_pass_of(handle);
         Ok(EndedLayer { retained: std::mem::take(&mut layer.retained_sources), backdrop_sets: std::mem::take(&mut layer.backdrop_sets) })
     }
 
@@ -641,7 +610,7 @@ impl TargetRegistry {
     }
 }
 
-/// What ending a layer hands back to the caller once its encoder is submitted.
+/// What ending a layer hands back to the caller.
 pub(crate) struct EndedLayer {
     /// Source targets the layer retained: their textures may return to the pool now.
     pub(crate) retained: Vec<TargetRecord>,

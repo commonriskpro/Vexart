@@ -26,7 +26,7 @@ fn plan(scene: impl FnOnce() -> El) -> (Vec<Vec<[u32; 4]>>, Vec<(u32, u32)>) {
     }
     tree.compute_layout(300.0, 200.0, &mut |node, fams, known, avail| measure_text(&mut core, node, fams, known, avail));
     let mut scratch = PaintScratch::default();
-    scratch.build(&tree, 300.0, 200.0);
+    scratch.build(&tree, 300.0, 200.0, &mut |_, _, _, _| (0.0, 0.0));
     let groups = (0..scratch.backdrop_groups() as u32).map(|g| scratch.backdrop_group(g).iter().map(|b| [b.rect.x, b.rect.y, b.rect.w, b.rect.h]).collect()).collect();
     let order = scratch.segments().iter().filter_map(|s| if let Op::Backdrop { group, index } = s.op { Some((group, index)) } else { None }).collect();
     scope.dispose();

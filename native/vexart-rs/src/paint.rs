@@ -22,7 +22,7 @@
 
 use crate::damage::{Damage, Fp, Footprints};
 use crate::style::*;
-use crate::tree::{Kind, Node, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
+use crate::tree::{Kind, Node, TextMeasure, Tree, FLAG_FOCUS, FLAG_HOVER, FLAG_ZORDER};
 use vexart_core::{
     BackdropBox, BackdropFilter, Color, CommandBuffer, Context, CornerRadii, Gradient, LineRecord, Radii, Rect, Shadow,
     ShapeRect, Size, TextRun,
@@ -318,6 +318,23 @@ const FP_IMAGE: u64 = 1_001;
 const FP_BACKDROP: u64 = 1_002;
 const FP_POP: u64 = 1_003;
 
+/// The width and height the lines of a text node lay out to when drawn in a box `w` wide: the
+/// extent its glyphs occupy before overhang. Not the box: a node whose height is fixed or
+/// stretched below its wrapped content, or a word wider than the box, draws past it.
+///
+/// The measurement is the one the layout used (`measure_text`), so a text that fits as laid out
+/// costs a cache read and only text that wraps or overflows is measured again.
+fn text_content(tree: &Tree, node: &Node, w: f32, measure: &mut TextMeasure) -> (f32, f32) {
+    let ts = &node.tstyle;
+    let ellipsized = node.ext().and_then(|e| e.ellipsized.as_deref());
+    let c = &node.tcache;
+    // The unwrapped lines are what is drawn when nothing wraps: never, or because they fit.
+    if ellipsized.is_none() && !c.nat_w.is_nan() && (ts.no_wrap() || c.nat_w <= w) {
+        return (c.nat_w, c.nat_h);
+    }
+    measure(node, &tree.families, ellipsized.unwrap_or(&node.text), (!ts.no_wrap()).then_some(w))
+}
+
 impl PaintScratch {
     /// Turn damage tracking on or off. While on, every [`build`](Self::build) records the
     /// footprint of what it draws and `damage` compares it with the previous
@@ -493,8 +510,10 @@ impl PaintScratch {
         self.occ.ch = (s.h / GRID as f32).max(1.0);
     }
 
-    /// Rebuild the segments from the laid-out tree for a `tw` x `th` target.
-    pub fn build(&mut self, tree: &Tree, tw: f32, th: f32) {
+    /// Rebuild the segments from the laid-out tree for a `tw` x `th` target. `measure` is the
+    /// text measurement of the layout (see [`TextMeasure`]): the extent text is drawn over is
+    /// what it lays out to, which a box smaller than its content does not contain.
+    pub fn build(&mut self, tree: &Tree, tw: f32, th: f32, measure: &mut TextMeasure) {
         self.used = 0;
         self.tw = tw;
         self.th = th;
@@ -512,11 +531,11 @@ impl PaintScratch {
             self.foot.begin(tw as u32, th as u32);
         }
         let Some(root) = tree.root() else { return };
-        self.paint_node(tree, tree.slot(root), 0.0, 0.0);
+        self.paint_node(tree, tree.slot(root), 0.0, 0.0, measure);
     }
 
     /// Paint the children of `idx` (content origin `(cx, cy)`) that may be visible in the window.
-    fn paint_children(&mut self, tree: &Tree, idx: u32, node: &Node, cx: f32, cy: f32) {
+    fn paint_children(&mut self, tree: &Tree, idx: u32, node: &Node, cx: f32, cy: f32, measure: &mut TextMeasure) {
         if node.flags & FLAG_ZORDER != 0 {
             let start = self.zbuf.len();
             self.zbuf.extend_from_slice(&node.children);
@@ -524,7 +543,7 @@ impl PaintScratch {
             let end = self.zbuf.len();
             for i in start..end {
                 let c = self.zbuf[i];
-                self.paint_node(tree, c, cx, cy);
+                self.paint_node(tree, c, cx, cy, measure);
             }
             self.zbuf.truncate(start);
             return;
@@ -532,11 +551,11 @@ impl PaintScratch {
         let win = self.clip;
         let (lo, hi) = if node.style.dir == Dir::Column { (win[1] - cy, win[3] - cy) } else { (win[0] - cx, win[2] - cx) };
         for &c in &node.children[tree.child_range(idx, lo, hi)] {
-            self.paint_node(tree, c, cx, cy);
+            self.paint_node(tree, c, cx, cy, measure);
         }
     }
 
-    fn paint_node(&mut self, tree: &Tree, idx: u32, ox: f32, oy: f32) {
+    fn paint_node(&mut self, tree: &Tree, idx: u32, ox: f32, oy: f32, measure: &mut TextMeasure) {
         let node = &tree.nodes[idx as usize];
         if node.style.hidden {
             return;
@@ -564,27 +583,29 @@ impl PaintScratch {
                         }
                     }
                     self.cur().texts.push(TextItem { node: idx, x: lx, y: ly, w, h, alpha });
-                    self.occ.mark([lx, ly, lx + w, ly + h]);
+                    // What the text is drawn over: its laid-out lines, which a box shorter or
+                    // narrower than its content does not contain.
+                    let (cw, ch) = text_content(tree, node, w, measure);
+                    let (iw, ih) = (w.max(cw), h.max(ch));
+                    self.occ.mark([lx, ly, lx + iw, ly + ih]);
                     if self.open.is_some() {
-                        // Glyphs reach past the line box, and text that does not wrap runs on past
-                        // its box when it is wider than it (see `note_text`).
-                        let ts = &node.tstyle;
-                        let pad = (ts.size * 0.5).ceil() + 1.0;
-                        let over = if ts.no_wrap() && node.tcache.nat_w.is_finite() { (node.tcache.nat_w - w).max(0.0) } else { 0.0 };
-                        self.note_painted([lx - pad - over, ly - pad, lx + w + pad + over, ly + h + pad]);
+                        // Glyphs reach past the lines too (descenders, italic overhang, bearings).
+                        let pad = (node.tstyle.size * 0.5).ceil() + 1.0;
+                        self.note_painted([lx - pad, ly - pad, lx + iw + pad, ly + ih + pad]);
                     }
                     if self.tracking {
-                        self.note_text(tree, node, [x, y, w, h], alpha);
+                        self.note_text(tree, node, [x, y, w, h], [iw, ih], alpha);
                     }
                 }
             }
-            Kind::Box | Kind::Image => self.paint_box(tree, idx, node, x, y, w, h),
+            Kind::Box | Kind::Image => self.paint_box(tree, idx, node, x, y, w, h, measure),
         }
         self.alpha = saved_alpha;
     }
 
-    /// Footprint of a text node drawn in `rect` (`[x, y, w, h]`, absolute).
-    fn note_text(&mut self, tree: &Tree, node: &Node, rect: [f32; 4], alpha: f32) {
+    /// Footprint of a text node drawn in `rect` (`[x, y, w, h]`, absolute) whose lines take
+    /// `ink` (`[w, h]`, at least the box).
+    fn note_text(&mut self, tree: &Tree, node: &Node, rect: [f32; 4], ink: [f32; 2], alpha: f32) {
         let ts = &node.tstyle;
         let content: &str = match node.ext().and_then(|e| e.ellipsized.as_deref()) {
             Some(s) => s,
@@ -598,11 +619,9 @@ impl PaintScratch {
         std::hash::Hasher::write(&mut hash, content.as_bytes());
         let sc = self.cur().scissor;
         hash.scissor(sc);
-        // Glyphs reach past the line box (descenders, italic overhang, side bearings), and text
-        // that does not wrap runs on past its box when it is wider than it.
+        // Glyphs reach past the laid-out lines (descenders, italic overhang, side bearings).
         let pad = (ts.size * 0.5).ceil() + 1.0;
-        let over = if ts.no_wrap() && node.tcache.nat_w.is_finite() { (node.tcache.nat_w - w).max(0.0) } else { 0.0 };
-        let bounds = [x - pad - over, y - pad, x + w + pad + over, y + h + pad];
+        let bounds = [x - pad, y - pad, x + ink[0] + pad, y + ink[1] + pad];
         let b = self.clip_to_scissor(bounds, sc);
         self.foot.entry(b, hash.done());
     }
@@ -629,7 +648,7 @@ impl PaintScratch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_box(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+    fn paint_box(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32, measure: &mut TextMeasure) {
         let style = &node.style;
         let visual = Self::visual_bounds(node, x, y, w, h);
         let transformed = node.fx().transform.is_some_and(|t| !t.is_identity());
@@ -660,7 +679,7 @@ impl PaintScratch {
         if node.kind == Kind::Image {
             self.image(node, x, y, w, h);
         }
-        self.paint_content(tree, idx, node, x, y, w, h);
+        self.paint_content(tree, idx, node, x, y, w, h, measure);
         if !tree.aux.is_empty() {
             if let Some(d) = tree.aux.get(&tree.id_of(idx)).and_then(|a| a.divider) {
                 self.dividers(tree, idx, node, [x, y, w, h], d);
@@ -714,13 +733,13 @@ impl PaintScratch {
     /// The children of a box, clipped to it when it clips, on a rounded-clip surface when the
     /// scissor cannot express the clip.
     #[allow(clippy::too_many_arguments)]
-    fn paint_content(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32) {
+    fn paint_content(&mut self, tree: &Tree, idx: u32, node: &Node, x: f32, y: f32, w: f32, h: f32, measure: &mut TextMeasure) {
         if node.children.is_empty() {
             return;
         }
         if !node.clips() {
             let s = tree.scroll_eff(idx);
-            self.paint_children(tree, idx, node, x - s[0], y - s[1]);
+            self.paint_children(tree, idx, node, x - s[0], y - s[1], measure);
             return;
         }
         let window = self.clip;
@@ -735,7 +754,7 @@ impl PaintScratch {
         let sc = self.scissor_of(self.clip);
         self.open_segment(sc);
         let s = tree.scroll_eff(idx);
-        self.paint_children(tree, idx, node, x - s[0], y - s[1]);
+        self.paint_children(tree, idx, node, x - s[0], y - s[1], measure);
         self.scrollbars(tree, idx, node, x, y, w, h, s);
         match surface {
             Some(r) => self.end_clip_surface(r, window),

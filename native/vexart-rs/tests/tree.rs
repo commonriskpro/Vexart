@@ -211,7 +211,7 @@ fn test_layout_produces_the_expected_commands() {
     assert!(label[2] > 0.0 && label[3] == 17.0, "measured text: {label:?}");
 
     let mut scratch = PaintScratch::default();
-    scratch.build(&tree, 200.0, 100.0);
+    scratch.build(&tree, 200.0, 100.0, &mut |_, _, _, _| (0.0, 0.0));
     // Two shape rects (background, red box): uniform radii -> kind 1. Equal neighbours coalesce.
     let kinds: Vec<(u16, u32)> = scratch.segments()[0].commands.commands().map(|c| (c.kind, c.count)).collect();
     assert_eq!(kinds, vec![(1, 2)]);
@@ -238,7 +238,7 @@ fn test_per_corner_radii_and_gradient_choose_their_kinds() {
     let mut core = core();
     layout(&mut tree, &mut core, 100.0, 100.0);
     let mut scratch = PaintScratch::default();
-    scratch.build(&tree, 100.0, 100.0);
+    scratch.build(&tree, 100.0, 100.0, &mut |_, _, _, _| (0.0, 0.0));
     let kinds: Vec<u16> = scratch.segments()[0].commands.commands().map(|c| c.kind).collect();
     assert_eq!(kinds, vec![2, 12, 20, 1], "corners, gradient, shadow then its box");
     root.dispose();
@@ -255,9 +255,9 @@ fn test_paint_scratch_reuses_its_allocations() {
         (tree, root)
     };
     let mut scratch = PaintScratch::default();
-    scratch.build(&tree, 200.0, 100.0);
+    scratch.build(&tree, 200.0, 100.0, &mut |_, _, _, _| (0.0, 0.0));
     let cap = scratch.segments()[0].commands.staged_bytes();
-    scratch.build(&tree, 200.0, 100.0);
+    scratch.build(&tree, 200.0, 100.0, &mut |_, _, _, _| (0.0, 0.0));
     assert_eq!(scratch.segments()[0].commands.staged_bytes(), cap, "a rebuild produces the same bytes");
 }
 

@@ -2,7 +2,8 @@
 //!
 //! cargo run --release -p vexart-rs --example dashboard -- --frames 200 --transport shm --output discard
 //!
-//! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions|surface-blur-4|surface-blur-12|surface-mixed  --frames N  --warmup N  --transport shm|direct
+//! Flags: --scene dashboard|text-heavy|heavy-bg|long-list|shadows|blur-small|blur-medium|blur-large|blur-regions|surface-blur-4|surface-blur-12|surface-mixed|corners|scatter8|blocks45|scatter  --frames N  --warmup N  --transport shm|direct
+//!        --rects K --side S (scene `scatter`: K squares of S pixels)  --rect-ns N --patch-ps N --full-ps N (the `DamagePolicy` constants, to measure them)
 //!        --output discard|stdout|ring-sim  --dsr (wait for the consumer's status reply after each frame)
 //!        --emit partial|full (default partial: dirty rectangles as `a=f` patches, as a terminal that answers the capability probe gets them; full: every frame whole)
 //!        --size WxH|auto  --png PATH [--png-scale N] [--png-tick N]  --json PATH
@@ -25,7 +26,7 @@
 //! system's start-up cost and for the cost of copying one frame into shared memory, and exit.
 
 use std::time::Instant;
-use vexart_core::{BackdropFilter, NativePresentationStats, PartialEmit, TransportMode};
+use vexart_core::{BackdropFilter, DamagePolicy, NativePresentationStats, PartialEmit, TransportMode};
 use vexart_rs::reactive::{batch, create_signal, Signal};
 use vexart_rs::style::*;
 use vexart_rs::term::{self, TermGuard};
@@ -277,6 +278,45 @@ pub(crate) fn surface_filters(width: u32, height: u32, tick: Signal<u32>, panels
     stretching().width(width as f32).height(height as f32).bg(rgba(0x0b0b10ff)).children(cells.collect::<Vec<_>>()).child(mover).children(filtered.collect::<Vec<_>>())
 }
 
+/// A dark page with small boxes whose colour changes every frame: each box is one rectangle of
+/// damage, nothing else changes. The scenes of scattered damage are lists of these.
+pub(crate) fn widgets(width: u32, height: u32, tick: Signal<u32>, boxes: &[(u32, u32, u32, u32)]) -> El {
+    let now = move || tick.get();
+    let boxed_widgets = boxes.iter().enumerate().map(|(i, &(x, y, w, h))| {
+        stretching()
+            .absolute(x as f32, y as f32)
+            .width(w as f32)
+            .height(h as f32)
+            .radius(10.0)
+            .bg(move || rgba(0x1000a0ffu32.wrapping_add((now() + i as u32 * 7).wrapping_mul(0x05030100) & 0x7f7f7f00)))
+    });
+    stretching().width(width as f32).height(height as f32).bg(rgba(0x141414ff)).children(boxed_widgets.collect::<Vec<_>>())
+}
+
+/// The boxes of a named scattered-damage scene on a `width` x `height` frame.
+pub(crate) fn scattered_boxes(scene: &str, width: u32, height: u32, rects: usize, side: u32) -> Vec<(u32, u32, u32, u32)> {
+    match scene {
+        // Two small widgets in opposite corners.
+        "corners" => vec![(32, 32, 240, 140), (width - 272, height - 172, 240, 140)],
+        // Eight small widgets scattered over the frame.
+        "scatter8" => (0..8u32)
+            .map(|i| (60 + (i % 4) * (width - 320) / 3 + (i / 4) * 90, 90 + (i / 4) * (height - 330) + (i % 3) * 40, 200, 120))
+            .collect(),
+        // About 45% of the pixels in three large disjoint blocks.
+        "blocks45" => {
+            let (w, h) = (width * 540 / 1920, height * 576 / 1080);
+            vec![(width * 40 / 1920, height * 40 / 1080, w, h), (width * 700 / 1920, height * 470 / 1080, w, h), (width * 1340 / 1920, height * 40 / 1080, w, h)]
+        }
+        // `rects` squares of `side` pixels on a regular grid with gaps: the calibration scene.
+        _ => {
+            let cols = (((rects as f32) * width as f32 / height as f32).sqrt().ceil() as u32).max(1);
+            let rows = (rects as u32).div_ceil(cols);
+            let (cw, ch) = (width / cols, height / rows);
+            (0..rects as u32).map(|i| ((i % cols) * cw + (cw.saturating_sub(side)) / 2, (i / cols) * ch + (ch.saturating_sub(side)) / 2, side.min(cw), side.min(ch))).collect()
+        }
+    }
+}
+
 /// A 1000-row list scrolled a few pixels per frame.
 pub(crate) fn long_list(width: u32, height: u32, tick: Signal<u32>) -> El {
     stretching()
@@ -502,6 +542,10 @@ pub(crate) fn shm_consumer() {
     }
 }
 
+/// Patch escapes (`a=f` edits asking for no reply) the emulated terminal has seen: how many
+/// rectangles the engine sent.
+pub(crate) static PATCH_ESCAPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A `Write` sink standing in for the terminal: it finds the `t=s` Kitty escapes in what the
 /// engine writes and forwards each segment name to the consumer process.
 pub(crate) struct RingSimSink {
@@ -563,6 +607,9 @@ impl std::io::Write for RingSimSink {
             let body = &self.pending[start + 3..end];
             if let Some(semi) = body.iter().position(|&c| c == b';') {
                 let (header, payload) = (&body[..semi], &body[semi + 1..]);
+                if header.split(|&c| c == b',').any(|kv| kv == b"a=f") && header.split(|&c| c == b',').any(|kv| kv == b"q=1") {
+                    PATCH_ESCAPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(reply) = terminal_reply(header) {
                     self.replies.lock().expect("replies").extend_from_slice(&reply);
                 }
@@ -592,9 +639,9 @@ impl std::io::Write for RingSimSink {
 /// as the run loop does with stdin; with `--output stdout` the real terminal answers. With
 /// `--output discard` nothing is there to answer, so the mode is armed through the supported
 /// override (`VEXART_PARTIAL_EMIT=force`: no probe).
-fn emit_config(emit: &str, output: &str) -> AppConfig {
+fn emit_config(emit: &str, output: &str, policy: DamagePolicy) -> AppConfig {
     let mut config = AppConfig::from_env();
-    config.partial_emit = (emit == "partial").then(|| PartialEmit { probe: output != "discard", ..PartialEmit::default() });
+    config.partial_emit = (emit == "partial").then_some(PartialEmit { probe: output != "discard", policy });
     // tmux is a property of the terminal that is there: a headless run has none.
     config.full_frames_only &= output == "stdout";
     config
@@ -624,6 +671,8 @@ fn main() {
     let mut png_tick = None::<u32>;
     let (mut startup_probe, mut memcpy_probe_flag) = (false, false);
     let mut emit = "partial".to_string();
+    let mut policy = DamagePolicy::default();
+    let (mut rects, mut side) = (8usize, 128u32);
     while let Some(a) = args.next() {
         let mut val = || args.next().expect("flag needs a value");
         match a.as_str() {
@@ -641,6 +690,11 @@ fn main() {
             "--dsr" => dsr = true,
             "--startup" => startup_probe = true,
             "--memcpy" => memcpy_probe_flag = true,
+            "--rects" => rects = val().parse().unwrap(),
+            "--side" => side = val().parse().unwrap(),
+            "--rect-ns" => policy.rect_ns = val().parse().unwrap(),
+            "--patch-ps" => policy.patch_pixel_ps = val().parse().unwrap(),
+            "--full-ps" => policy.full_pixel_ps = val().parse().unwrap(),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -685,7 +739,7 @@ fn main() {
             height,
             transport: if transport == "direct" { TransportMode::Direct } else { TransportMode::Shm },
             presentation,
-            ..emit_config(&emit, &output)
+            ..emit_config(&emit, &output, policy)
         },
         || match scene.as_str() {
             "text-heavy" => {
@@ -693,6 +747,11 @@ fn main() {
                 let el = text_heavy(width, height, &sigs);
                 *lines_cell.borrow_mut() = sigs;
                 el
+            }
+            "corners" | "scatter8" | "blocks45" | "scatter" => {
+                let tick = create_signal(0u32);
+                tick_cell.set(Some(tick));
+                widgets(width, height, tick, &scattered_boxes(&scene, width, height, rects, side))
             }
             "heavy-bg" | "long-list" | "shadows" | "blur-small" | "blur-medium" | "blur-large" | "blur-regions" | "surface-blur-4" | "surface-blur-12" | "surface-mixed" => {
                 let tick = create_signal(0u32);
@@ -812,7 +871,9 @@ fn main() {
     let trace = std::env::var_os("VEXART_ALLOC_TRACE").is_some();
     #[cfg(feature = "count-alloc")]
     vexart_rs::alloc_count::trace_arm(trace);
+    let escapes0 = PATCH_ESCAPES.load(std::sync::atomic::Ordering::Relaxed);
     let (cpu0, wall0) = (sys::cpu_times(), Instant::now());
+    let gpu0 = app.core().gpu_stats();
     for n in 0..frames {
         let t = Instant::now();
         mutate(&app, warmup + 1 + n);
@@ -850,6 +911,8 @@ fn main() {
         pump(&mut app);
     }
     let (cpu1, wall) = (sys::cpu_times(), wall0.elapsed().as_secs_f64());
+    let gpu = app.core().gpu_stats().since(gpu0);
+    let per_frame = |n: u64| n as f64 / frames as f64;
     let (cpu_user, cpu_sys) = (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1);
     let allocs_per_frame = (allocs() - allocs_before) as f64 / frames as f64;
     #[cfg(feature = "count-alloc")]
@@ -890,6 +953,7 @@ fn main() {
 \"allocsPerFrame\":{allocs_per_frame:.1},\"allocsPerFramePhases\":{{\"layout\":{:.1},\"build\":{:.1},\"submit\":{:.1},\"present\":{:.1}}},\
 \"rssMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0},\"peak\":{:.0}}},\
 \"footprintMb\":{{\"afterInit\":{:.0},\"afterFirstFrame\":{:.0},\"afterWarmup\":{:.0},\"end\":{:.0}}},\
+\"gpuPerFrame\":{{\"submits\":{:.2},\"renderPasses\":{:.2},\"computePasses\":{:.2},\"uploads\":{:.2},\"uploadBytes\":{:.0}}},\
 \"gpuResources\":{resources}}}",
         if dsr { "end-to-end (consumer status reply)" } else { "producer-only (no consumer)" },
         arming(&emit, &output),
@@ -901,6 +965,7 @@ fn main() {
         phase_allocs[0] as f64 / frames as f64, phase_allocs[1] as f64 / frames as f64, phase_allocs[2] as f64 / frames as f64, phase_allocs[3] as f64 / frames as f64,
         mb(mem_init.0), mb(mem_first.0), mb(mem_warm.0), mb(mem_end.0), mb(peak),
         mb(mem_init.1), mb(mem_first.1), mb(mem_warm.1), mb(mem_end.1),
+        per_frame(gpu.submits), per_frame(gpu.render_passes), per_frame(gpu.compute_passes), per_frame(gpu.uploads), per_frame(gpu.upload_bytes),
     );
     drop(app);
     if let Some(mut child) = consumer_child {
@@ -913,6 +978,8 @@ fn main() {
         };
         let ms = |t: libc::timeval| (t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3) / (frames + warmup + 1) as f64;
         eprintln!("consumer (emulated terminal) cpu per frame: user {:.3} ms, sys {:.3} ms", ms(usage.ru_utime), ms(usage.ru_stime));
+        let escapes = PATCH_ESCAPES.load(std::sync::atomic::Ordering::Relaxed) - escapes0;
+        eprintln!("patch escapes (rectangles) per patch frame: {:.2}", escapes as f64 / patch.frames.max(1) as f64);
     }
     match json_path {
         Some(p) => std::fs::write(p, json).unwrap(),

@@ -110,8 +110,6 @@ pub(crate) struct Transport {
     direct_buf: Vec<u8>,
     /// Partial (dirty-region) emission: off unless a context configures it.
     pub(crate) partial: super::partial::PartialState,
-    /// Row-gather buffer of the patch emitter, reused from frame to frame.
-    patch_scratch: Vec<u8>,
 }
 
 impl Default for Transport {
@@ -208,6 +206,16 @@ impl ShmLease {
         Ok((Self::Ring(slot), name, hashes))
     }
 
+    /// Add a segment holding `bytes` to the presentation this lease claimed (a ring slot) and
+    /// return its name: a frame of patches is one segment per rectangle. Owned transfers are
+    /// single segments and never grow.
+    fn append(&self, shm: &SharedShm, zlib: &mut BandZlib, bytes: &[u8]) -> Result<std::ffi::CString> {
+        match self {
+            Self::Ring(slot) => lock_shm(shm).append_ring_with(*slot, bytes.len(), |dst| zlib.copy(dst, bytes)),
+            Self::Owned(_) => Err(Error::invalid("an owned SHM transfer is a single segment")),
+        }
+    }
+
     fn publish(self, shm: &SharedShm, owner: Option<&mut u64>) {
         match self {
             Self::Ring(slot) => lock_shm(shm).ring_mark_in_flight(slot),
@@ -242,7 +250,6 @@ impl Transport {
             writer,
             direct_buf: Vec::new(),
             partial: Default::default(),
-            patch_scratch: Vec::new(),
         }
     }
 
@@ -288,7 +295,6 @@ impl Transport {
         self.frames.clear();
         self.zlib.shutdown();
         self.direct_buf = Vec::new();
-        self.patch_scratch = Vec::new();
     }
 
 
@@ -298,7 +304,6 @@ impl Transport {
     pub(crate) fn trim(&mut self) {
         self.zlib.shutdown();
         self.direct_buf = Vec::new();
-        self.patch_scratch = Vec::new();
     }
 
     // ─── Native Presentation (Phase 2b) ────────────────────────────────────
@@ -758,50 +763,7 @@ pub(super) fn do_readback_with<R, F>(
 where
     F: FnOnce(&[u8]) -> R,
 {
-    use crate::composite::readback::{consume_staging_slot, submit_readback_gpu_pass};
-
-    let device_ptr: *const wgpu::Device = &pctx.wgpu.device;
-    let queue_ptr: *const wgpu::Queue = &pctx.wgpu.queue;
-    let pipeline_ptr: *const wgpu::ComputePipeline = pctx.wgpu.pipelines.unpremultiply_pack();
-    let bgl_ptr: *const wgpu::BindGroupLayout = pctx.wgpu.pipelines.unpremultiply_bgl();
-
-    let path = pctx.wgpu.readback_path;
-    let rec = pctx.targets.get_mut(target)?;
-    let slot = rec.advance_staging_slot();
-    let (storage_buf, staging_buf, bind_group) =
-        rec.ensure_readback_buffers(unsafe { &*device_ptr }, unsafe { &*bgl_ptr }, path)?;
-    let storage_ptr: *const wgpu::Buffer = storage_buf;
-    let staging_ptr: *const wgpu::Buffer = staging_buf;
-    let bg_ptr: *const wgpu::BindGroup = bind_group;
-
-    let needed = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-
-    let rx = unsafe {
-        submit_readback_gpu_pass(
-            &*device_ptr,
-            &*queue_ptr,
-            &*pipeline_ptr,
-            &*bg_ptr,
-            &*storage_ptr,
-            &*staging_ptr,
-            path,
-            width,
-            height,
-        )?
-    };
-
-    rec.staging_mapped[slot] = true;
-    let res = unsafe {
-        consume_staging_slot(
-            &*device_ptr,
-            &*staging_ptr,
-            rx,
-            needed,
-            callback,
-        )
-    };
-    rec.staging_mapped[slot] = false;
-    res
+    crate::composite::readback::readback_target_with(pctx, target, width, height, callback)
 }
 
 

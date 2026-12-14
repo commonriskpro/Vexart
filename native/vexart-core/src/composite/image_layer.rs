@@ -16,6 +16,26 @@ pub struct BridgeLayerBatchItem {
     pub instance: BridgeImageTransformInstance,
 }
 
+/// Draw `instances` of the bound quad pipeline in `pass`, inside `scissor` (cut to the target)
+/// when one is set. A scissor that leaves nothing draws nothing.
+fn draw_in_scissor(pass: &mut wgpu::RenderPass<'_>, scissor: Option<[u32; 4]>, size: (u32, u32), instances: std::ops::Range<u32>) {
+    match scissor {
+        Some(s) => {
+            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, size.0, size.1) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.draw(0..6, instances);
+            }
+        }
+        None => pass.draw(0..6, instances),
+    }
+}
+
+/// The size and effective scissor of `target`: the open layer's, else the target's own.
+fn target_size_and_scissor(pctx: &PaintContext, target: u64) -> Result<((u32, u32), Option<[u32; 4]>)> {
+    let rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
+    Ok(((rec.width, rec.height), rec.active_layer.as_ref().and_then(|l| l.scissor).or(rec.scissor)))
+}
+
 /// Composite a source image onto a target at the given position.
 /// The image is rendered using the image pipeline (cmd_kind=9).
 /// x, y, w, h are pixel coordinates within the target.
@@ -33,22 +53,8 @@ pub(crate) fn composite_render_image_layer(
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
-
-    // Look up target and image.
-    let (tw_u32, th_u32, scissor) = match pctx.targets.get(target) {
-        Some(r) => (
-            r.width,
-            r.height,
-            r.active_layer
-                .as_ref()
-                .and_then(|l| l.scissor)
-                .or(r.scissor),
-        ),
-        None => return Err(Error::InvalidHandle),
-    };
-
-    let tw = tw_u32 as f32;
-    let th = th_u32 as f32;
+    let (size, scissor) = target_size_and_scissor(pctx, target)?;
+    let (tw, th) = (size.0 as f32, size.1 as f32);
 
     // Convert pixel coords to NDC for the image instance.
     // NDC: x in [-1,1], y in [-1,1] (Y flipped).
@@ -67,131 +73,19 @@ pub(crate) fn composite_render_image_layer(
         _pad1: 0.0,
         _pad2: 0.0,
     };
-
     let instance_bytes = bytes_of(&instance);
-
-    // Get bind group for the source image (fall back to transparent if missing).
-    let bind_group: *const wgpu::BindGroup = if let Some(img) = pctx.images.get(&image) {
-        &img.bind_group as *const wgpu::BindGroup
-    } else {
-        &pctx.fallback_bind_group as *const wgpu::BindGroup
-    };
-
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
+    pctx.stage_upload(offset, instance_bytes);
 
-    // Encode render pass into the target's active layer encoder if present,
-    // or create a new standalone encoder.
-    let target_view_ptr: *const wgpu::TextureView = {
-        let r = pctx.targets.get(target).unwrap();
-        &r.view as *const wgpu::TextureView
-    };
-
-    if pctx.targets.get(target).unwrap().active_layer.is_some() {
-        // Render into existing layer encoder.
-        let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(target).unwrap();
-        // SAFETY: view and active_layer are disjoint fields of the same TargetRecord.
-        let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-        let layer = unsafe {
-            (*rec_ptr)
-                .active_layer
-                .as_mut()
-                .expect("active layer disappeared")
-        };
-
-        let clear_op = layer.take_first_load_op();
-
-        layer.finish_pass();
-        let mut pass = layer
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-composite-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: view_ref,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: clear_op,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        // SAFETY: bind_group extracted before mutable borrow; still valid.
-        pass.set_bind_group(0, unsafe { &*bind_group }, &[]);
-        if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                pass.draw(0..6, 0..1);
-            }
-        } else {
-            pass.draw(0..6, 0..1);
-        }
-    } else {
-        // No active layer: standalone encoder.
-        let mut encoder =
-            pctx.wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vexart-composite-encoder"),
-                });
-
-        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
-
-        // SAFETY: target_view_ptr was extracted above; target still in registry.
-        let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-composite-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: view_ref,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: clear_op,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        // SAFETY: bind_group extracted before any mutable ops; still valid.
-        pass.set_bind_group(0, unsafe { &*bind_group }, &[]);
-        if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                pass.draw(0..6, 0..1);
-            }
-        } else {
-            pass.draw(0..6, 0..1);
-        }
-        drop(pass);
-
-        let cmd = encoder.finish();
-        pctx.wgpu.queue.submit(std::iter::once(cmd));
-    }
-
+    // The source image's bind group (the transparent fallback when it is missing).
+    let PaintContext { targets, recorder, wgpu, images, fallback_bind_group, vertex_buffer, .. } = pctx;
+    let bind_group = images.get(&image).map_or(&*fallback_bind_group, |img| &img.bind_group);
+    let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+    let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-pass", wgpu::LoadOp::Clear(clear.to_wgpu()));
+    pass.set_pipeline(wgpu.pipelines.image());
+    pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+    pass.set_bind_group(0, bind_group, &[]);
+    draw_in_scissor(&mut pass, scissor, size, 0..1);
     Ok(())
 }
 
@@ -208,129 +102,19 @@ pub(crate) fn composite_render_image_transform_layer(
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
-
-    let (tw_u32, th_u32, scissor, target_view_ptr) = match pctx.targets.get(target) {
-        Some(r) => (
-            r.width,
-            r.height,
-            r.active_layer
-                .as_ref()
-                .and_then(|l| l.scissor)
-                .or(r.scissor),
-            &r.view as *const wgpu::TextureView,
-        ),
-        None => return Err(Error::InvalidHandle),
-    };
-
-    let bind_group: *const wgpu::BindGroup = if let Some(img) = pctx.images.get(&image) {
-        &img.bind_group as *const wgpu::BindGroup
-    } else {
-        &pctx.fallback_bind_group as *const wgpu::BindGroup
-    };
-
+    let (size, scissor) = target_size_and_scissor(pctx, target)?;
     let instance_bytes = bytes_of(instance);
-
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
+    pctx.stage_upload(offset, instance_bytes);
 
-    if pctx.targets.get(target).unwrap().active_layer.is_some() {
-        let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(target).unwrap();
-        let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-        let layer = unsafe {
-            (*rec_ptr)
-                .active_layer
-                .as_mut()
-                .expect("active layer disappeared")
-        };
-
-        let clear_op = layer.take_first_load_op();
-
-        layer.finish_pass();
-        let mut pass = layer
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-composite-transform-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: view_ref,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: clear_op,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, unsafe { &*bind_group }, &[]);
-        if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                pass.draw(0..6, 0..1);
-            }
-        } else {
-            pass.draw(0..6, 0..1);
-        }
-    } else {
-        let mut encoder =
-            pctx.wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vexart-composite-transform-encoder"),
-                });
-
-        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
-
-        let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-composite-transform-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: view_ref,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: clear_op,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, unsafe { &*bind_group }, &[]);
-        if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                pass.draw(0..6, 0..1);
-            }
-        } else {
-            pass.draw(0..6, 0..1);
-        }
-        drop(pass);
-
-        let cmd = encoder.finish();
-        pctx.wgpu.queue.submit(std::iter::once(cmd));
-    }
-
+    let PaintContext { targets, recorder, wgpu, images, fallback_bind_group, vertex_buffer, .. } = pctx;
+    let bind_group = images.get(&image).map_or(&*fallback_bind_group, |img| &img.bind_group);
+    let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+    let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-transform-pass", wgpu::LoadOp::Clear(clear.to_wgpu()));
+    pass.set_pipeline(wgpu.pipelines.image_transform());
+    pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+    pass.set_bind_group(0, bind_group, &[]);
+    draw_in_scissor(&mut pass, scissor, size, 0..1);
     Ok(())
 }
 
@@ -346,115 +130,27 @@ pub(crate) fn composite_update_uniform(
     if target == 0 || source_target == 0 {
         return Err(Error::invalid("target handles must be non-zero"));
     }
-
-    let bind_group_ptr: *const wgpu::BindGroup = {
-        let source_rec = pctx.targets.get_mut(source_target).ok_or(Error::InvalidHandle)?;
-        let bg = source_rec.ensure_sample_bind_group(
-            &pctx.wgpu.device,
-            &pctx.wgpu.image_bind_group_layout,
-            &pctx.wgpu.cached_sampler,
-        );
-        bg as *const wgpu::BindGroup
-    };
-
-    let instance_bytes = bytes_of(instance);
-
-    let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
-
-    let target_view_ptr: *const wgpu::TextureView = {
-        let target_rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
-        &target_rec.view as *const wgpu::TextureView
-    };
-
-    if pctx.targets.get(target).unwrap().active_layer.is_some() {
-        let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(target).unwrap();
-        let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-        let layer = unsafe {
-            (*rec_ptr)
-                .active_layer
-                .as_mut()
-                .expect("active layer disappeared")
-        };
-
-        let clear_op = layer.take_first_load_op();
-
-        layer.finish_pass();
-        let mut pass = layer
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-composite-uniform-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: view_ref,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: clear_op,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-        // The source is another render target, whose RGB is already
-        // premultiplied by alpha. Use the matching blend factors so this
-        // retained-compositor path does not premultiply it twice.
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, unsafe { &*bind_group_ptr }, &[]);
-        pass.draw(0..6, 0..1);
-    } else {
-        let mut encoder =
-            pctx.wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vexart-composite-uniform-encoder"),
-                });
-
-        let clear_op = wgpu::LoadOp::Clear(clear.to_wgpu());
-
-        let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-composite-uniform-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: view_ref,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: clear_op,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        // See the active-layer path above: source targets are premultiplied.
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        pass.set_bind_group(0, unsafe { &*bind_group_ptr }, &[]);
-        pass.draw(0..6, 0..1);
-        drop(pass);
-
-        let cmd = encoder.finish();
-        pctx.wgpu.queue.submit(std::iter::once(cmd));
+    if pctx.targets.get(target).is_none() {
+        return Err(Error::InvalidHandle);
     }
+    let instance_bytes = bytes_of(instance);
+    let offset = pctx.alloc_vertex_space(instance_bytes.len());
+    pctx.stage_upload(offset, instance_bytes);
 
+    let PaintContext { targets, recorder, wgpu, vertex_buffer, .. } = pctx;
+    let bind_group = targets
+        .get_mut(source_target)
+        .ok_or(Error::InvalidHandle)?
+        .ensure_sample_bind_group(&wgpu.device, &wgpu.image_bind_group_layout, &wgpu.cached_sampler)
+        .clone();
+    let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+    let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-uniform-pass", wgpu::LoadOp::Clear(clear.to_wgpu()));
+    // The source is another render target, whose RGB is already premultiplied by alpha. Use the
+    // matching blend factors so this retained-compositor path does not premultiply it twice.
+    pass.set_pipeline(wgpu.pipelines.image_transform_premultiplied());
+    pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+    pass.set_bind_group(0, &bind_group, &[]);
+    pass.draw(0..6, 0..1);
     Ok(())
 }
 
@@ -472,160 +168,49 @@ pub(crate) fn composite_layers_batch(
     if items.is_empty() {
         return Ok(());
     }
-
-    let (tw_u32, th_u32, scissor, target_view_ptr) = match pctx.targets.get(target) {
-        Some(r) => (
-            r.width,
-            r.height,
-            r.active_layer
-                .as_ref()
-                .and_then(|l| l.scissor)
-                .or(r.scissor),
-            &r.view as *const wgpu::TextureView,
-        ),
-        None => return Err(Error::InvalidHandle),
-    };
+    let (size, scissor) = target_size_and_scissor(pctx, target)?;
 
     // Ensure sample bind groups for all source targets and collect them.
-    let mut bind_group_ptrs = Vec::with_capacity(items.len());
+    let mut bind_groups = Vec::with_capacity(items.len());
     let mut instances = Vec::with_capacity(items.len());
     for item in items {
         if item.source_target == 0 {
             return Err(Error::invalid("layer source target must be non-zero"));
         }
-        let source_rec = pctx
-            .targets
-            .get_mut(item.source_target)
-            .ok_or(Error::InvalidHandle)?;
+        let source_rec = pctx.targets.get_mut(item.source_target).ok_or(Error::InvalidHandle)?;
         let bg = source_rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
             &pctx.wgpu.cached_sampler,
         );
-        bind_group_ptrs.push(bg as *const wgpu::BindGroup);
+        bind_groups.push(bg.clone());
         instances.push(item.instance);
     }
 
     let instance_bytes = bytemuck::cast_slice::<BridgeImageTransformInstance, u8>(&instances);
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
+    pctx.stage_upload(offset, instance_bytes);
 
-    if pctx.targets.get(target).unwrap().active_layer.is_some() {
-        let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(target).unwrap();
-        let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-        let layer = unsafe {
-            (*rec_ptr)
-                .active_layer
-                .as_mut()
-                .expect("active layer disappeared")
-        };
-
-        let clear_op = layer.take_first_load_op();
-
-        layer.finish_pass();
-        let mut pass = layer
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-composite-layers-batch-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: view_ref,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: clear_op,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-
-        let should_draw = if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
-
-        if should_draw {
-            for (i, &bg_ptr) in bind_group_ptrs.iter().enumerate() {
-                // SAFETY: bg_ptr points to a cached wgpu::BindGroup in source target.
-                pass.set_bind_group(0, unsafe { &*bg_ptr }, &[]);
-                pass.draw(0..6, i as u32..(i as u32 + 1));
-            }
+    let PaintContext { targets, recorder, wgpu, vertex_buffer, .. } = pctx;
+    let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+    // A target without a layer composes over what it holds.
+    let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-layers-batch-pass", wgpu::LoadOp::Load);
+    pass.set_pipeline(wgpu.pipelines.image_transform_premultiplied());
+    pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+    let window = match scissor {
+        Some(s) => target::clamp_scissor(s, size.0, size.1),
+        None => Some([0, 0, size.0, size.1]),
+    };
+    if let Some([sx, sy, sw, sh]) = window {
+        // An unscissored target keeps the pass's full-target default: only a scissor is set.
+        if scissor.is_some() {
+            pass.set_scissor_rect(sx, sy, sw, sh);
         }
-    } else {
-        let mut encoder =
-            pctx.wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vexart-composite-layers-batch-encoder"),
-                });
-
-        let view_ref: &wgpu::TextureView = unsafe { &*target_view_ptr };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-composite-layers-batch-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: view_ref,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_transform_premultiplied());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-
-        let should_draw = if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw_u32, th_u32) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
-
-        if should_draw {
-            for (i, &bg_ptr) in bind_group_ptrs.iter().enumerate() {
-                // SAFETY: bg_ptr points to a cached wgpu::BindGroup in source target.
-                pass.set_bind_group(0, unsafe { &*bg_ptr }, &[]);
-                pass.draw(0..6, i as u32..(i as u32 + 1));
-            }
+        for (i, bind_group) in bind_groups.iter().enumerate() {
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..6, i as u32..(i as u32 + 1));
         }
-        drop(pass);
-
-        let cmd = encoder.finish();
-        pctx.wgpu.queue.submit(std::iter::once(cmd));
     }
-
     Ok(())
 }
 
@@ -638,10 +223,10 @@ pub(crate) fn composite_layers_batch(
 /// target, copy again, straight-alpha composite) so the bytes are identical.
 ///
 /// Ownership: on success `src` is CONSUMED. It moves into the destination
-/// layer's `retained_sources` and returns to the texture pool only after the
-/// layer's encoder is submitted (`target_end_layer`), because the pass recorded
-/// here samples it. The caller must not destroy `src` after OK; on error `src`
-/// is left untouched and still owned by the caller.
+/// layer's `retained_sources` and returns to the texture pool when the layer ends
+/// (`target_end_layer`), because the pass recorded here samples it. The caller must
+/// not destroy `src` after OK; on error `src` is left untouched and still owned by
+/// the caller.
 pub(crate) fn composite_render_clipped_region(
     pctx: &mut PaintContext,
     dest: u64,
@@ -652,15 +237,12 @@ pub(crate) fn composite_render_clipped_region(
     if dest == 0 || src == 0 || dest == src || w == 0 || h == 0 {
         return Err(Error::invalid("clipped region needs distinct non-zero targets and a non-empty size"));
     }
-    let (tw, th, scissor) = match pctx.targets.get(dest) {
-        Some(r) if r.active_layer.is_some() => (
-            r.width,
-            r.height,
-            r.active_layer.as_ref().and_then(|l| l.scissor).or(r.scissor),
-        ),
+    let (size, scissor) = match pctx.targets.get(dest) {
+        Some(r) if r.active_layer.is_some() => ((r.width, r.height), r.active_layer.as_ref().and_then(|l| l.scissor).or(r.scissor)),
         Some(_) => return Err(Error::invalid("clipped region destination has no active layer")),
         None => return Err(Error::InvalidHandle),
     };
+    let (tw, th) = size;
     match pctx.targets.get(src) {
         Some(r) if r.active_layer.is_none() => {
             if src_x.saturating_add(w) > r.width || src_y.saturating_add(h) > r.height {
@@ -670,13 +252,14 @@ pub(crate) fn composite_render_clipped_region(
         Some(_) => return Err(Error::invalid("clipped region source has an active layer")),
         None => return Err(Error::InvalidHandle),
     }
-    let src_bg_ptr: *const wgpu::BindGroup = {
-        let rec = pctx.targets.get_mut(src).expect("checked above");
+    let src_bind_group = {
+        let rec = pctx.targets.get_mut(src).ok_or(Error::InvalidHandle)?;
         rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
             &pctx.wgpu.cached_sampler,
-        ) as *const wgpu::BindGroup
+        )
+        .clone()
     };
     let instance = BridgeImageInstance {
         x: (dest_x as f32 / tw as f32) * 2.0 - 1.0,
@@ -691,47 +274,18 @@ pub(crate) fn composite_render_clipped_region(
     };
     let instance_bytes = bytes_of(&instance);
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
+    pctx.stage_upload(offset, instance_bytes);
 
-    let rec_ptr: *mut target::TargetRecord = pctx.targets.get_mut(dest).expect("checked above");
-    // SAFETY: view and active_layer are disjoint fields of the same TargetRecord.
-    let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-    let layer = unsafe { (*rec_ptr).active_layer.as_mut().expect("checked above") };
-    let clear_op = layer.take_first_load_op();
-    layer.finish_pass();
     {
-        let mut pass = layer.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-clip-fuse-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: view_ref,
-                resolve_target: None,
-                ops: wgpu::Operations { load: clear_op, store: wgpu::StoreOp::Store },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pctx.wgpu.pipelines.clip_fuse());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64),
-        );
-        // SAFETY: the source record (and its cached bind group) outlives the pass.
-        pass.set_bind_group(0, unsafe { &*src_bg_ptr }, &[]);
-        if let Some(s) = scissor {
-            if let Some([sx, sy, sw, sh]) = target::clamp_scissor(s, tw, th) {
-                pass.set_scissor_rect(sx, sy, sw, sh);
-                pass.draw(0..6, 0..1);
-            }
-        } else {
-            pass.draw(0..6, 0..1);
-        }
+        let PaintContext { targets, recorder, wgpu, vertex_buffer, .. } = &mut *pctx;
+        let rec = targets.get_mut(dest).ok_or(Error::InvalidHandle)?;
+        let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-clip-fuse-pass", wgpu::LoadOp::Load);
+        pass.set_pipeline(wgpu.pipelines.clip_fuse());
+        pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+        pass.set_bind_group(0, &src_bind_group, &[]);
+        draw_in_scissor(&mut pass, scissor, size, 0..1);
     }
-    // Consume the source: it must outlive the destination encoder's submit.
+    // Consume the source: the layer holds it until it ends.
     if let Some(record) = pctx.targets.remove(src) {
         if let Some(layer) = pctx
             .targets

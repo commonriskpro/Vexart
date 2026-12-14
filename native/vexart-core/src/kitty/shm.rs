@@ -238,6 +238,16 @@ impl ShmState {
         self.ring.acquire_with(len, &mut self.next_handle, fill)
     }
 
+    /// Add a segment of `len` bytes, written by `fill`, to the presentation holding ring `slot`.
+    pub(crate) fn append_ring_with(
+        &mut self,
+        slot: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<CString> {
+        self.ring.append_with(slot, len, fill)
+    }
+
     pub(crate) fn ring_mark_in_flight(&mut self, slot: usize) {
         self.ring.mark_in_flight(slot);
     }

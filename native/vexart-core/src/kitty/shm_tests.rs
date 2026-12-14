@@ -181,6 +181,42 @@ fn test_dropping_state_unlinks_owned_segments() {
     ));
 }
 
+/// A presentation of several segments (a frame of patches) is one slot: it stays claimed until
+/// the terminal has unlinked every one of its segments, each segment has a name of its own, and
+/// failing it unlinks all of them.
+#[test]
+fn test_ring_slot_holds_every_segment_of_a_presentation_until_all_are_read() {
+    let mut ring = ShmRingBuffer::new();
+    let mut next = 1u64;
+    let (slot, first) = ring.acquire_with(8, &mut next, |dst| dst.fill(1)).expect("first segment");
+    let second = ring.append_with(slot, 16, |dst| dst.fill(2)).expect("second segment");
+    let third = ring.append_with(slot, 24, |dst| dst.fill(3)).expect("third segment");
+    let names = [first.clone(), second.clone(), third.clone()];
+    assert_eq!(ring.slots()[slot].names, names.to_vec());
+    assert!(names.iter().enumerate().all(|(i, a)| names.iter().skip(i + 1).all(|b| a != b)), "distinct names");
+    // Two more slots, claimed whole, leave the ring with one slot (this one) in flight and busy.
+    let (other_a, _) = acquire(&mut ring, &[1, 2, 3, 4]).unwrap();
+    let (other_b, _) = acquire(&mut ring, &[1, 2, 3, 4]).unwrap();
+    assert_ne!(other_a, slot);
+    assert_ne!(other_b, slot);
+    for name in [&first, &second] {
+        shm_unlink(name.as_c_str()).unwrap();
+    }
+    assert!(!ring.is_drained());
+    // The third segment is still unread: this slot cannot be reused, and with the others claimed
+    // there is no slot for a fourth presentation.
+    shm_unlink(ring.slots()[other_a].names[0].as_c_str()).unwrap();
+    shm_unlink(ring.slots()[other_b].names[0].as_c_str()).unwrap();
+    assert!(!ring.is_drained(), "one unread segment keeps the ring undrained");
+    let (reused, _) = acquire(&mut ring, &[9, 9, 9, 9]).expect("a drained slot is free");
+    assert_ne!(reused, slot, "the slot with an unread segment is not reused");
+    // Failing the presentation unlinks what is left of it.
+    ring.fail_closed(slot);
+    assert!(ring.slots()[slot].names.is_empty());
+    assert!(shm_open(third.as_c_str(), OFlag::O_RDONLY, Mode::empty()).is_err(), "the unread segment was unlinked");
+    ring.cleanup_all();
+}
+
 #[test]
 fn test_ring_buffer_advances_and_recycles_slots() {
     let mut ring = ShmRingBuffer::new();
@@ -402,7 +438,7 @@ fn test_ring_segment_outlives_the_acquire_with_nothing_of_ours_attached() {
     unsafe { munmap(mapped, size) }.unwrap();
     drop(fd);
     assert_eq!(seen, payload);
-    assert_eq!(ring.slots()[slot].name.as_deref(), Some(name.as_c_str()));
+    assert_eq!(ring.slots()[slot].names, vec![name.clone()]);
 
     shm_unlink(name.as_c_str()).unwrap();
     // Reusing the slot with a different size works without any remap bookkeeping.

@@ -723,7 +723,7 @@ impl App {
     /// Draw the built segments onto `main` (no presentation).
     fn draw(&mut self, main: TargetId) -> Result<u32> {
         self.core.begin_layer(main, LoadMode::Clear(self.clear))?;
-        self.batches.build(self.scratch.segments().iter().map(|s| s.op), crate::surfaces::area_budget(self.width, self.height));
+        self.batches.build(self.scratch.segments().iter().map(|s| s.op));
         // The bookkeeping vectors live in the app between frames: a frame without surfaces
         // allocates none of them.
         let mut spare = std::mem::take(&mut self.draw_spare);
@@ -1085,7 +1085,10 @@ impl App {
         let _entered = self.enter();
         let t1 = Instant::now();
         let a1 = allocs();
-        self.scratch.build(&self.tree, self.width as f32, self.height as f32);
+        {
+            let core = &mut self.core;
+            self.scratch.build(&self.tree, self.width as f32, self.height as f32, &mut |node, families, text, wrap| text_extent(core, node, families, text, wrap));
+        }
         self.tree.finish_frame();
         let t2 = Instant::now();
         let a2 = allocs();
@@ -1163,9 +1166,9 @@ impl App {
             damage = crate::damage::Damage::Full;
         }
         let target = self.ensure_target()?;
-        // The engine's own rule (armed, retained, at most `max_rects` rectangles covering at
-        // most `max_area_percent` of the target) answers before anything is drawn whether this
-        // frame can be sent as patches at all.
+        // The engine's own rule (armed, retained, patches that cost no more than a whole frame
+        // under its cost model) answers before anything is drawn whether this frame can be sent
+        // as patches at all.
         let plan = match damage {
             crate::damage::Damage::Rects => self.core.plan_recompose(target, self.scratch.damage_rects()),
             _ => Recomposed::Full,
@@ -1470,7 +1473,10 @@ impl App {
     /// Lay out and build the draw segments only (for tests of layout -> commands).
     pub fn build_only(&mut self) {
         self.update();
-        self.scratch.build(&self.tree, self.width as f32, self.height as f32);
+        {
+            let core = &mut self.core;
+            self.scratch.build(&self.tree, self.width as f32, self.height as f32, &mut |node, families, text, wrap| text_extent(core, node, families, text, wrap));
+        }
         self.tree.finish_frame();
     }
 
@@ -1743,8 +1749,10 @@ mod tests {
         let scene: fn() -> El = || backdrop_root((0..6).map(|i| glass(10.0 + (i % 3) as f32 * 105.0, 12.0 + (i / 3) as f32 * 95.0, 90.0, 80.0, 14.0)).collect());
         let (shared, stats, groups) = render_sharing(Sharing::Exact, scene);
         assert_eq!((groups, stats.captures, stats.snapshots, stats.draws), (1, 1, 1, 6), "{stats:?}");
-        // Horizontal and vertical blur (the target is read as it is): two passes for the six panels.
-        assert_eq!(stats.passes, 2);
+        // The panels blur 14 px, which runs on a coarser grid: the box average down to it (the
+        // target is read as it is), the Gaussian in two passes on it, the upsample: four passes
+        // for the six panels.
+        assert_eq!(stats.passes, 4);
         let (alone, apart, groups) = render_sharing(Sharing::Never, scene);
         assert_eq!((groups, apart.snapshots), (6, 6));
         assert!(worst(&shared, &alone) <= 1, "shared and separate snapshots differ by {} levels", worst(&shared, &alone));
@@ -1871,7 +1879,7 @@ mod tests {
         };
         let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
         assert_eq!((groups, stats.calls, stats.batches, stats.surfaces, stats.draws), (1, 1, 1, 6, 6), "{stats:?}");
-        assert_eq!(stats.passes, 4, "snapshot, horizontal, vertical, colour: {stats:?}");
+        assert_eq!(stats.passes, 6, "snapshot, first blur pass, the Gaussian on the grid in two (blurs of 16 and 32 px), last blur pass, colour: {stats:?}");
         let (alone, apart, groups) = render_grouping(Grouping::Alone, scene);
         assert_eq!((groups, apart.calls, apart.surfaces), (6, 6, 6));
         assert!(worst(&batched, &alone) <= 1, "batched and single surfaces differ by {} levels", worst(&batched, &alone));
@@ -1888,17 +1896,17 @@ mod tests {
         let (_, two, _) = render_grouping(Grouping::Batched, few);
         let (_, six, _) = render_grouping(Grouping::Batched, many);
         assert_eq!((two.surfaces, six.surfaces), (2, 6));
-        assert_eq!((two.passes, six.passes), (2, 2), "horizontal and vertical blur");
+        assert_eq!((two.passes, six.passes), (4, 4), "box average, the Gaussian on the grid in two, upsample (12 px runs on a coarser grid)");
     }
 
-    /// Together the surfaces of a group never cover more than a quarter of the target: larger
-    /// groups would be one long stretch of GPU work with nothing to overlap with.
+    /// A group has no size cap: six surfaces that together cover most of the target are one group
+    /// (and one batch), and look as they do filtered one by one.
     #[test]
-    fn test_a_group_covers_at_most_a_quarter_of_the_target() {
-        // 90 x 80 = 7200 pixels each against a budget of 16000: two to a group.
+    fn test_a_group_has_no_cap_on_the_area_it_covers() {
+        // 90 x 80 = 7200 pixels each, together 43200 of a target of about 60000.
         let scene: fn() -> El = || backdrop_root((0..6).map(|i| filtered(8.0 + (i % 3) as f32 * 100.0, 8.0 + (i / 3) as f32 * 95.0, 90.0, 80.0, fx(|f| f.blur = 12.0))).collect());
         let (batched, stats, groups) = render_grouping(Grouping::Batched, scene);
-        assert_eq!((groups, stats.calls, stats.surfaces, stats.draws), (3, 3, 6, 6), "{stats:?}");
+        assert_eq!((groups, stats.calls, stats.surfaces, stats.draws), (1, 1, 6, 6), "{stats:?}");
         let (before, ..) = render_grouping(Grouping::Off, scene);
         assert!(worst(&batched, &before) <= 2, "differ by {} levels", worst(&batched, &before));
     }

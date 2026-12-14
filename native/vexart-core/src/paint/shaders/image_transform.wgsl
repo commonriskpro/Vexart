@@ -178,9 +178,24 @@ fn fs_region(in: RegionOut) -> @location(0) vec4<f32> {
   if (mask <= 0.0) {
     discard;
   }
-  let half_texel = 0.5 / vec2<f32>(textureDimensions(image_tex));
+  // The bilinear filter is done here, in the region's own texel coordinates, and not by the
+  // sampler: a sampler rounds the sub-texel position of whole-atlas coordinates, so where the
+  // image sits in the atlas, and how big the atlas is, would change the weights and the image would
+  // not be drawn exactly as it would alone. Clamped half a texel inside the region, which is what
+  // a clamp-to-edge sampler does for an image of its own.
+  let dims = vec2<f32>(textureDimensions(image_tex));
+  let origin = vec2<i32>(round(in.region.xy * dims));
+  let size = round(in.region.zw * dims);
   let local = fit_uv(in.uv, in.fit);
-  let at = clamp(in.region.xy + local * in.region.zw, in.region.xy + half_texel, in.region.xy + in.region.zw - half_texel);
-  let color = textureSample(image_tex, image_sampler, at);
+  let p = clamp(local * size, vec2<f32>(0.5), size - vec2<f32>(0.5)) - vec2<f32>(0.5);
+  let i = floor(p);
+  let f = p - i;
+  let a = vec2<i32>(i);
+  let b = min(a + vec2<i32>(1), vec2<i32>(size) - vec2<i32>(1));
+  let t00 = textureLoad(image_tex, origin + a, 0);
+  let t10 = textureLoad(image_tex, origin + vec2<i32>(b.x, a.y), 0);
+  let t01 = textureLoad(image_tex, origin + vec2<i32>(a.x, b.y), 0);
+  let t11 = textureLoad(image_tex, origin + b, 0);
+  let color = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
   return vec4<f32>(color.rgb, color.a * in.opacity * edge_coverage(in.uv) * mask);
 }

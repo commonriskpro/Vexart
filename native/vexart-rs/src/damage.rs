@@ -19,8 +19,11 @@
 //!   is folded into one footprint, the quad it is composited as; a change inside damages the quad.
 //!
 //! The one thing a footprint can get wrong is its *bounds*; the paint walk pads them where a
-//! draw reaches beyond its box, and the differential tests compare the partially recomposed
-//! target with a full repaint to catch an under-estimate.
+//! draw reaches beyond its box. Bounds come from what is drawn, not from the box it is drawn
+//! for: text is bounded by the lines the engine lays out (`paint::text_content`), which a box
+//! shorter or narrower than its text does not contain. The differential tests (including a
+//! randomised one) compare the partially recomposed target with a full repaint to catch an
+//! under-estimate.
 
 use std::hash::Hasher;
 use vexart_core::PixelRect;

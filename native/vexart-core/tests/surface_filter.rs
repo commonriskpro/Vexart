@@ -104,6 +104,7 @@ fn since(before: SurfaceFilterStats, context: &Context) -> SurfaceFilterStats {
 }
 
 /// What each test draws: size, filter, where, how it is turned and faded.
+#[derive(Clone, Copy)]
 struct Item {
     size: (u32, u32),
     filter: BackdropFilter,
@@ -127,7 +128,13 @@ fn items() -> Vec<Item> {
 
 /// The pixels of `items` drawn with the batch path, filtering `per_call` surfaces per call.
 fn render_batched(context: &mut Context, items: &[Item], per_call: usize) -> Vec<u8> {
-    let surfaces: Vec<TargetId> = items.iter().enumerate().map(|(i, item)| surface(context, item.size.0, item.size.1, i as u32)).collect();
+    let seeds: Vec<u32> = (0..items.len() as u32).collect();
+    render_seeded(context, items, &seeds, per_call)
+}
+
+/// `render_batched` with the pattern of each surface chosen (`seeds[i]` for `items[i]`).
+fn render_seeded(context: &mut Context, items: &[Item], seeds: &[u32], per_call: usize) -> Vec<u8> {
+    let surfaces: Vec<TargetId> = items.iter().zip(seeds).map(|(item, &seed)| surface(context, item.size.0, item.size.1, seed)).collect();
     let parent = parent(context);
     for (chunk, kids) in items.chunks(per_call).zip(surfaces.chunks(per_call)) {
         let jobs: Vec<SurfaceFilter> = chunk.iter().zip(kids).map(|(item, &target)| SurfaceFilter { target, filter: item.filter }).collect();
@@ -169,8 +176,9 @@ fn surfaces_filtered_together_look_like_surfaces_filtered_alone_and_one_by_one()
     let before = context.surface_filter_stats();
     let together = render_batched(&mut context, &items, items.len());
     let batch = since(before, &context);
-    // One batch: snapshot, horizontal blur, vertical blur, colour pass.
-    assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes, batch.draws), (1, 1, 6, 4, 6), "{batch:?}");
+    // One batch: snapshot, first blur pass, the Gaussian on the grid (two passes: blurs of 16 and
+    // 32 px run on a coarser grid, see `BlurPlan`), last blur pass, colour pass.
+    assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes, batch.draws), (1, 1, 6, 6, 6), "{batch:?}");
 
     let before = context.surface_filter_stats();
     let alone = render_batched(&mut context, &items, 1);
@@ -186,8 +194,9 @@ fn surfaces_filtered_together_look_like_surfaces_filtered_alone_and_one_by_one()
         finish(&mut context, parent)
     };
     assert!(max_difference(&together, &untouched) > 40);
-    // ... and batching changes nothing.
-    assert!(max_difference(&together, &alone) <= 1, "batched and alone differ by {}", max_difference(&together, &alone));
+    // ... and batching changes nothing, not even by a level (see
+    // `a_surface_filters_to_the_same_bytes_wherever_it_sits_in_the_atlas`).
+    assert_eq!(together, alone, "batched and alone differ by {}", max_difference(&together, &alone));
     assert!(max_difference(&together, &one_by_one) <= 2, "batched and the per-image path differ by {}", max_difference(&together, &one_by_one));
 }
 
@@ -202,8 +211,97 @@ fn the_passes_of_a_batch_do_not_depend_on_the_number_of_surfaces() {
         let batch = since(before, &context);
         assert_eq!((batch.calls, batch.batches, batch.surfaces, batch.passes), (1, 1, count as u64, 2), "{count} surfaces: {batch:?}");
         context.release_backdrops(set).expect("release");
+        // A blur on a coarser grid is four passes (box average, the Gaussian in two, upsample), and
+        // a batch that mixes both kinds is those four, whatever the number of surfaces.
+        for filters in [[16.0f32, 24.0], [16.0, 5.0]] {
+            let before = context.surface_filter_stats();
+            let jobs: Vec<SurfaceFilter> = kids.iter().enumerate().map(|(i, &target)| SurfaceFilter { target, filter: blur(filters[i % 2]) }).collect();
+            let set = context.filter_surfaces(&jobs).expect("filter");
+            let batch = since(before, &context);
+            assert_eq!((batch.batches, batch.passes), (1, 4), "{count} surfaces, blurs {filters:?}: {batch:?}");
+            context.release_backdrops(set).expect("release");
+        }
         for kid in kids {
             context.destroy_target(kid).expect("destroy");
+        }
+    }
+}
+
+/// What the grid of a wide blur must not do: let a region see its neighbour in the atlas (the
+/// box average, the Gaussian and the upsample all clamp inside the region, whatever the factor),
+/// or depend on the region's size. Regions that are odd, smaller than the grid factor in one or
+/// both directions, and one texel, each filtered next to others that are very different (a
+/// contrasting colour fills the rest of the atlas) look as they do filtered alone.
+#[test]
+fn grid_blurs_of_odd_and_tiny_surfaces_do_not_see_their_neighbours() {
+    let Some(mut context) = gpu() else { return };
+    let it = |size: (u32, u32), filter, at: (f32, f32)| Item { size, filter, at, degrees: 0.0, opacity: 1.0 };
+    // One blur per grid factor (2 at 9 px, 3 at 12, 4 at 16, 5 at 20, 6 at 24, 7 at 28, 8 at 32),
+    // sizes in every relation to it.
+    let items = vec![
+        it((37, 29), blur(9.0), (4.0, 4.0)),
+        it((1, 1), blur(12.0), (60.0, 4.0)),
+        it((3, 2), blur(16.0), (70.0, 4.0)),
+        it((5, 41), blur(20.0), (80.0, 4.0)),
+        it((61, 7), blur(24.0), (90.0, 20.0)),
+        it((13, 13), blur(28.0), (4.0, 60.0)),
+        it((7, 33), blur(32.0), (30.0, 60.0)),
+        it((100, 61), blur(32.0), (100.0, 80.0)),
+        it((9, 9), blur(6.0), (50.0, 100.0)),
+    ];
+    let together = render_batched(&mut context, &items, items.len());
+    let alone = render_batched(&mut context, &items, 1);
+    let pairs = render_batched(&mut context, &items, 2);
+    assert_eq!(together, alone, "batched and alone differ by {}", max_difference(&together, &alone));
+    assert_eq!(pairs, alone, "batched in pairs and alone differ by {}", max_difference(&pairs, &alone));
+    let one_by_one = render_per_image(&mut context, &items);
+    assert!(max_difference(&together, &one_by_one) <= 2, "batched and the per-image path differ by {}", max_difference(&together, &one_by_one));
+}
+
+/// The invariant the frame's partial recomposition rests on: the pixels of a filtered surface
+/// depend on that surface alone, not on which others are filtered with it, so a surface the damage
+/// does not mention comes out the same whatever else changed in its batch. The blur reads its
+/// source with fractional offsets (the taps, the upsample), and a sampler that did that in the
+/// coordinates of the whole atlas would round the position differently for each placement, size of
+/// atlas and neighbour: a level here and there, in pixels nothing had touched. Atlases and
+/// placements of every shape (the neighbours' sizes change both), blurs of every factor, and the
+/// bytes must be equal.
+#[test]
+fn a_surface_filters_to_the_same_bytes_wherever_it_sits_in_the_atlas() {
+    let Some(mut context) = gpu() else { return };
+    let it = |size: (u32, u32), filter, at: (f32, f32)| Item { size, filter, at, degrees: 0.0, opacity: 1.0 };
+    let crop = |pixels: &[u8]| -> Vec<u8> {
+        let (x, y, w, h) = (19usize, 19usize, 46usize, 40usize);
+        (y..y + h).flat_map(|row| pixels[(row * W as usize + x) * 4..(row * W as usize + x + w) * 4].to_vec()).collect()
+    };
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as u32 % n
+    };
+    for subject_blur in [2.2f32, 5.3, 7.9, 11.4, 18.5, 27.3] {
+        let subject = it((43, 37), BackdropFilter { blur: subject_blur, brightness: 120.0, ..BackdropFilter::IDENTITY }, (20.37, 20.61));
+        let reference = crop(&render_seeded(&mut context, &[subject], &[7], 1));
+        assert!(max_difference(&reference, &crop(&render_seeded(&mut context, &[], &[], 1))) > 20, "the subject is drawn");
+        // Neighbours of every size and blur, before and after it: they decide where the subject
+        // is placed in each atlas and how big the atlases are. Away from the subject's box.
+        for _ in 0..150 {
+            let mut items = vec![subject];
+            let mut seeds = vec![7u32];
+            for k in 0..1 + next(8) {
+                let size = (1 + next(120), 1 + next(150));
+                let radius = [1.7, 3.3, 9.6, 16.4, 24.8, 32.0, 6.1][next(7) as usize];
+                // Away from the subject's box; they may overlap each other, which is harmless.
+                let neighbour = it(size, blur(radius), (110.0, 90.0));
+                let position = if next(2) == 0 { items.len() } else { 0 };
+                items.insert(position, neighbour);
+                seeds.insert(position, 1 + k);
+            }
+            let subject_at = seeds.iter().position(|&s| s == 7).expect("subject");
+            let got = crop(&render_seeded(&mut context, &items, &seeds, items.len()));
+            assert_eq!(got, reference, "blur {subject_blur}, subject {subject_at} of {}: differs by {}", items.len(), max_difference(&got, &reference));
         }
     }
 }

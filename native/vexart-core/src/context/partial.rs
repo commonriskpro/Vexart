@@ -84,10 +84,10 @@ impl Context {
     /// next emission can be a patch at all, answered before anything is drawn.
     ///
     /// * `Recomposed::Damaged`: the mode is armed (the terminal confirmed frame edits and has
-    ///   not rejected one), the target is retained and `damage` merges, under the policy, into
-    ///   at most `max_rects` rectangles that cover no more than `max_area_percent` of it. This
-    ///   is exactly the `plan_damage` rule `recompose` and the emitter apply, so the 50 % rule
-    ///   has one definition.
+    ///   not rejected one), the target is retained and `damage`, merged under the policy,
+    ///   costs less to present as patches than the whole target does. This is exactly the
+    ///   `plan_damage` rule `recompose` and the emitter apply, so the decision has one
+    ///   definition.
     /// * `Recomposed::Unchanged`: nothing of `damage` is inside the target.
     /// * `Recomposed::Full`: anything else. A frontend that gets this does not need a retained
     ///   scene to recompose from: it may paint the frame straight onto `target` (see
@@ -215,18 +215,10 @@ impl Context {
             DamagePlan::Rects(rects) => {
                 // Compile (once) outside the pass; the rectangle reset needs it.
                 let _ = paint.wgpu.pipelines.image_transform_replace();
-                let device: *const wgpu::Device = &paint.wgpu.device;
-                // SAFETY: the device is a stable field of the paint context for this call.
-                paint.targets.begin_layer_tracked(unsafe { &*device }, target.0, LoadMode::Load, false)?;
-                let drawn = rects.iter().try_for_each(|rect| -> Result<()> {
-                    composite::target_set_scissor(paint, target.0, rect.x, rect.y, rect.w, rect.h)?;
-                    composite::region::clear_region(paint, target.0)?;
-                    composite::composite_layers_batch(paint, target.0, items)
-                });
-                let reset = composite::target_reset_scissor(paint, target.0);
+                paint.targets.begin_layer_tracked(target.0, LoadMode::Load, false)?;
+                let drawn = composite::region::recompose_rects(paint, target.0, &rects, items);
                 let ended = composite::target_end_layer(paint, target.0);
                 drawn?;
-                reset?;
                 ended?;
                 if let Some(record) = paint.targets.get_mut(target.0) {
                     record.ledger.recomposed_damage(&rects, width, height, policy);

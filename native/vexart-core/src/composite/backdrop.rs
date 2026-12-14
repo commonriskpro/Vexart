@@ -4,11 +4,10 @@
 //
 // A backdrop filter replaces the pixels under a box by a filtered copy of them. Done box by box
 // it needs a copy of the target's pixels, the filter passes and a draw back for every box, and
-// the copy cannot be taken while the target's pass is open: each box ends the pass, submits and
-// reopens it. Boxes that see the same pixels do not need that.
+// the copy cannot be taken while the target's pass is open: each box ends the pass and reopens it. Boxes that see the same pixels do not need that.
 //
 // The caller (the frontend, which knows what it painted where) captures a set of boxes together:
-// `capture` submits what the target has drawn so far, copies every box's region of the target
+// `capture` ends the target's pass so what it has drawn so far is in the target, copies every box's region of the target
 // into one snapshot, filters all of them in a few passes (`filter_batch`) and reopens the
 // target's layer. The result is an atlas of finished images; `draw` then puts one box of the set
 // onto the target, as a quad in the layer's open pass, whenever paint order says so.
@@ -75,7 +74,7 @@ pub(crate) struct SetRecord {
     /// One per captured box, in order; `None` for an inert box.
     pub(super) members: Vec<Option<Member>>,
     /// `release` was asked for while an open layer still had a pass that samples the atlases:
-    /// they go back to the pool when that layer is submitted.
+    /// they go back to the pool when that layer ends.
     pub(super) release_pending: bool,
 }
 
@@ -114,8 +113,8 @@ pub(super) fn stages(filter: BackdropFilter) -> (Option<BlurPlan>, Option<ColorF
 
 /// Snapshot `boxes` of `target` and filter them. See the module comment.
 ///
-/// The target's layer, if one is open, is ended (everything drawn so far is submitted, so the
-/// snapshot sees it) and a new one is opened with `LoadMode::Load` before returning, whether or
+/// The target's layer, if one is open, is ended (everything drawn so far is recorded before the
+/// snapshot, which sees it) and a new one is opened with `LoadMode::Load` before returning, whether or
 /// not the capture succeeded; the target's scissor is unchanged.
 pub(crate) fn capture(pctx: &mut PaintContext, target: u64, boxes: &[BackdropBox]) -> Result<u64> {
     let (tw, th, had_layer) = {
@@ -242,12 +241,12 @@ pub(super) enum Quad {
 
 /// Record one instance of `kind`, sampling atlas `atlas` of `set`, in the open layer of `target`:
 /// the layer's shared pass (no pass of its own), under the layer's scissor. The layer keeps the
-/// set alive until it is submitted.
+/// set alive until it ends.
 pub(super) fn record_quad(pctx: &mut PaintContext, target: u64, set: u64, atlas: usize, instance: &[u8], kind: Quad) -> Result<()> {
     let offset = pctx.alloc_vertex_space(instance.len());
-    pctx.wgpu.queue.write_buffer(&pctx.vertex_buffer, offset as u64, instance);
+    pctx.stage_upload(offset, instance);
 
-    let PaintContext { targets, backdrops, vertex_buffer, wgpu, .. } = pctx;
+    let PaintContext { targets, backdrops, vertex_buffer, wgpu, recorder, .. } = pctx;
     let Some(record) = backdrops.sets.get(&set) else { return Err(Error::invalid("unknown backdrop set")) };
     let Some(rec) = targets.get_mut(target) else { return Err(Error::InvalidHandle) };
     let (width, height) = (rec.width, rec.height);
@@ -256,7 +255,7 @@ pub(super) fn record_quad(pctx: &mut PaintContext, target: u64, set: u64, atlas:
     if layer.backdrop_sets.last() != Some(&set) {
         layer.backdrop_sets.push(set);
     }
-    let pass = layer.pass(&rec.view);
+    let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
     let window = match baseline {
         Some(s) => crate::composite::target::clamp_scissor(s, width, height),
         None => Some([0, 0, width, height]),
@@ -275,7 +274,7 @@ pub(super) fn record_quad(pctx: &mut PaintContext, target: u64, set: u64, atlas:
 }
 
 /// Give up a set: its atlases go back to the texture pool, now or, when an open layer has a pass
-/// that samples them, once that layer is submitted (see `layer_ended`).
+/// that samples them, once that layer ends (see `layer_ended`).
 pub(crate) fn release(pctx: &mut PaintContext, set: u64) -> Result<()> {
     if !pctx.backdrops.sets.contains_key(&set) {
         return Err(Error::invalid("unknown backdrop set"));
@@ -290,7 +289,7 @@ pub(crate) fn release(pctx: &mut PaintContext, set: u64) -> Result<()> {
     Ok(())
 }
 
-/// A layer that drew `set` was submitted: complete a release that waited for it, unless another
+/// A layer that drew `set` ended: complete a release that waited for it, unless another
 /// open layer still samples the set.
 pub(crate) fn layer_ended(pctx: &mut PaintContext, set: u64) {
     let pending = pctx.backdrops.sets.get(&set).is_some_and(|r| r.release_pending);

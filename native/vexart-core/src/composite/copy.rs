@@ -56,13 +56,14 @@ pub(crate) fn copy_region_to_image(
     // normal image compositor applies alpha exactly once.
     // The target's cached sample bind group (default view + cached sampler,
     // same layout) is reused instead of building a view and bind group per call.
-    let source_bg_ptr: *const wgpu::BindGroup = {
+    let source_bind_group = {
         let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
         rec.ensure_sample_bind_group(
             &pctx.wgpu.device,
             &pctx.wgpu.image_bind_group_layout,
             &pctx.wgpu.cached_sampler,
-        ) as *const wgpu::BindGroup
+        )
+        .clone()
     };
     let instance = ImageCopyInstance {
         x: -1.0,
@@ -76,46 +77,32 @@ pub(crate) fn copy_region_to_image(
     };
     let instance_bytes = bytes_of(&instance);
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
-    pctx.wgpu
-        .queue
-        .write_buffer(&pctx.vertex_buffer, offset as u64, instance_bytes);
-    let mut encoder = pctx
-        .wgpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("vexart-copy-region-encoder"),
-        });
+    pctx.stage_upload(offset, instance_bytes);
 
+    // Recorded after whatever drew the source, in the frame's encoder.
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vexart-region-copy-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pctx.wgpu.pipelines.image_unpremultiply());
-        pass.set_vertex_buffer(
-            0,
-            pctx.vertex_buffer
-                .slice(offset as u64..(offset + instance_bytes.len()) as u64),
+        let PaintContext { recorder, wgpu, vertex_buffer, .. } = &mut *pctx;
+        let mut pass = recorder.render_pass(
+            &wgpu.device,
+            &wgpu::RenderPassDescriptor {
+                label: Some("vexart-region-copy-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            },
         );
-        // SAFETY: the target record (and its cached bind group) is not mutated or
-        // removed while this encoder is recorded.
-        pass.set_bind_group(0, unsafe { &*source_bg_ptr }, &[]);
+        pass.set_pipeline(wgpu.pipelines.image_unpremultiply());
+        pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+        pass.set_bind_group(0, &source_bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
-
-    pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
 
     // Create view + bind group and register as image.
     let view = dst_view;
@@ -165,51 +152,24 @@ pub(crate) fn readback_rgba(pctx: &mut PaintContext, target: u64, dst: &mut [u8]
     let dst_cap = u32::try_from(dst.len()).unwrap_or(u32::MAX);
     let dst = dst.as_mut_ptr();
 
-    let path = pctx.wgpu.readback_path;
-    let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
-
-    let needed = rec
-        .width
-        .checked_mul(rec.height)
+    let rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
+    let (w, h) = (rec.width, rec.height);
+    let needed = w
+        .checked_mul(h)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| Error::invalid("readback size overflows"))?;
-
     if dst_cap < needed {
         return Err(Error::invalid("readback buffer is smaller than width*height*4"));
     }
 
-    // Extract fields needed before the mutable borrow of pctx (for device/queue).
-    let w = rec.width;
-    let h = rec.height;
-    rec.advance_staging_slot();
-    let (storage_buf, staging_buf, bind_group) = rec
-        .ensure_readback_buffers(&pctx.wgpu.device, &pctx.wgpu.pipelines.unpremultiply_bgl(), path)
-        .ok_or_else(|| Error::invalid("readback buffers could not be allocated"))?;
-    let storage_ptr: *const wgpu::Buffer = storage_buf;
-    let readback_ptr: *const wgpu::Buffer = staging_buf;
-    let bg_ptr: *const wgpu::BindGroup = bind_group;
-    let pipeline_ptr: *const wgpu::ComputePipeline = pctx.wgpu.pipelines.unpremultiply_pack();
-
-    // SAFETY: storage_ptr, readback_ptr, bg_ptr point into the TargetRecord in pctx.targets,
-    // which is a stable heap allocation. pipeline_ptr points into pctx.wgpu.pipelines.
-    // pctx.wgpu (device/queue) is a disjoint field.
+    // Everything recorded so far is submitted with the readback pass, once.
     let mut gpu_us = 0u64;
+    // SAFETY: the caller's slice is valid for dst_cap bytes (checked above).
     let dst_slice: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(dst, dst_cap as usize) };
-    let copied = readback::readback_full_with(
-        &pctx.wgpu.device,
-        &pctx.wgpu.queue,
-        unsafe { &*pipeline_ptr },
-        unsafe { &*bg_ptr },
-        unsafe { &*storage_ptr },
-        unsafe { &*readback_ptr },
-        path,
-        w,
-        h,
-        |mapped| {
-            gpu_us = started.elapsed().as_micros() as u64;
-            dst_slice[..needed as usize].copy_from_slice(&mapped[..needed as usize]);
-        },
-    );
+    let copied = readback::readback_target_with(pctx, target, w, h, |mapped| {
+        gpu_us = started.elapsed().as_micros() as u64;
+        dst_slice[..needed as usize].copy_from_slice(&mapped[..needed as usize]);
+    });
     if copied.is_none() {
         return Err(Error::invalid("readback produced no pixels"));
     }
@@ -268,6 +228,9 @@ pub(crate) fn readback_region_rgba(
         return Err(Error::invalid("readback buffer is smaller than the region"));
     }
 
+    // The standalone helper below submits on its own: what the frame recorded goes first.
+    pctx.submit_recorded();
+    let rec = pctx.targets.get(target).ok_or(Error::InvalidHandle)?;
     let view_ptr: *const wgpu::TextureView = &rec.view;
     let pool = pctx.ensure_regional_pool() as *mut readback::RegionalReadbackPool;
 
@@ -275,8 +238,8 @@ pub(crate) fn readback_region_rgba(
         unsafe { &mut *pool },
         &pctx.wgpu.device,
         &pctx.wgpu.queue,
-        &pctx.wgpu.pipelines.unpremultiply_pack(),
-        &pctx.wgpu.pipelines.unpremultiply_bgl(),
+        &pctx.wgpu.pipelines.unpremultiply_pack_rects(),
+        &pctx.wgpu.pipelines.unpremultiply_rects_bgl(),
         // SAFETY: view_ptr points to rec.view in pctx.targets; device/queue/pool are disjoint fields.
         unsafe { &*view_ptr },
         tw,

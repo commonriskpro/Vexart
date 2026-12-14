@@ -6,9 +6,10 @@
 //! `radius`, taps about one pixel apart, edge pixels repeated beyond the image, colour
 //! weighted by alpha (so translucent edges keep their colour), one pass per axis.
 //!
-//! The engine blurs at a fraction of the resolution for radii above 8 pixels and fetches two taps
-//! per bilinear sample, so it does not match that reference bit for bit. The bounds below say how
-//! far it may drift. Pixels are compared as `rgb * alpha` over opaque black, in 8-bit levels.
+//! The engine blurs on a coarser grid (a box average down, the Gaussian on the grid, a bilinear
+//! upsample: factor 2 to 8, see `BlurPlan`) for radii above 8 pixels and fetches two taps per
+//! bilinear sample, so it does not match that reference bit for bit. The bounds below say how far
+//! it may drift. Pixels are compared as `rgb * alpha` over opaque black, in 8-bit levels.
 //!
 //! * The pattern has energy at every scale (a step edge, a chirp, a 2 px checkerboard and
 //!   per-pixel noise of about +-25 %), so a kernel that is too narrow, too wide or shifted shows
@@ -19,8 +20,10 @@
 //!   did), the engine interpolates premultiplied colour, which differs where alpha varies.
 //! * Resolution-reduced radii may differ by `MAX_ERR` / `MEAN_ERR`. Most of that is the reference
 //!   itself: it truncates the Gaussian at 2 sigma, a hard cut that leaves ringing a smooth kernel
-//!   does not have. The test also prints the distance of both to the Gaussian cut at 4 sigma and
-//!   asserts the engine is no further from it than the reference is (`IDEAL_SLACK` levels).
+//!   does not have. The test also measures the distance of both to the Gaussian cut at 4 sigma
+//!   and asserts the engine is no further from it than the reference is, in the maximum and in
+//!   the mean (`IDEAL_SLACK` levels of rounding allowed): the engine, with its smoother kernel,
+//!   is closer to the ideal than the truncated reference at every radius.
 #![cfg(feature = "gpu-tests")]
 
 use vexart_core::{BackdropFilter, Color, Context, ContextConfig, Error, LoadMode};
@@ -36,8 +39,11 @@ const MEAN_ERR: f64 = 1.0;
 /// The same for radii the engine blurs at full resolution.
 const FULL_RES_MAX_ERR: f64 = 6.0;
 const FULL_RES_MEAN_ERR: f64 = 0.5;
-/// Extra levels the engine may be from the 4-sigma Gaussian compared to the reference.
-const IDEAL_SLACK: f64 = 3.0;
+/// Extra levels the engine may be from the 4-sigma Gaussian compared to the reference: for the
+/// full-resolution radii (taps between texels at fractional radii) and for the reduced ones (the
+/// 8-bit rounding of the intermediates only; the mean may exceed the reference's by a tenth of it).
+const FULL_RES_IDEAL_SLACK: f64 = 3.0;
+const IDEAL_SLACK: f64 = 0.5;
 
 fn gpu() -> Option<Context> {
     let mut context = match Context::new(ContextConfig::default()) {
@@ -173,9 +179,10 @@ fn check(translucent: bool) {
     let Some(mut context) = gpu() else { return };
     let source = pattern(translucent);
     let mut failures = Vec::new();
-    // Both sides of every resolution threshold, fractional radii, the clamp at 32 and a radius
+    // Both sides of the full-resolution threshold, every grid factor (2 at 8.5 and 10, 3 at 12, 4
+    // at 16, 5 at 20, 6 at 24, 7 at 28, 8 at 32), fractional radii, the clamp at 32 and a radius
     // too small to blur much.
-    for radius in [0.5f32, 2.0, 4.0, 5.5, 8.0, 8.5, 12.0, 16.0, 16.5, 20.0, 24.0, 28.0, 32.0, 48.0] {
+    for radius in [0.5f32, 2.0, 4.0, 5.5, 8.0, 8.5, 10.0, 12.0, 16.0, 16.5, 20.0, 24.0, 28.0, 32.0, 48.0] {
         let got = engine(&mut context, &source, radius);
         let want = reference(&source, radius, false);
         let ideal = reference(&source, radius, true);
@@ -190,8 +197,9 @@ fn check(translucent: bool) {
         if max > max_bound || mean > mean_bound {
             failures.push(format!("radius {radius}: max {max:.2} mean {mean:.3}"));
         }
-        if radius >= 2.0 && radius <= 32.0 && nmax > omax + IDEAL_SLACK {
-            failures.push(format!("radius {radius}: {nmax:.0} levels from the 4-sigma Gaussian, the reference is {omax:.0}"));
+        let slack = if radius <= 8.0 { FULL_RES_IDEAL_SLACK } else { IDEAL_SLACK };
+        if radius >= 2.0 && radius <= 32.0 && (nmax > omax + slack || nmean > omean + slack / 10.0) {
+            failures.push(format!("radius {radius}: {nmax:.0} / {nmean:.3} levels from the 4-sigma Gaussian, the reference is {omax:.0} / {omean:.3}"));
         }
     }
     assert!(failures.is_empty(), "blur accuracy: {failures:?}");

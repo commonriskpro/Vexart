@@ -17,7 +17,7 @@
 // images are only read when their quads are drawn, and that happens in paint order.
 //
 // The finished images live in a set of the backdrop registry (same atlases, same lifetime rules:
-// `Context::release_backdrops`, a layer that drew the set keeps it until it is submitted).
+// `Context::release_backdrops`, a layer that drew the set keeps it until it ends).
 
 use crate::composite::backdrop::{record_quad, stages, Member, Quad};
 use crate::composite::damage::PixelRect;
@@ -32,7 +32,7 @@ use bytemuck::bytes_of;
 /// One finished offscreen surface and the filter applied to all of its pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceFilter {
-    /// The surface's target. Its layer must have been ended (its draws submitted).
+    /// The surface's target. Its layer must have been ended (its draws recorded).
     pub target: TargetId,
     /// The filter. One that applies nothing is an error: draw such a surface itself.
     pub filter: BackdropFilter,

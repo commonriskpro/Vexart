@@ -132,6 +132,9 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
     };
     let exact = (|| {
         // Legacy chain input: every pair painted through the plain pipeline onto transparent.
+        // The self-test draws and reads with encoders of its own, outside the frame: before each
+        // one, what the frame recorded is submitted, so the two stay in order.
+        pctx.submit_recorded();
         let src_view = &pctx.targets.get(src)?.view;
         draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect(), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
         let i1 = copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE).ok()?;
@@ -152,6 +155,7 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
             target_begin_layer(pctx, dest_ref, LoadMode::Load).ok()?;
             composite_render_image_transform_layer(pctx, dest_ref, i2, &quad, Color::TRANSPARENT).ok()?;
             target_end_layer(pctx, dest_ref).ok()?;
+            pctx.submit_recorded();
             let emul_view = &pctx.targets.get(dest_emul)?.view;
             draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul(), &buffer, wgpu::LoadOp::Load);
             let a = read_texture(pctx, &pctx.targets.get(dest_ref)?.texture)?;
@@ -166,5 +170,6 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
     for t in [src, crop, dest_ref, dest_emul] {
         let _ = target_destroy(pctx, t);
     }
+    pctx.submit_recorded();
     exact
 }

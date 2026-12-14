@@ -273,8 +273,13 @@ impl Scene {
     }
 }
 
+/// Patch exactly when the damaged pixels are at most half of the target, whatever the number of
+/// rectangles: the rule these scenes were written against, expressed as costs. The default
+/// policy depends on measured constants; the tests that pin boundaries use this one.
+const HALF: DamagePolicy = DamagePolicy { rect_ns: 0, patch_pixel_ps: 2_000, full_pixel_ps: 1_000 };
+
 fn context(mode: TransportMode, probe: bool) -> Option<(Context, TestSink)> {
-    context_with(mode, probe, DamagePolicy::default())
+    context_with(mode, probe, HALF)
 }
 
 fn context_with(mode: TransportMode, probe: bool, policy: DamagePolicy) -> Option<(Context, TestSink)> {
@@ -324,7 +329,7 @@ fn assert_same(terminal: &Terminal, expected: &[u8], frame: usize) {
 }
 
 fn run_sequence(mode: TransportMode, seed: u64, frames: usize, big_every: usize) {
-    run_sequence_with(mode, seed, frames, big_every, DamagePolicy::default());
+    run_sequence_with(mode, seed, frames, big_every, HALF);
 }
 
 fn run_sequence_with(mode: TransportMode, seed: u64, frames: usize, big_every: usize, policy: DamagePolicy) {
@@ -372,23 +377,149 @@ fn test_patched_image_equals_full_readback_shm() {
     run_sequence(TransportMode::Shm, 0xd1b5_4a32_d192_ed03, 120, 0);
 }
 
-/// A threshold of one pixel reads every rectangle of a frame on its own, however close: the
-/// per-rectangle readback path must give the same image as the one-box path.
-#[test]
-fn test_rects_read_back_one_by_one_equal_the_full_readback() {
-    let policy = DamagePolicy { split_readback_pixels: 1, ..DamagePolicy::default() };
-    run_sequence_with(TransportMode::Direct, 0x51ed_2701_aa55_c0de, 120, 0, policy);
-    let _lock = serial();
-    run_sequence_with(TransportMode::Shm, 0x0ddb_a11_5eed_f00d, 120, 0, policy);
+/// Patch whatever the damage, and never merge two rectangles that do not already overlap or
+/// touch: every rectangle of a frame is its own patch, as the planner would leave scattered
+/// ones that are far apart.
+const SCATTERED: DamagePolicy = DamagePolicy { rect_ns: 0, patch_pixel_ps: 1_000_000, full_pixel_ps: u32::MAX };
+
+/// Put an opaque-ish box in the overlay at each of `rects` (a visible edit inside every one) and
+/// return them as the frame's damage, padded by a pixel as `mutate` does.
+fn edit_inside(scene: &mut Scene, context: &mut Context, rects: &[PixelRect], shade: f32) -> Vec<PixelRect> {
+    for (i, rect) in rects.iter().enumerate() {
+        let color = [shade, 0.2 + 0.1 * (i % 7) as f32, 1.0 - shade, 0.85];
+        scene.boxes.push((*rect, color));
+    }
+    scene.repaint_overlay(context);
+    rects
+        .iter()
+        .map(|rect| {
+            let (x, y) = (rect.x.saturating_sub(1), rect.y.saturating_sub(1));
+            PixelRect::new(x, y, (rect.right() + 1).min(W) - x, (rect.bottom() + 1).min(H) - y)
+        })
+        .collect()
 }
 
-/// More rectangles than the SHM ring has slots could never be sent in one frame: shared
-/// memory plans at most `SHM_RING_SLOTS` of them, and never falls back for want of a slot.
-#[test]
-fn test_shm_never_plans_more_rectangles_than_ring_slots() {
+/// Frames whose damage is many rectangles: scattered ones, overlapping ones, ones touching every
+/// edge and corner of the target, single pixels, whole-width and whole-height strips. Each frame
+/// is sent as one patch per rectangle (nothing merges rectangles that do not share pixels) and after each the terminal's image,
+/// and the retained target, must equal a full recomposition, byte for byte.
+fn run_rect_patterns(mode: TransportMode) {
     let _lock = serial();
-    let policy = DamagePolicy { max_rects: 8, split_readback_pixels: 1, ..DamagePolicy::default() };
-    run_sequence_with(TransportMode::Shm, 0x77aa_55cc_1234_9876, 120, 0, policy);
+    let Some((mut context, sink)) = context_with(mode, false, SCATTERED) else { return };
+    let mut scene = Scene::new(&mut context);
+    let mut terminal = Terminal::default();
+    assert_eq!(present(&mut context, &scene, None, mode), Recomposed::Full);
+    terminal.feed(&sink.take_writes().concat());
+    let scattered: Vec<PixelRect> = (0..20).map(|i| PixelRect::new(5 + (i % 5) * 61, 4 + (i / 5) * 47, 6 + i % 9, 5 + i % 7)).collect();
+    let patterns: Vec<(&str, Vec<PixelRect>)> = vec![
+        ("twenty scattered rectangles", scattered),
+        ("overlapping rectangles", vec![PixelRect::new(20, 20, 60, 40), PixelRect::new(50, 30, 60, 40), PixelRect::new(40, 10, 20, 90)]),
+        ("one inside another", vec![PixelRect::new(100, 60, 80, 60), PixelRect::new(110, 70, 10, 10)]),
+        ("the four corners", vec![PixelRect::new(0, 0, 9, 7), PixelRect::new(W - 9, 0, 9, 7), PixelRect::new(0, H - 7, 9, 7), PixelRect::new(W - 9, H - 7, 9, 7)]),
+        ("whole-width and whole-height strips", vec![PixelRect::new(0, 90, W, 3), PixelRect::new(150, 0, 3, H)]),
+        ("single pixels", vec![PixelRect::new(0, 0, 1, 1), PixelRect::new(W - 1, H - 1, 1, 1), PixelRect::new(77, 33, 1, 1)]),
+        ("one rectangle", vec![PixelRect::new(30, 30, 100, 100)]),
+    ];
+    for (frame, (name, rects)) in patterns.iter().enumerate() {
+        let patches_before = terminal.patches;
+        let damage = edit_inside(&mut scene, &mut context, rects, 0.2 + 0.1 * frame as f32);
+        assert_eq!(present(&mut context, &scene, Some(&damage), mode), Recomposed::Damaged, "{name}");
+        terminal.feed(&sink.take_writes().concat());
+        let sent = terminal.patches - patches_before;
+        if name.contains("overlapping") || name.contains("inside") {
+            // Rectangles that share pixels may be sent merged (sending the shared ones twice costs more).
+            assert!((1..=rects.len()).contains(&sent), "{name}: {sent} patches");
+        } else {
+            assert_eq!(sent, rects.len(), "{name}: one patch per rectangle");
+        }
+        let expected = reference(&mut context, &scene);
+        assert_eq!(readback(&mut context, scene.target), expected, "{name}: the retained target");
+        assert_same(&terminal, &expected, frame);
+    }
+    assert_eq!(terminal.fulls, 1, "every frame after the first was patches");
+}
+
+#[test]
+fn test_scattered_overlapping_and_edge_rects_patch_pixel_exact_direct() {
+    run_rect_patterns(TransportMode::Direct);
+}
+
+#[test]
+fn test_scattered_overlapping_and_edge_rects_patch_pixel_exact_shm() {
+    run_rect_patterns(TransportMode::Shm);
+}
+
+/// The number of rectangles and their sizes change from frame to frame (one to thirty, a few
+/// pixels to most of the target), through the ring: segment groups of every size, taken and
+/// released in turn, and the image never differs from a full recomposition.
+#[test]
+fn test_rect_count_and_sizes_changing_frame_to_frame_stay_exact_shm() {
+    let _lock = serial();
+    let mode = TransportMode::Shm;
+    for policy in [SCATTERED, DamagePolicy::default()] {
+        let Some((mut context, sink)) = context_with(mode, false, policy) else { return };
+        let mut scene = Scene::new(&mut context);
+        let mut terminal = Terminal::default();
+        let mut rng = Rng(0xfeed_beef_0bad_f00d);
+        present(&mut context, &scene, None, mode);
+        terminal.feed(&sink.take_writes().concat());
+        let mut most = 0;
+        for frame in 1..=60 {
+            let count = 1 + rng.below(30) as usize;
+            let rects: Vec<PixelRect> = (0..count)
+                .map(|_| {
+                    let (w, h) = (1 + rng.below(if frame % 7 == 0 { W } else { 50 }), 1 + rng.below(if frame % 7 == 0 { H } else { 40 }));
+                    PixelRect::new(rng.below(W - w + 1), rng.below(H - h + 1), w, h)
+                })
+                .collect();
+            let patches_before = terminal.patches;
+            let damage = edit_inside(&mut scene, &mut context, &rects, (frame % 10) as f32 / 10.0);
+            present(&mut context, &scene, Some(&damage), mode);
+            terminal.feed(&sink.take_writes().concat());
+            most = most.max(terminal.patches - patches_before);
+            let expected = reference(&mut context, &scene);
+            assert_eq!(readback(&mut context, scene.target), expected, "frame {frame}: the retained target");
+            assert_same(&terminal, &expected, frame);
+            // The overlay only grows here; keep it from becoming a wall of boxes.
+            if scene.boxes.len() > 120 {
+                scene.boxes.drain(..60);
+                scene.repaint_overlay(&mut context);
+                present(&mut context, &scene, None, mode);
+                terminal.feed(&sink.take_writes().concat());
+            }
+        }
+        assert!(most > 3, "frames of more rectangles than the ring has slots were sent as patches ({most})");
+    }
+}
+
+/// A frame of many patches is one ring slot: the terminal not having read them yet holds the
+/// slot, and three such frames in flight hold all three, exactly as three whole frames do.
+#[test]
+fn test_a_frame_of_many_patches_holds_one_ring_slot_until_every_segment_is_read() {
+    let _lock = serial();
+    let mode = TransportMode::Shm;
+    let Some((mut context, sink)) = context_with(mode, false, SCATTERED) else { return };
+    let mut scene = Scene::new(&mut context);
+    let mut terminal = Terminal::default();
+    present(&mut context, &scene, None, mode);
+    terminal.feed(&sink.take_writes().concat());
+    let rects: Vec<PixelRect> = (0..12).map(|i| PixelRect::new(8 + (i % 4) * 70, 8 + (i / 4) * 60, 20, 20)).collect();
+    // Three frames of twelve segments each, none read: the ring is full for a fourth.
+    let mut unread = Vec::new();
+    for round in 0..3 {
+        let damage = edit_inside(&mut scene, &mut context, &rects, 0.1 * round as f32);
+        context.recompose(scene.target, &scene.layers(), Some(&damage)).unwrap();
+        context.emit_frame_shm_ring(scene.target, IMAGE_ID).unwrap();
+        unread.push(sink.take_writes().concat());
+    }
+    let damage = edit_inside(&mut scene, &mut context, &rects, 0.9);
+    context.recompose(scene.target, &scene.layers(), Some(&damage)).unwrap();
+    assert_eq!(context.emit_frame_shm_ring(scene.target, IMAGE_ID).unwrap_err(), Error::ShmRingFull);
+    // The terminal reads the oldest frame's segments: its slot is free again.
+    terminal.feed(&unread.remove(0));
+    context.emit_frame_shm_ring(scene.target, IMAGE_ID).unwrap();
+    unread.into_iter().for_each(|bytes| terminal.feed(&bytes));
+    terminal.feed(&sink.take_writes().concat());
 }
 
 #[test]

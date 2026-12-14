@@ -35,7 +35,7 @@ pub use kitty::shm::ShmMode;
 pub use kitty::transport::TransportMode;
 pub use kitty::writer::Sink;
 pub use paint::{
-    Color, Command, CommandBuffer, CornerRadii, DecodeInfo, Dispatch, Glow, Gradient, LoadMode,
+    Color, Command, CommandBuffer, CornerRadii, DecodeInfo, Dispatch, Glow, GpuStats, Gradient, LoadMode,
     Radii, Rect, Scissor, Shadow, ShapeRect, Size,
 };
 pub use types::{FrameStats, NativePresentationStats};

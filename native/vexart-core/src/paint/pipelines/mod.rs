@@ -23,6 +23,7 @@ pub(crate) mod rect_corners;
 pub(crate) mod shadow;
 pub(crate) mod shape_rect;
 pub(crate) mod unpremultiply_pack;
+pub(crate) mod unpremultiply_pack_rects;
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +39,7 @@ struct Params {
     format: TextureFormat,
     image_bgl: BindGroupLayout,
     unpremultiply_bgl: BindGroupLayout,
+    unpremultiply_rects_bgl: BindGroupLayout,
     cache: Option<wgpu::PipelineCache>,
 }
 
@@ -99,6 +101,8 @@ lazy_pipelines! {
     shadow: RenderPipeline = |p| shadow::create(&p.device, p.format, p.cache.as_ref());
     // ── Compute ──────────────────────────────────────────────────────────────
     unpremultiply_pack: ComputePipeline = |p| unpremultiply_pack::create(&p.device, &p.unpremultiply_bgl, p.cache.as_ref());
+    /// `unpremultiply_pack` for several rectangles in one dispatch (partial-emission readback).
+    unpremultiply_pack_rects: ComputePipeline = |p| unpremultiply_pack_rects::create(&p.device, &p.unpremultiply_rects_bgl, p.cache.as_ref());
 }
 
 /// State shared between the draw thread and the warm-up thread.
@@ -113,6 +117,11 @@ impl Shared {
     /// Layout of the `unpremultiply_pack` compute pipeline's bind group (cheap, always eager).
     pub(crate) fn unpremultiply_bgl(&self) -> &BindGroupLayout {
         &self.params.unpremultiply_bgl
+    }
+
+    /// Layout of the `unpremultiply_pack_rects` compute pipeline's bind group.
+    pub(crate) fn unpremultiply_rects_bgl(&self) -> &BindGroupLayout {
+        &self.params.unpremultiply_rects_bgl
     }
 
     /// Creates every pipeline not yet created, stopping early on cancel. Returns `true` if
@@ -145,6 +154,7 @@ impl Shared {
             |s| { s.backdrop_filter(); },
             |s| { s.image_mask(); },
             |s| { s.unpremultiply_pack(); },
+            |s| { s.unpremultiply_pack_rects(); },
         ];
         for create in order {
             if self.cancel.load(Ordering::Acquire) {
@@ -245,6 +255,7 @@ impl PipelineRegistry {
                 format,
                 image_bgl: image_bgl.clone(),
                 unpremultiply_bgl: unpremultiply_pack::create_bind_group_layout(device),
+                unpremultiply_rects_bgl: unpremultiply_pack_rects::create_bind_group_layout(device),
                 cache: cache.cloned(),
             },
             slots: Slots::new(),

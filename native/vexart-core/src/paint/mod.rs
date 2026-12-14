@@ -7,6 +7,7 @@ pub(crate) mod context;
 pub(crate) mod instances;
 pub(crate) mod pipeline_cache;
 pub(crate) mod pipelines;
+pub(crate) mod recorder;
 mod shapes;
 #[cfg(test)]
 pub(crate) mod ts_oracle;
@@ -19,6 +20,7 @@ use wgpu::util::DeviceExt;
 use crate::error::{Error, Result};
 
 pub use command::{Command, CommandBuffer, DecodeInfo};
+pub use recorder::GpuStats;
 pub use shapes::{Color, CornerRadii, Glow, Gradient, LoadMode, Radii, Rect, Scissor, Shadow, ShapeRect, Size};
 use crate::types::FrameStats;
 
@@ -30,6 +32,20 @@ pub(crate) const VERTEX_BUFFER_COOLDOWN_FRAMES: u32 = 120;
 pub(crate) const VERTEX_BUFFER_ALIGNMENT: usize = command::BATCH_ALIGNMENT;
 /// In-stream hardware scissor command (kind 21). Payload: x, y, w, h: u32 (16 bytes).
 pub(crate) const CMD_SCISSOR_SET: u16 = 21;
+
+/// The frame's upload buffer: vertex ranges for the draws, and the parameter ranges (a uniform and
+/// a storage binding) of the readback pass, so the whole frame is uploaded with one write.
+fn create_upload_buffer(device: &wgpu::Device, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vexart-persistent-vertex-buffer"),
+        size: size as u64,
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::UNIFORM
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 
 /// What one `PaintContext::dispatch` produced.
 #[derive(Debug, Clone, Copy, Default)]
@@ -62,6 +78,10 @@ impl ImageRecord {
 /// anything else is released: so the thread is joined first, every texture, image, atlas,
 /// pool and buffer goes next, and the device, queue and pipelines (`wgpu`) go last.
 pub(crate) struct PaintContext {
+    /// The one command encoder of the presentation in progress: every pass of every layer, every
+    /// composite, filter, copy and readback pass is recorded here and submitted together by
+    /// `submit_recorded`. First, so whatever it holds is released before the resources it names.
+    pub(crate) recorder: recorder::FrameRecorder,
     /// Image registry: handle → ImageRecord. Key is monotonically-increasing u64.
     pub(crate) images: HashMap<u64, ImageRecord>,
     /// Target registry: handle → TargetRecord. Embeds registry per design decision
@@ -90,6 +110,17 @@ pub(crate) struct PaintContext {
     pub(crate) vertex_buffer_idle_frames: u32,
     /// Peak bytes requested during the current frame.
     pub(crate) vertex_buffer_peak_frame_bytes: usize,
+    /// CPU side of the frame's upload: what was staged for `vertex_buffer`, at the offsets
+    /// `alloc_vertex_space` handed out. Written to the GPU once per submission (`flush_uploads`).
+    staged: Vec<u8>,
+    /// Bytes of `staged` already queued to the GPU.
+    staged_flushed: usize,
+    /// Offset alignment of a buffer binding (uniform and storage) on this device.
+    binding_alignment: usize,
+    /// `queue.submit` calls, `queue.write_buffer` calls and the bytes they carried (`GpuStats`).
+    submits: u64,
+    uploads: u64,
+    upload_bytes: u64,
     /// Command buffer the byte-graph path (`dispatch`) decodes into, kept across calls so
     /// it stops allocating once warm.
     scratch: CommandBuffer,
@@ -250,6 +281,8 @@ impl PaintContext {
     /// One frame was presented: advance the texture pool's clock and retire textures
     /// unused for longer than its TTL.
     pub(crate) fn advance_presentation_frame(&mut self) {
+        // Nothing recorded outlives the frame it belongs to.
+        self.submit_recorded();
         let presented = self.frame;
         self.frame += 1;
         self.texture_pool.trim_unused(presented);
@@ -322,14 +355,13 @@ impl PaintContext {
             ],
         });
 
-        let vertex_buffer = wgpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vexart-persistent-vertex-buffer"),
-            size: BASE_VERTEX_BUFFER_CAPACITY as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let vertex_buffer = create_upload_buffer(&wgpu.device, BASE_VERTEX_BUFFER_CAPACITY);
+        let limits = wgpu.device.limits();
+        let binding_alignment = (limits.min_uniform_buffer_offset_alignment.max(limits.min_storage_buffer_offset_alignment) as usize)
+            .max(VERTEX_BUFFER_ALIGNMENT);
 
         Self {
+            recorder: Default::default(),
             wgpu,
             images: HashMap::new(),
             targets: crate::composite::target::TargetRegistry::new(),
@@ -344,6 +376,12 @@ impl PaintContext {
             vertex_buffer_offset: 0,
             vertex_buffer_idle_frames: 0,
             vertex_buffer_peak_frame_bytes: 0,
+            staged: Vec::new(),
+            staged_flushed: 0,
+            binding_alignment,
+            submits: 0,
+            uploads: 0,
+            upload_bytes: 0,
             scratch: CommandBuffer::new(),
             glyph_scratch: Default::default(),
             regional_pool: None,
@@ -376,17 +414,33 @@ impl PaintContext {
         }
     }
 
-    /// Allocate space in the persistent vertex buffer, aligning to 16 bytes.
+    /// Allocate space in the persistent upload buffer for a vertex range, aligning to 16 bytes.
     /// Tracks peak frame bytes and dynamically doubles capacity if needed.
     pub(crate) fn alloc_vertex_space(&mut self, required_bytes: usize) -> usize {
-        let aligned_offset = (self.vertex_buffer_offset + (VERTEX_BUFFER_ALIGNMENT - 1))
-            & !(VERTEX_BUFFER_ALIGNMENT - 1);
+        self.alloc_upload_space(required_bytes, VERTEX_BUFFER_ALIGNMENT)
+    }
+
+    /// Offset alignment of a uniform or storage binding into the upload buffer.
+    pub(crate) fn binding_alignment(&self) -> usize {
+        self.binding_alignment
+    }
+
+    /// Allocate space in the upload buffer for a uniform or storage binding (`binding_alignment`).
+    pub(crate) fn alloc_binding_space(&mut self, required_bytes: usize) -> usize {
+        self.alloc_upload_space(required_bytes, self.binding_alignment)
+    }
+
+    fn alloc_upload_space(&mut self, required_bytes: usize, alignment: usize) -> usize {
+        let aligned_offset = (self.vertex_buffer_offset + (alignment - 1)) & !(alignment - 1);
         let needed = aligned_offset.saturating_add(required_bytes);
         if needed > self.vertex_buffer_peak_frame_bytes {
             self.vertex_buffer_peak_frame_bytes = needed;
         }
         if needed > self.vertex_buffer_capacity {
-            self.targets.finish_active_passes();
+            // What was staged goes to the buffer the recorded passes read it from, then the
+            // pass that holds that buffer ends: later ranges live in the new one.
+            self.flush_uploads();
+            self.recorder.close_pass();
             let mut new_capacity = self.vertex_buffer_capacity.max(BASE_VERTEX_BUFFER_CAPACITY);
             while new_capacity < needed {
                 new_capacity = match new_capacity.checked_mul(2) {
@@ -397,12 +451,7 @@ impl PaintContext {
                     }
                 };
             }
-            self.vertex_buffer = self.wgpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("vexart-persistent-vertex-buffer"),
-                size: new_capacity as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.vertex_buffer = create_upload_buffer(&self.wgpu.device, new_capacity);
             self.vertex_buffer_capacity = new_capacity;
             self.vertex_buffer_idle_frames = 0;
         }
@@ -410,26 +459,68 @@ impl PaintContext {
         aligned_offset
     }
 
-    /// Reset offset and handle hysteresis cooldown decay back to base capacity.
+    /// Put `bytes` in the frame's upload at `offset` (a range `alloc_vertex_space` or
+    /// `alloc_binding_space` returned). Nothing reaches the GPU until the next submission.
+    pub(crate) fn stage_upload(&mut self, offset: usize, bytes: &[u8]) {
+        let end = offset + bytes.len();
+        if self.staged.len() < end {
+            self.staged.resize(end, 0);
+        }
+        self.staged[offset..end].copy_from_slice(bytes);
+    }
+
+    /// Queue what was staged since the last flush to the upload buffer: one `write_buffer`, however
+    /// many ranges the frame allocated. Runs before every submission, so the passes it feeds read
+    /// the bytes (a write is applied ahead of the commands of the next submit).
+    pub(crate) fn flush_uploads(&mut self) {
+        let end = self.staged.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        self.staged.resize(end, 0);
+        if end <= self.staged_flushed {
+            return;
+        }
+        let pending = &self.staged[self.staged_flushed..end];
+        self.wgpu.queue.write_buffer(&self.vertex_buffer, self.staged_flushed as u64, pending);
+        self.uploads += 1;
+        self.upload_bytes += pending.len() as u64;
+        self.staged_flushed = end;
+    }
+
+    /// Submit everything recorded since the last submission, once, with the frame's upload ahead
+    /// of it, and start the next frame's ranges from the beginning of the upload buffer. Does
+    /// nothing when nothing was recorded.
+    pub(crate) fn submit_recorded(&mut self) {
+        if let Some(cmd) = self.recorder.finish() {
+            self.flush_uploads();
+            self.wgpu.queue.submit(std::iter::once(cmd));
+            self.submits += 1;
+        }
+        self.on_frame_complete();
+    }
+
+    /// What the context has submitted, recorded and uploaded so far.
+    pub(crate) fn gpu_stats(&self) -> GpuStats {
+        let (render_passes, compute_passes) = self.recorder.pass_counts();
+        GpuStats { submits: self.submits, render_passes, compute_passes, uploads: self.uploads, upload_bytes: self.upload_bytes }
+    }
+
+    /// The submission is done with the frame's ranges: reset the offset and decay the buffer back
+    /// to base capacity after a long enough run of small frames.
     pub(crate) fn on_frame_complete(&mut self) {
-        // A nested target may submit before its parent. The parent's encoder
-        // still references this buffer, so its ranges cannot be reused yet.
+        // A layer still open has not recorded all of its frame: its ranges stay allocated.
         if self.targets.has_active_layers() {
             return;
         }
         self.vertex_buffer_offset = 0;
+        self.staged.clear();
+        self.staged_flushed = 0;
         if self.vertex_buffer_capacity > BASE_VERTEX_BUFFER_CAPACITY {
             if self.vertex_buffer_peak_frame_bytes <= BASE_VERTEX_BUFFER_CAPACITY {
                 self.vertex_buffer_idle_frames += 1;
                 if self.vertex_buffer_idle_frames >= VERTEX_BUFFER_COOLDOWN_FRAMES {
-                    self.vertex_buffer = self.wgpu.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("vexart-persistent-vertex-buffer"),
-                        size: BASE_VERTEX_BUFFER_CAPACITY as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
+                    self.vertex_buffer = create_upload_buffer(&self.wgpu.device, BASE_VERTEX_BUFFER_CAPACITY);
                     self.vertex_buffer_capacity = BASE_VERTEX_BUFFER_CAPACITY;
                     self.vertex_buffer_idle_frames = 0;
+                    self.staged.shrink_to(BASE_VERTEX_BUFFER_CAPACITY);
                 }
             } else {
                 self.vertex_buffer_idle_frames = 0;
@@ -475,141 +566,66 @@ impl PaintContext {
             return Ok(FrameStats::default());
         }
 
-        // Step 3: Resolve the render target view.
-        // SAFETY: We extract raw pointers to fields inside `self` to work around Rust's
-        // split-borrow limitation. All raw pointers remain valid for the duration of this
-        // function — the pointed-to values are owned by `self` which outlives the block.
-        // `PaintContext` is used from one thread at a time (`&mut self`); no concurrent mutation occurs.
-        let (render_view_ptr, use_active_encoder, target_dims, target_scissor): (
-            *const wgpu::TextureView,
-            bool,
-            (u32, u32),
-            Option<[u32; 4]>,
-        ) = if target != 0 {
-            if let Some(rec) = self.targets.get(target) {
-                let has_layer = rec.active_layer.is_some();
-                let scissor = rec
-                    .active_layer
-                    .as_ref()
-                    .and_then(|l| l.scissor)
-                    .or(rec.scissor);
-                (
-                    &rec.view as *const wgpu::TextureView,
-                    has_layer,
-                    (rec.width, rec.height),
-                    scissor,
-                )
-            } else {
-                (
-                    &self.target_view as *const wgpu::TextureView,
-                    false,
-                    (self.target_texture.width(), self.target_texture.height()),
-                    None,
-                )
-            }
-        } else {
-            (
-                &self.target_view as *const wgpu::TextureView,
-                false,
-                (self.target_texture.width(), self.target_texture.height()),
-                None,
-            )
+        // Resolve what the draw needs of its target: the layer it draws into (if open), its size
+        // and scissor. A target without an open layer, or the default target, is drawn in a pass
+        // of its own that clears first.
+        let (has_layer, target_dims, target_scissor) = match (target != 0).then(|| self.targets.get(target)).flatten() {
+            Some(rec) => (
+                rec.active_layer.is_some(),
+                (rec.width, rec.height),
+                rec.active_layer.as_ref().and_then(|l| l.scissor).or(rec.scissor),
+            ),
+            None => (false, (self.target_texture.width(), self.target_texture.height()), None),
         };
 
         let t_gpu_start = Instant::now();
 
-        // Step 4: Allocate vertex space & upload staging buffer in a single copy
+        // Step 4: stage the instances in the frame's upload (written to the GPU with the submit).
         let base_offset = self.alloc_vertex_space(commands.staging().len());
-        self.wgpu.queue.write_buffer(
-            &self.vertex_buffer,
-            base_offset as u64,
-            commands.staging(),
-        );
+        self.stage_upload(base_offset, commands.staging());
 
-        // Step 5: Execute with a single render pass and pipeline switching
+        // Step 5: record with pipeline switching, into the layer's shared pass or a pass of its own.
+        let PaintContext { targets, recorder, wgpu, target_view, fallback_bind_group, vertex_buffer, .. } = self;
         let draw = BatchDraw {
             commands,
-            pipelines: &self.wgpu.pipelines,
-            fallback: &self.fallback_bind_group,
-            vertex_buffer: &self.vertex_buffer,
+            pipelines: &wgpu.pipelines,
+            fallback: fallback_bind_group,
+            vertex_buffer,
             base_offset,
             target_scissor,
             target_dims,
         };
-        if use_active_encoder {
-            let rec_ptr: *mut crate::composite::target::TargetRecord =
-                match self.targets.get_mut(target) {
-                    Some(r) => r as *mut _,
-                    None => return Err(Error::InvalidHandle),
-                };
-
-            let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-            let layer: &mut crate::composite::target::ActiveLayerRecord =
-                match unsafe { (*rec_ptr).active_layer.as_mut() } {
-                    Some(l) => l,
-                    None => return Err(Error::invalid("paint_dispatch: target has no active layer")),
-                };
-
-            if layer.pass.is_none() {
-                let load_op = layer.take_first_load_op();
-
-                let raw_pass = layer
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("vexart-layer-render-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: view_ref,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: load_op,
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                layer.pass = Some(raw_pass.forget_lifetime());
-            }
-
-            // The pass stays open for subsequent dispatches: it is not dropped, and the
-            // frame is neither submitted nor completed here — that happens in `end_layer`.
-            if let Some(pass) = layer.pass.as_mut() {
-                draw.record(pass);
-            }
+        if has_layer {
+            let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+            let Some(layer) = rec.active_layer.as_mut() else {
+                return Err(Error::invalid("paint_dispatch: target has no active layer"));
+            };
+            // The pass stays open for subsequent dispatches: the frame is submitted by whoever
+            // presents it (`submit_recorded`), not here.
+            let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
+            draw.record(pass);
         } else {
-            let render_view: &wgpu::TextureView = unsafe { &*render_view_ptr };
-            let mut encoder =
-                self.wgpu
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("vexart-frame-encoder"),
-                    });
-
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vexart-render-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let view = match (target != 0).then(|| targets.get(target)).flatten() {
+                Some(rec) => &rec.view,
+                None => &*target_view,
+            };
+            let mut pass = recorder.render_pass(
+                &wgpu.device,
+                &wgpu::RenderPassDescriptor {
+                    label: Some("vexart-render-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                },
+            );
             draw.record(&mut pass);
-            drop(pass);
-
-            let cmd = encoder.finish();
-            self.wgpu.queue.submit(std::iter::once(cmd));
-            self.on_frame_complete();
         }
 
         let gpu_us = t_gpu_start.elapsed().as_micros() as u64;

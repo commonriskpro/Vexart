@@ -19,9 +19,10 @@ mod interactive;
 mod showcase;
 
 use std::cell::Cell;
-use vexart_core::{PartialEmit, Recomposed, TransportMode};
+use vexart_core::{DamagePolicy, PartialEmit, Recomposed, TransportMode};
 use vexart_rs::reactive::{create_signal, Signal};
-use vexart_rs::{App, AppConfig, Presentation};
+use vexart_rs::style::*;
+use vexart_rs::{boxed, text, App, AppConfig, Presentation};
 
 /// Run `f` on a thread of its own: the reactive runtime and the hooks are thread-local, and two
 /// apps one after the other on the same thread would share (and dispose) them.
@@ -48,13 +49,22 @@ impl Run {
 }
 
 fn config(w: u32, h: u32, partial: bool) -> AppConfig {
+    config_with(w, h, partial.then(PartialEmit::default).map(|p| PartialEmit { probe: false, ..p }))
+}
+
+/// A policy that always prefers patches, to exercise them on scenes the cost model would send whole.
+fn always_patch() -> PartialEmit {
+    PartialEmit { probe: false, policy: DamagePolicy { full_pixel_ps: u32::MAX, ..DamagePolicy::default() } }
+}
+
+fn config_with(w: u32, h: u32, partial_emit: Option<PartialEmit>) -> AppConfig {
     AppConfig {
         width: w,
         height: h,
         transport: TransportMode::Direct,
         presentation: Presentation::Discard,
         // No terminal answers a probe here; the recomposition does not depend on it.
-        partial_emit: partial.then_some(PartialEmit { probe: false, ..PartialEmit::default() }),
+        partial_emit,
         ..AppConfig::default()
     }
 }
@@ -72,6 +82,9 @@ fn assert_same(name: &str, w: u32, full: &Run, part: &Run) {
             let (x, y) = (p as u32 % w, p as u32 / w);
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
         }
+        for &p in diff.iter().take(8) {
+            eprintln!("  px ({},{}) full {:?} part {:?}", p as u32 % w, p as u32 / w, &a[p * 4..p * 4 + 4], &b[p * 4..p * 4 + 4]);
+        }
         panic!(
             "{name}: step {i} ({:?}, damaged {} px) differs from a full repaint in {} pixels, bounding box ({x0},{y0})-({x1},{y1})",
             part.kinds[i],
@@ -88,7 +101,7 @@ fn assert_exercised(name: &str, part: &Run) {
     if std::env::var_os("VEXART_TEST_VERBOSE").is_some() {
         eprintln!("{name}: {:?}", part.kinds.iter().zip(&part.damaged).collect::<Vec<_>>());
     }
-    if name == "heavy-bg" || name == "long-list" {
+    if matches!(name, "heavy-bg" | "long-list" | "dashboard") {
         // These scenes change most of the screen every frame: whole frames are the right answer.
         return;
     }
@@ -98,12 +111,12 @@ fn assert_exercised(name: &str, part: &Run) {
 
 // ---- dashboard -------------------------------------------------------------------------------
 
-fn dashboard_run(partial: bool, scene: &str, steps: usize) -> Run {
+fn dashboard_run(partial: Option<PartialEmit>, scene: &str, steps: usize) -> Run {
     use dashboard::*;
     let (w, h) = (960u32, 540u32);
     let tick_cell = std::cell::Cell::new(None::<Signal<u32>>);
     let lines_cell = std::cell::RefCell::new(Vec::<Signal<String>>::new());
-    let mut app = App::new(config(w, h, partial), || match scene {
+    let mut app = App::new(config_with(w, h, partial), || match scene {
         "text-heavy" => {
             let sigs: Vec<Signal<String>> = (0..TEXT_LINES).map(|i| create_signal(line_value(i, 0))).collect();
             let el = text_heavy(w, h, &sigs);
@@ -144,12 +157,24 @@ fn dashboard_run(partial: bool, scene: &str, steps: usize) -> Run {
 
 #[test]
 fn test_dashboard_scenes_partial_equals_full() {
+    let by_cost = || Some(PartialEmit { probe: false, ..PartialEmit::default() });
     for scene in ["dashboard", "text-heavy", "heavy-bg", "long-list"] {
-        let full = fresh(move || dashboard_run(false, scene, 10));
-        let part = fresh(move || dashboard_run(true, scene, 10));
+        let full = fresh(move || dashboard_run(None, scene, 10));
+        let part = fresh(move || dashboard_run(by_cost(), scene, 10));
         assert_same(scene, 960, &full, &part);
         assert_exercised(scene, &part);
     }
+}
+
+/// The dashboard's damage is over half the frame, so under the cost model it is sent whole (see
+/// `assert_exercised`). Forcing patches on it (many rectangles, 55 % of the frame) is the case that
+/// found text whose lines wrap past a box shorter than them: see `test_text_taller_than_its_box_*`.
+#[test]
+fn test_dashboard_with_patches_forced_equals_full() {
+    let full = fresh(move || dashboard_run(None, "dashboard", 10));
+    let forced = fresh(move || dashboard_run(Some(always_patch()), "dashboard", 10));
+    assert_same("dashboard (patches forced)", 960, &full, &forced);
+    assert_exercised("dashboard (patches forced)", &forced);
 }
 
 // ---- interactive -----------------------------------------------------------------------------
@@ -781,4 +806,378 @@ fn test_backdrop_in_a_clipped_box_follows_changes_under_it_inside_and_outside_th
         seen_outside += usize::from(changed[0] > 0 && changed[4] > 0);
     }
     assert!(seen_outside >= 3, "the scenes where the outside bar reaches the visible part were exercised: {seen_outside}");
+}
+
+// ---- text that is taller or wider than its box ------------------------------------------------
+
+/// Text whose lines wrap past the bottom of a box that is shorter than them (a fixed or stretched
+/// height) is drawn there: the damage of a change to that text has to reach the pixels of its
+/// lines, not only those of its box.
+fn overflow_run(partial: Option<PartialEmit>) -> Run {
+    let (w, h) = (200u32, 180u32);
+    let words = create_cell();
+    let mut app = App::new(config_with(w, h, partial), || {
+        let t = create_signal(0u32);
+        words.set(Some(t));
+        // 18 px high and 60 wide: the text wraps into five lines, the last three below the box and
+        // beyond its footprint of a box plus glyph padding (y < 64), in a tile row of their own.
+        let overflowing = text(move || format!("wrapping words that overflow the box, version {}", t.get()))
+            .absolute(10.0, 20.0)
+            .width(60.0)
+            .height(18.0)
+            .color(rgba(0xffffffff))
+            .size(12.0);
+        boxed().width(w as f32).height(h as f32).bg(rgba(0x101010ff)).children((overflowing,))
+    })
+    .expect("adapter");
+    let t = words.get().expect("signal");
+    let mut run = Run::default();
+    run.step(&mut app);
+    for n in 1..=6u32 {
+        app.in_root(|| t.set(n));
+        run.step(&mut app);
+        run.step(&mut app);
+    }
+    run
+}
+
+fn create_cell() -> std::cell::Cell<Option<Signal<u32>>> {
+    std::cell::Cell::new(None)
+}
+
+#[test]
+fn test_text_taller_than_its_box_is_damaged_where_its_lines_are() {
+    let full = fresh(|| overflow_run(None));
+    let forced = fresh(|| overflow_run(Some(always_patch())));
+    assert_same("overflowing text", 200, &full, &forced);
+    assert_exercised("overflowing text", &forced);
+}
+
+// ---- randomised scenes -----------------------------------------------------------------------
+
+/// A small deterministic generator (xorshift64*): the scenes must be the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// Uniform in `[0, 1)`.
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.unit()
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() >> 33) as usize % n
+    }
+    fn chance(&mut self, p: f32) -> bool {
+        self.unit() < p
+    }
+    /// A colour word (`0xRRGGBBAA`) with alpha from `lo` to 255.
+    fn color(&mut self, lo: u32) -> u32 {
+        let rgb = (self.next() >> 20) as u32 & 0xffffff00;
+        rgb | (lo + (self.next() >> 50) as u32 % (256 - lo))
+    }
+}
+
+const WORDS: [&str; 10] = ["Pipeline", "render", "x", "wrapping words", "supercalifragilistic", "gjpqy", "Wmwm", "item 42", "ffi", "long line of log output"];
+
+/// Everything one random element draws, as plain data so a step can change any of it.
+#[derive(Clone, Debug)]
+struct Spec {
+    kind: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    /// 0 is `auto`.
+    h: f32,
+    color: u32,
+    radius: f32,
+    border: f32,
+    shadow: Option<(f32, f32, f32, u32)>,
+    glow: Option<(f32, u32)>,
+    gradient: bool,
+    opacity: f32,
+    text: String,
+    size: f32,
+    line_height: f32,
+    italic: bool,
+    align: usize,
+    wrap: usize,
+    angle: f32,
+    scale: f32,
+    blur: f32,
+    /// Position and size of the content of a clip / transform / group box, inside it.
+    inner: [f32; 4],
+}
+
+const KINDS: usize = 7;
+
+impl Spec {
+    fn random(r: &mut Rng, w: f32, h: f32) -> Spec {
+        let kind = r.below(KINDS);
+        Spec {
+            kind,
+            x: r.range(-20.0, w - 10.0),
+            y: r.range(-20.0, h - 10.0),
+            w: r.range(2.0, w * 0.6),
+            h: if r.chance(0.2) { 0.0 } else { r.range(2.0, h * 0.5) },
+            color: r.color(40),
+            radius: if r.chance(0.5) { r.range(0.0, 30.0) } else { 0.0 },
+            border: if r.chance(0.3) { r.range(0.5, 5.0) } else { 0.0 },
+            shadow: r.chance(0.3).then(|| (r.range(-12.0, 12.0), r.range(-12.0, 12.0), r.range(0.0, 24.0), r.color(30) | 0x0)),
+            glow: r.chance(0.15).then(|| (r.range(2.0, 24.0), r.color(60))),
+            gradient: r.chance(0.2),
+            opacity: if r.chance(0.3) { r.range(0.2, 0.95) } else { 1.0 },
+            text: (0..1 + r.below(5)).map(|_| WORDS[r.below(WORDS.len())]).collect::<Vec<_>>().join(" "),
+            size: r.range(8.0, 26.0),
+            line_height: if r.chance(0.3) { r.range(4.0, 40.0) } else { 0.0 },
+            italic: r.chance(0.3),
+            align: r.below(3),
+            wrap: r.below(4),
+            angle: r.range(-40.0, 40.0),
+            scale: r.range(0.5, 1.6),
+            blur: r.range(0.0, 14.0),
+            inner: [r.range(-30.0, 40.0), r.range(-30.0, 40.0), r.range(4.0, 120.0), r.range(4.0, 80.0)],
+        }
+    }
+
+    /// Change one aspect of the element, or all of it.
+    fn mutate(&mut self, r: &mut Rng, w: f32, h: f32) {
+        let fresh = Spec::random(r, w, h);
+        match r.below(12) {
+            0 | 1 => (self.x, self.y) = (self.x + r.range(-40.0, 40.0), self.y + r.range(-40.0, 40.0)),
+            2 => (self.w, self.h) = (fresh.w, fresh.h),
+            3 => self.color = fresh.color,
+            4 => (self.radius, self.border, self.gradient) = (fresh.radius, fresh.border, fresh.gradient),
+            5 => (self.shadow, self.glow) = (fresh.shadow, fresh.glow),
+            6 => self.opacity = fresh.opacity,
+            7 => self.text = fresh.text,
+            8 => (self.size, self.line_height, self.italic, self.align, self.wrap) = (fresh.size, fresh.line_height, fresh.italic, fresh.align, fresh.wrap),
+            9 => (self.angle, self.scale, self.blur) = (fresh.angle, fresh.scale, fresh.blur),
+            10 => self.inner = fresh.inner,
+            _ => *self = fresh,
+        }
+    }
+}
+
+/// The element of a spec, every property read from the signal so a step that sets it changes it.
+fn element(s: Signal<Spec>) -> vexart_rs::El {
+    use vexart_core::BackdropFilter;
+    let outer = |el: vexart_rs::El| {
+        el.absolute(0.0, 0.0)
+            .margins(move || [s.get_clone().y, 0.0, 0.0, s.get_clone().x])
+            .width(move || Dim::Px(s.get_clone().w))
+            .height(move || if s.get_clone().h > 0.0 { Dim::Px(s.get_clone().h) } else { Dim::Auto })
+    };
+    let styled = |el: vexart_rs::El| {
+        el.bg(move || rgba(s.get_clone().color))
+            .radius(move || s.get_clone().radius)
+            .border(move || Border { width: s.get_clone().border, color: rgba(s.get_clone().color ^ 0x5a5a5a00) })
+            .shadow(move || s.get_clone().shadow.map(|(dx, dy, blur, color)| BoxShadow { dx, dy, blur, color: rgba(color) }))
+            .glow(move || s.get_clone().glow.map(|(radius, color)| Glow { radius, color: rgba(color), intensity: 60.0 }))
+            .gradient(move || s.get_clone().gradient.then(|| LinearGradient { from: rgba(s.get_clone().color), to: rgba(s.get_clone().color ^ 0xff00ff00), angle: 35.0 }))
+    };
+    let text_inside = move || {
+        text(move || s.get_clone().text)
+            .color(rgba(0xf0f0f0ff))
+            .size(move || s.get_clone().size)
+            .line_height(move || s.get_clone().line_height)
+            .italic(move || s.get_clone().italic)
+            .text_align(move || [TextAlign::Left, TextAlign::Center, TextAlign::Right][s.get_clone().align])
+    };
+    let inner = move |content: vexart_rs::El| {
+        content
+            .absolute(0.0, 0.0)
+            .margins(move || [s.get_clone().inner[1], 0.0, 0.0, s.get_clone().inner[0]])
+            .width(move || Dim::Px(s.get_clone().inner[2]))
+            .height(move || Dim::Px(s.get_clone().inner[3]))
+    };
+    match s.get_clone_untracked().kind {
+        // A plain box with every kind of decoration.
+        0 => outer(styled(boxed()).opacity(move || s.get_clone().opacity)),
+        // Text; its box may be narrower or shorter than its lines.
+        1 => outer(
+            text_inside()
+                .nowrap(move || s.get_clone().wrap == 1)
+                .ellipsis(move || s.get_clone().wrap == 2)
+                .max_lines(move || if s.get_clone().wrap == 3 { 2 } else { 0 })
+                .bg(move || rgba(s.get_clone().color & 0xffffff30)),
+        ),
+        // A clipping box (rounded: a surface) with content that reaches outside it.
+        2 => outer(styled(boxed()).clip()).child(inner(styled(boxed()).bg(rgba(0xe0a030c0))).child(text_inside())),
+        // A transformed box and its content.
+        3 => outer(styled(boxed()).transform(move || Some(Transform { rotate: s.get_clone().angle, scale: [s.get_clone().scale; 2], translate: [s.get_clone().inner[0] * 0.2, 0.0], ..Transform::default() })))
+            .child(inner(boxed().bg(rgba(0x30a0e0b0))).child(text_inside())),
+        // A backdrop blur over whatever is below it.
+        4 => outer(styled(boxed()).backdrop(move || Some(BackdropFilter { blur: s.get_clone().blur, ..BackdropFilter::IDENTITY }))),
+        // Group opacity: the subtree fades as one.
+        5 => outer(styled(boxed()).opacity(move || s.get_clone().opacity.min(0.9))).child(inner(boxed().bg(rgba(0xff4060ff))).child(text_inside())),
+        // A surface filter.
+        _ => outer(styled(boxed()).filter(move || Some(BackdropFilter { blur: s.get_clone().blur * 0.5, brightness: 1.2, ..BackdropFilter::IDENTITY }))).child(inner(boxed().bg(rgba(0x40e080ff))).child(text_inside())),
+    }
+}
+
+/// One random scene of `count` elements on a `w` x `h` target, changed for `steps` steps.
+fn random_run(seed: u64, w: u32, h: u32, count: usize, steps: usize, partial: Option<PartialEmit>) -> Run {
+    random_run_then(seed, w, h, count, steps, partial, None)
+}
+
+/// `random_run`, then one more step that applies `tweak` to the element of the given index.
+fn random_run_then(seed: u64, w: u32, h: u32, count: usize, steps: usize, partial: Option<PartialEmit>, tweak: Option<(usize, &dyn Fn(&mut Spec))>) -> Run {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (fw, fh) = (w as f32, h as f32);
+    let specs: Vec<Spec> = (0..count).map(|_| Spec::random(&mut rng, fw, fh)).collect();
+    let signals = std::cell::RefCell::new(Vec::<Signal<Spec>>::new());
+    let mut app = App::new(config_with(w, h, partial), || {
+        let sigs: Vec<Signal<Spec>> = specs.iter().cloned().map(create_signal).collect();
+        let els: Vec<vexart_rs::El> = sigs.iter().map(|&s| element(s)).collect();
+        *signals.borrow_mut() = sigs;
+        boxed().width(w as f32).height(h as f32).bg(rgba(0x181c24ff)).children(els)
+    })
+    .expect("adapter");
+    let signals = signals.into_inner();
+    let mut run = Run::default();
+    run.step(&mut app);
+    for _ in 0..steps {
+        let touched = rng.below(4);
+        let picks: Vec<usize> = (0..touched).map(|_| rng.below(count)).collect();
+        app.in_root(|| {
+            for &i in &picks {
+                let mut spec = signals[i].get_clone_untracked();
+                spec.mutate(&mut rng, fw, fh);
+                signals[i].set(spec);
+            }
+        });
+        run.step(&mut app);
+    }
+    if let Some((i, change)) = tweak {
+        app.in_root(|| {
+            let mut spec = signals[i].get_clone_untracked();
+            change(&mut spec);
+            signals[i].set(spec);
+        });
+        run.step(&mut app);
+    }
+    run
+}
+
+/// A filtered surface as the generator makes them (kind 6): a box at (`left`, `top`), `w` wide and
+/// `h` tall (0 for the height of its content) with rounded corners of `radius`, a border and a
+/// fill, filtered with `blur` (the filter radius is half of it), and in it an absolutely placed
+/// block with `text` at `inner = [left, top, w, h]`, which may reach outside of the box.
+#[derive(Clone, Copy)]
+struct Surface {
+    at: [f32; 2],
+    size: [f32; 2],
+    radius: f32,
+    blur: f32,
+    inner: [f32; 4],
+    text_size: f32,
+}
+
+impl Surface {
+    fn el(self, w: Signal<f32>, h: Signal<f32>, inner: Signal<[f32; 4]>, text: Signal<String>) -> vexart_rs::El {
+        use vexart_core::BackdropFilter;
+        boxed()
+            .absolute(0.0, 0.0)
+            .margins([self.at[1], 0.0, 0.0, self.at[0]])
+            .width(move || Dim::Px(w.get()))
+            .height(move || if h.get() > 0.0 { Dim::Px(h.get()) } else { Dim::Auto })
+            .bg(rgba(0x3a6aa0ff))
+            .radius(self.radius)
+            .border(Border { width: 1.0, color: rgba(0x60a0e0ff) })
+            .filter(Some(BackdropFilter { blur: self.blur * 0.5, brightness: 1.2, ..BackdropFilter::IDENTITY }))
+            .child(
+                boxed()
+                    .absolute(0.0, 0.0)
+                    .margins(move || [inner.get()[1], 0.0, 0.0, inner.get()[0]])
+                    .width(move || Dim::Px(inner.get()[2]))
+                    .height(move || Dim::Px(inner.get()[3]))
+                    .bg(rgba(0x40e080ff))
+                    .child(text_signal(text, self.text_size)),
+            )
+    }
+}
+
+fn text_signal(t: Signal<String>, size: f32) -> vexart_rs::El {
+    text(move || t.get_clone()).color(rgba(0xf0f0f0ff)).size(size)
+}
+
+/// The pixels of a filtered surface depend on that surface alone, not on which others are filtered
+/// with it. Six surface filters share a batch (one atlas for their blur passes); the last one, off
+/// to the right, changes size and content, so the atlas changes shape and every other surface is
+/// placed differently in it. Nothing left of x = 400 is the last one's, so nothing there may change
+/// with it, not by a level. The blur passes once sampled the atlas through a sampler, which rounds
+/// the sub-texel position of atlas coordinates: where an image sat in the atlas, and how big the
+/// atlas was, moved the weight of a fetch by a level or two in a few pixels, outside every rectangle
+/// of damage (a partial frame kept the old ones; a random scene found it). The values are those of
+/// such a scene, kept literal: with the sampler fetch this reproduces it (checked by putting it
+/// back), and a few in a hundred random scenes of this shape do.
+#[test]
+fn test_a_surface_filter_does_not_change_when_another_in_its_batch_changes_size() {
+    let (w, h) = (700u32, 400u32);
+    let run = fresh(move || {
+        let grow = std::cell::Cell::new(None);
+        let mut app = App::new(config_with(w, h, None), || {
+            let fixed = |s: Surface, text: &str| s.el(create_signal(s.size[0]), create_signal(s.size[1]), create_signal(s.inner), create_signal(text.to_string()));
+            let last = Surface { at: [450.0, 20.0], size: [75.93202, 98.19609], radius: 5.0, blur: 10.194508, inner: [32.584595, -13.804134, 85.18877, 60.750034], text_size: 12.0 };
+            let (lw, lh, li) = (create_signal(last.size[0]), create_signal(last.size[1]), create_signal(last.inner));
+            grow.set(Some((lw, lh, li)));
+            boxed().width(w as f32).height(h as f32).bg(rgba(0x181c24ff)).children(vec![
+                fixed(Surface { at: [21.720448, 10.0], size: [68.6293, 101.31714], radius: 11.791387, blur: 8.702948, inner: [39.44892, -21.173918, 107.90838, 30.277225], text_size: 11.629874 }, "wrapping words"),
+                fixed(Surface { at: [112.82678, 70.0], size: [196.44156, 51.236057], radius: 0.0, blur: 4.7514467, inner: [6.7873383, 20.648014, 63.941505, 55.7099], text_size: 8.650549 }, "x"),
+                fixed(Surface { at: [64.10675, 130.0], size: [101.37439, 77.26975], radius: 7.224073, blur: 5.0402546, inner: [20.206142, -7.916401, 99.51513, 31.488096], text_size: 22.698986 }, "long line of log output"),
+                fixed(Surface { at: [39.718624, 190.0], size: [138.63135, 95.07372], radius: 2.16194, blur: 5.7165184, inner: [13.605591, 34.663383, 84.47106, 78.13815], text_size: 22.066319 }, "render"),
+                fixed(Surface { at: [45.34267, 250.0], size: [254.19789, 50.849533], radius: 3.09863, blur: 9.849894, inner: [0.34277153, 26.102493, 103.057, 36.089436], text_size: 20.192337 }, "Wmwm"),
+                last.el(lw, lh, li, create_signal("gjpqy supercalifragilistic".to_string())),
+            ])
+        })
+        .expect("adapter");
+        let (lw, lh, li) = grow.get().expect("signals");
+        let mut run = Run::default();
+        run.step(&mut app);
+        app.in_root(|| {
+            lw.set(225.49562);
+            lh.set(21.814838);
+            li.set([-12.489582, -6.945572, 62.400383, 21.209301]);
+        });
+        run.step(&mut app);
+        run
+    });
+    let (before, after) = (&run.frames[0], &run.frames[1]);
+    assert!(before != after, "the surface that changes size did change");
+    let differing: Vec<(usize, usize)> = (0..w as usize * h as usize).filter(|&p| (p % w as usize) < 400 && before[p * 4..p * 4 + 4] != after[p * 4..p * 4 + 4]).map(|p| (p % w as usize, p / w as usize)).collect();
+    assert!(differing.is_empty(), "{} pixels of the other surfaces changed with it, the first at {:?}", differing.len(), differing.first());
+}
+
+/// For many seeded scenes and sizes, odd ones included, the output with patches forced on is the
+/// output of whole frames at every step: nothing a draw can reach lies outside the damage the
+/// frontend reports for it. Each scene is a pile of random elements (decorated boxes, text that
+/// wraps, overflows or is cut, clips, transforms, group opacity, backdrop and surface filters at
+/// fractional positions) and every step changes up to three of them.
+#[test]
+fn test_random_scenes_with_patches_forced_equal_full() {
+    let sizes = [(333u32, 251u32), (480, 300), (641, 389), (97, 131)];
+    let (mut damaged, mut frames) = (0, 0);
+    // `VEXART_PROP_SEEDS=500` for a longer search.
+    let seeds = std::env::var("VEXART_PROP_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10u64);
+    // `VEXART_PROP_SEED=95` runs that seed alone.
+    let only = std::env::var("VEXART_PROP_SEED").ok().and_then(|v| v.parse::<u64>().ok());
+    for seed in only.map_or(1..=seeds, |s| s..=s) {
+        for (k, &(w, h)) in sizes.iter().enumerate() {
+            let count = 6 + (seed as usize + k) % 9;
+            let full = fresh(move || random_run(seed, w, h, count, 12, None));
+            let forced = fresh(move || random_run(seed, w, h, count, 12, Some(always_patch())));
+            assert_same(&format!("random scene seed {seed} {w}x{h}"), w, &full, &forced);
+            damaged += forced.kinds.iter().filter(|&&k| k == Some(Recomposed::Damaged)).count();
+            frames += forced.kinds.len();
+        }
+    }
+    assert!(damaged * 4 >= frames, "the scenes must exercise patches: {damaged} of {frames} frames recomposed only their damage");
 }

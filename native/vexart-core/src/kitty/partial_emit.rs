@@ -12,8 +12,7 @@ use std::time::Instant;
 
 use super::{resolve_target_dims, ShmLease, ShmTransferStats, Transport};
 use super::{shm_compression_enabled, DIRECT_FLUSH_BYTES};
-use crate::composite::damage::{plan_damage, plan_readback, DamagePlan, PixelRect, ReadbackPlan};
-use crate::composite::damage::{DamagePolicy, Pending};
+use crate::composite::damage::{plan_damage, DamagePlan, DamagePolicy, Pending, PixelRect};
 use crate::error::{Error, Result};
 use crate::kitty::encoder::{ChunkStream, Framing, PixelPayload};
 use crate::paint::PaintContext;
@@ -44,16 +43,9 @@ impl Transport {
         }
     }
 
-    /// The damage policy in force for this transport. A frame's patches are SHM segments and
-    /// the ring has `SHM_RING_SLOTS` of them, so more rectangles than that could never be sent
-    /// in one frame (the ring would be full and the mode would fall back to whole frames
-    /// forever): shared memory plans at most that many.
+    /// The damage policy in force for this transport.
     pub(crate) fn damage_policy(&self) -> DamagePolicy {
-        let mut policy = self.partial.policy();
-        if self.mode == super::TransportMode::Shm {
-            policy.max_rects = policy.max_rects.min(crate::kitty::shm::shm_ring::SHM_RING_SLOTS as u8);
-        }
-        policy
+        self.partial.policy()
     }
 
     /// Decide how to present `target` as image `image_id`. Everything that could make a patch
@@ -128,35 +120,16 @@ impl Transport {
         };
         let mut readback_us = 0u64;
         let mut encode_us = 0u64;
-        let read = match plan_readback(&rects, self.damage_policy()) {
-            // Close rectangles: one readback of their bounding box, patches cut from it.
-            ReadbackPlan::Union(bounds) => {
-                let t_rb = Instant::now();
-                do_region_readback_with(pctx, target, bounds, |mapped| {
-                    readback_us = t_rb.elapsed().as_micros() as u64;
-                    let t_enc = Instant::now();
-                    let outcome = self.write_patches(&PatchSource::Union { mapped, bounds }, &rects, image_id, ring);
-                    encode_us = t_enc.elapsed().as_micros() as u64;
-                    outcome
-                })
-            }
-            // Distant rectangles: the box between them would be read for nothing, so each is
-            // read on its own (a copy of its own pixels is far cheaper than the gap).
-            ReadbackPlan::PerRect => {
-                let t_rb = Instant::now();
-                let pieces: Option<Vec<Vec<u8>>> = rects
-                    .iter()
-                    .map(|rect| do_region_readback_with(pctx, target, *rect, |mapped| mapped.to_vec()))
-                    .collect();
-                readback_us = t_rb.elapsed().as_micros() as u64;
-                pieces.map(|pieces| {
-                    let t_enc = Instant::now();
-                    let outcome = self.write_patches(&PatchSource::Pieces(&pieces), &rects, image_id, ring);
-                    encode_us = t_enc.elapsed().as_micros() as u64;
-                    outcome
-                })
-            }
-        };
+        let t_rb = Instant::now();
+        // One readback for all rectangles: its fixed cost (submit, GPU wait, map) is paid once
+        // however many there are, and each rectangle's pixels are a contiguous run of the result.
+        let read = do_rects_readback_with(pctx, target, &rects, |mapped| {
+            readback_us = t_rb.elapsed().as_micros() as u64;
+            let t_enc = Instant::now();
+            let outcome = self.write_patches(mapped, &rects, image_id, ring);
+            encode_us = t_enc.elapsed().as_micros() as u64;
+            outcome
+        });
         let (outcome, transfer, written) = read
             .ok_or_else(|| Error::transport("emit_frame: GPU region readback returned no bytes"))?;
         let total_us = t0.elapsed().as_micros() as u64;
@@ -180,33 +153,29 @@ impl Transport {
         }
     }
 
-    /// Write one frame's patches from `source` (tightly packed RGBA).
+    /// Write one frame's patches. `packed` holds the rectangles' pixels (tightly packed RGBA),
+    /// rectangle after rectangle in the order of `rects`.
     fn write_patches(
         &mut self,
-        source: &PatchSource,
+        packed: &[u8],
         rects: &[PixelRect],
         image_id: u32,
         ring: bool,
     ) -> (Result<()>, ShmTransferStats, u64) {
         let mut transfer = ShmTransferStats::default();
-        let mut scratch = std::mem::take(&mut self.patch_scratch);
         let (outcome, written) = if ring {
-            self.write_patches_shm(source, rects, image_id, &mut scratch, &mut transfer)
+            self.write_patches_shm(packed, rects, image_id, &mut transfer)
         } else {
-            self.write_patches_direct(source, rects, image_id, &mut scratch, &mut transfer)
+            self.write_patches_direct(packed, rects, image_id, &mut transfer)
         };
-        scratch.clear();
-        scratch.shrink_to(DIRECT_FLUSH_BYTES * 2);
-        self.patch_scratch = scratch;
         (outcome, transfer, written)
     }
 
     fn write_patches_direct(
         &mut self,
-        source: &PatchSource,
+        packed: &[u8],
         rects: &[PixelRect],
         image_id: u32,
-        scratch: &mut Vec<u8>,
         transfer: &mut ShmTransferStats,
     ) -> (Result<()>, u64) {
         let mut escaped = std::mem::take(&mut self.direct_buf);
@@ -217,8 +186,7 @@ impl Transport {
         if rects.len() > 1 {
             escaped.extend_from_slice(SYNC_BEGIN);
         }
-        for (index, rect) in rects.iter().enumerate() {
-            let pixels = source.pixels(index, *rect, scratch);
+        for (rect, pixels) in patch_pixels(packed, rects) {
             let t_compress = Instant::now();
             let bands = self.zlib.scan(pixels, rect.w);
             let compressed = self.zlib.resolve(pixels, &bands);
@@ -270,25 +238,27 @@ impl Transport {
         (outcome.map_err(|e| Error::transport(format!("emit patch: stdout write failed: {e}"))), written_bytes)
     }
 
+    /// One SHM segment per rectangle, all in one ring slot (the presentation), and one write of
+    /// every escape between a synchronized-update pair. The terminal unlinks a segment by name
+    /// the moment it has read it, so a segment cannot serve two escapes (`O=` and `S=` could
+    /// address several rectangles in one, but only the first escape would find it).
     fn write_patches_shm(
         &mut self,
-        source: &PatchSource,
+        packed: &[u8],
         rects: &[PixelRect],
         image_id: u32,
-        scratch: &mut Vec<u8>,
         transfer: &mut ShmTransferStats,
     ) -> (Result<()>, u64) {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine as _;
         let shm = self.shm().clone();
         let compression = shm_compression_enabled();
-        let mut leases: Vec<ShmLease> = Vec::with_capacity(rects.len());
+        let mut presentation: Option<ShmLease> = None;
         let mut escape: Vec<u8> = Vec::with_capacity(256 * rects.len() + 32);
         if rects.len() > 1 {
             escape.extend_from_slice(SYNC_BEGIN);
         }
-        for (index, rect) in rects.iter().enumerate() {
-            let pixels = source.pixels(index, *rect, scratch);
+        for (rect, pixels) in patch_pixels(packed, rects) {
             transfer.raw_bytes += pixels.len() as u64;
             let t_compress = Instant::now();
             let encoded = PixelPayload::encode(pixels, compression);
@@ -299,20 +269,27 @@ impl Transport {
             let payload = encoded.bytes();
             transfer.payload_bytes += payload.len() as u64;
             let t_shm = Instant::now();
-            let prepared = ShmLease::prepare(&shm, &mut self.zlib, payload, false);
+            let segment = match presentation.as_ref() {
+                None => ShmLease::prepare(&shm, &mut self.zlib, payload, false).map(|(lease, name)| {
+                    presentation = Some(lease);
+                    name
+                }),
+                Some(lease) => lease.append(&shm, &mut self.zlib, payload),
+            };
             transfer.shm_prepare_us += t_shm.elapsed().as_micros() as u64;
-            let (lease, name) = match prepared {
-                Ok(prepared) => prepared,
+            let name = match segment {
+                Ok(name) => name,
                 Err(error) => {
                     // All or nothing: a frame that cannot take every segment (ring full) writes
                     // none. The patches are not retried: the error makes `try_emit_partial`
                     // drop the image's patch base, so the next frame is a full transmit, which
                     // supersedes whatever damage the ledger still lists.
-                    leases.into_iter().for_each(|lease| lease.cancel(&shm));
+                    if let Some(lease) = presentation {
+                        lease.cancel(&shm);
+                    }
                     return (Err(error), 0);
                 }
             };
-            leases.push(lease);
             let _ = write!(
                 escape,
                 "\x1b_Ga=f,i={image_id},r=1,x={},y={},s={},v={},f=32,X=1,t=s{},S={},q=1;{}\x1b\\",
@@ -333,11 +310,15 @@ impl Transport {
         transfer.write_us = t_write.elapsed().as_micros() as u64;
         match written {
             Ok(()) => {
-                leases.into_iter().for_each(|lease| lease.publish(&shm, None));
+                if let Some(lease) = presentation {
+                    lease.publish(&shm, None);
+                }
                 (Ok(()), escape.len() as u64)
             }
             Err(error) => {
-                leases.into_iter().for_each(|lease| lease.cancel(&shm));
+                if let Some(lease) = presentation {
+                    lease.cancel(&shm);
+                }
                 (Err(Error::transport(format!("emit patch: stdout write failed: {error}"))), 0)
             }
         }
@@ -383,70 +364,25 @@ fn patch_stats(
     stats
 }
 
-/// Where a frame's patch pixels come from.
-enum PatchSource<'a> {
-    /// One readback of `bounds`, the box around every rectangle.
-    Union { mapped: &'a [u8], bounds: PixelRect },
-    /// One readback per rectangle, in the order of the rectangles.
-    Pieces(&'a [Vec<u8>]),
+/// The rectangles of a frame paired with their pixels, cut from the packed readback (the
+/// rectangles' pixels one after the other, in order).
+fn patch_pixels<'a>(packed: &'a [u8], rects: &'a [PixelRect]) -> impl Iterator<Item = (PixelRect, &'a [u8])> {
+    rects.iter().scan(0usize, move |offset, rect| {
+        let len = rect.area() as usize * 4;
+        let pixels = &packed[*offset..*offset + len];
+        *offset += len;
+        Some((*rect, pixels))
+    })
 }
 
-impl PatchSource<'_> {
-    /// The pixels of rectangle number `index` (`rect`): a view when it is a whole readback,
-    /// else its rows gathered into `scratch`.
-    fn pixels<'s>(&'s self, index: usize, rect: PixelRect, scratch: &'s mut Vec<u8>) -> &'s [u8] {
-        match self {
-            Self::Pieces(pieces) => &pieces[index],
-            Self::Union { mapped, bounds } => {
-                if rect == *bounds {
-                    return &mapped[..rect.w as usize * rect.h as usize * 4];
-                }
-                scratch.clear();
-                let row_bytes = rect.w as usize * 4;
-                let stride = bounds.w as usize * 4;
-                let column = (rect.x - bounds.x) as usize * 4;
-                for row in 0..rect.h as usize {
-                    let start = (rect.y - bounds.y) as usize * stride + row * stride + column;
-                    scratch.extend_from_slice(&mapped[start..start + row_bytes]);
-                }
-                scratch
-            }
-        }
-    }
-}
-
-/// Read back `rect` of `target` (straight-alpha RGBA, tightly packed) and run `callback`
-/// over the mapped bytes. `None` when the GPU pass or the mapping failed.
-fn do_region_readback_with<R>(
+/// Read back `rects` of `target` (straight-alpha RGBA, tightly packed, one rectangle after the
+/// other) in one GPU pass and run `callback` over the mapped bytes. `None` when the GPU pass or
+/// the mapping failed.
+fn do_rects_readback_with<R>(
     pctx: &mut PaintContext,
     target: u64,
-    rect: PixelRect,
+    rects: &[PixelRect],
     callback: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
-    use crate::composite::readback::{readback_region_with, RegionalReadbackPool};
-
-    let (tw, th) = {
-        let record = pctx.targets.get(target)?;
-        (record.width, record.height)
-    };
-    let view_ptr: *const wgpu::TextureView = &pctx.targets.get(target)?.view;
-    let pool_ptr: *mut RegionalReadbackPool = pctx.ensure_regional_pool();
-    // SAFETY: the view lives in the target registry and the pool is its own field of the paint
-    // context; neither is touched through `pctx` while the readback runs, and the device,
-    // queue and pipelines are further disjoint fields.
-    readback_region_with(
-        unsafe { &mut *pool_ptr },
-        &pctx.wgpu.device,
-        &pctx.wgpu.queue,
-        pctx.wgpu.pipelines.unpremultiply_pack(),
-        pctx.wgpu.pipelines.unpremultiply_bgl(),
-        unsafe { &*view_ptr },
-        tw,
-        th,
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        callback,
-    )
+    crate::composite::readback::readback_rects_target_with(pctx, target, rects, callback)
 }

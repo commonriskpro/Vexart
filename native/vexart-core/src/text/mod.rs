@@ -48,36 +48,15 @@ fn dispatch_grouped(
     glyphs: &[crate::paint::instances::MsdfGlyphInstance],
     scratch: &mut GlyphDispatchScratch,
 ) -> Result<()> {
-    // 1. Resolve target, render view, active layer, and scissor:
-    let (render_view_ptr, use_active_encoder, target_scissor, target_dims) = if target != 0 {
-        if let Some(rec) = pctx.targets.get(target) {
-            let has_layer = rec.active_layer.is_some();
-            let scissor = rec
-                .active_layer
-                .as_ref()
-                .and_then(|l| l.scissor)
-                .or(rec.scissor);
-            (
-                &rec.view as *const wgpu::TextureView,
-                has_layer,
-                scissor,
-                (rec.width, rec.height),
-            )
-        } else {
-            (
-                &pctx.target_view as *const wgpu::TextureView,
-                false,
-                None,
-                (pctx.target_texture.width(), pctx.target_texture.height()),
-            )
-        }
-    } else {
-        (
-            &pctx.target_view as *const wgpu::TextureView,
-            false,
-            None,
-            (pctx.target_texture.width(), pctx.target_texture.height()),
-        )
+    // 1. Resolve the target's size, whether it has an open layer, and its scissor. A target
+    // without an open layer (or the default target) is drawn in a pass of its own that loads.
+    let (has_layer, target_scissor, target_dims) = match (target != 0).then(|| pctx.targets.get(target)).flatten() {
+        Some(rec) => (
+            rec.active_layer.is_some(),
+            rec.active_layer.as_ref().and_then(|l| l.scissor).or(rec.scissor),
+            (rec.width, rec.height),
+        ),
+        None => (false, None, (pctx.target_texture.width(), pctx.target_texture.height())),
     };
 
     // Group glyphs by atlas_id: text batches almost always arrive ordered already (one atlas
@@ -93,14 +72,12 @@ fn dispatch_grouped(
         &scratch.sorted
     };
 
-    // 2. For each atlas run, upload its instances and prepare its draw.
+    // 2. For each atlas run, stage its instances in the frame's upload and prepare its draw.
     scratch.draws.clear();
     for run in grouped.chunk_by(|a, b| a.atlas_id == b.atlas_id) {
         let payload: &[u8] = bytemuck::cast_slice(run);
         let offset = pctx.alloc_vertex_space(payload.len());
-        pctx.wgpu
-            .queue
-            .write_buffer(&pctx.vertex_buffer, offset as u64, payload);
+        pctx.stage_upload(offset, payload);
 
         scratch.draws.push(PreparedGlyphDraw {
             offset,
@@ -110,151 +87,52 @@ fn dispatch_grouped(
         });
     }
 
-    // 3. For use_active_encoder:
-    if use_active_encoder {
-        // SAFETY: rec fields are stable; we access disjoint fields.
-        let rec_ptr: *mut crate::composite::target::TargetRecord =
-            match pctx.targets.get_mut(target) {
-                Some(r) => r as *mut _,
-                None => return Err(Error::InvalidHandle),
-            };
-
-        let view_ref: &wgpu::TextureView = unsafe { &(*rec_ptr).view };
-        let layer: &mut crate::composite::target::ActiveLayerRecord =
-            match unsafe { (*rec_ptr).active_layer.as_mut() } {
-                Some(l) => l,
-                None => return Err(Error::invalid("text dispatch: target has no active layer")),
-            };
-
-        let load_op = layer.take_first_load_op();
-
-        // Draw into the layer's persistent render pass (opening it lazily with the
-        // same load op a paint dispatch would use) instead of ending it and
-        // opening a throw-away pass per glyph batch. Same target, same blend
-        // state (pipeline-owned), same draw order: only the load/store round trip
-        // between two passes on one attachment disappears. Every dispatch sets
-        // its own pipeline and scissor, so no state needs restoring here.
-        {
-            if layer.pass.is_none() {
-                let raw_pass = layer
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("vexart-layer-render-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: view_ref,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: load_op,
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                layer.pass = Some(raw_pass.forget_lifetime());
-            }
-            let pass = layer.pass.as_mut().unwrap();
-
-            pass.set_pipeline(&pctx.wgpu.pipelines.glyph());
-
-            let should_draw = match target_scissor {
-                Some(s) => {
-                    match crate::composite::target::clamp_scissor(s, target_dims.0, target_dims.1)
-                    {
-                        Some([sx, sy, sw, sh]) => {
-                            pass.set_scissor_rect(sx, sy, sw, sh);
-                            true
-                        }
-                        None => false,
-                    }
-                }
-                None => {
-                    pass.set_scissor_rect(0, 0, target_dims.0, target_dims.1);
-                    true
-                }
-            };
-
-            if should_draw {
-                for draw in &scratch.draws {
-                    pass.set_vertex_buffer(
-                        0,
-                        pctx.vertex_buffer
-                            .slice(draw.offset as u64..(draw.offset + draw.size) as u64),
-                    );
-                    // The atlas bind group, or the fallback when that atlas is not loaded yet.
-                    pass.set_bind_group(0, glyph_bind_group(pctx, draw.atlas_id), &[]);
-                    pass.draw(0..6, 0..draw.instance_count);
-                }
-            }
+    // 3. Record into the layer's shared pass, which stays open for the next dispatch (same
+    // target, same blend state (pipeline-owned), same draw order: only the load/store round trip
+    // between two passes on one attachment disappears), or into a pass of its own.
+    let PaintContext { targets, recorder, wgpu, atlases, fallback_bind_group, target_view, vertex_buffer, .. } = pctx;
+    let draw_all = |pass: &mut wgpu::RenderPass<'_>| {
+        pass.set_pipeline(wgpu.pipelines.glyph());
+        // Every dispatch sets its own scissor, so none needs restoring here.
+        let window = match target_scissor {
+            Some(s) => crate::composite::target::clamp_scissor(s, target_dims.0, target_dims.1),
+            None => Some([0, 0, target_dims.0, target_dims.1]),
+        };
+        let Some([sx, sy, sw, sh]) = window else { return };
+        pass.set_scissor_rect(sx, sy, sw, sh);
+        for draw in &scratch.draws {
+            pass.set_vertex_buffer(0, vertex_buffer.slice(draw.offset as u64..(draw.offset + draw.size) as u64));
+            // The atlas bind group, or the fallback when that atlas is not loaded yet.
+            pass.set_bind_group(0, glyph_bind_group(atlases, fallback_bind_group, draw.atlas_id), &[]);
+            pass.draw(0..6, 0..draw.instance_count);
         }
+    };
+    if has_layer {
+        let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+        let Some(layer) = rec.active_layer.as_mut() else {
+            return Err(Error::invalid("text dispatch: target has no active layer"));
+        };
+        let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
+        draw_all(pass);
     } else {
-        // 4. For !use_active_encoder:
-        let render_view: &wgpu::TextureView = unsafe { &*render_view_ptr };
-        let mut encoder =
-            pctx.wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vexart-glyph-encoder"),
-                });
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let view = (target != 0).then(|| targets.get(target)).flatten().map_or(&*target_view, |rec| &rec.view);
+        let mut pass = recorder.render_pass(
+            &wgpu.device,
+            &wgpu::RenderPassDescriptor {
                 label: Some("vexart-glyph-render-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_view,
+                    view,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
-            });
-
-            pass.set_pipeline(&pctx.wgpu.pipelines.glyph());
-
-            let should_draw = match target_scissor {
-                Some(s) => {
-                    match crate::composite::target::clamp_scissor(s, target_dims.0, target_dims.1)
-                    {
-                        Some([sx, sy, sw, sh]) => {
-                            pass.set_scissor_rect(sx, sy, sw, sh);
-                            true
-                        }
-                        None => false,
-                    }
-                }
-                None => {
-                    pass.set_scissor_rect(0, 0, target_dims.0, target_dims.1);
-                    true
-                }
-            };
-
-            if should_draw {
-                for draw in &scratch.draws {
-                    pass.set_vertex_buffer(
-                        0,
-                        pctx.vertex_buffer
-                            .slice(draw.offset as u64..(draw.offset + draw.size) as u64),
-                    );
-                    // The atlas bind group, or the fallback when that atlas is not loaded yet.
-                    pass.set_bind_group(0, glyph_bind_group(pctx, draw.atlas_id), &[]);
-                    pass.draw(0..6, 0..draw.instance_count);
-                }
-            }
-        }
-
-        pctx.wgpu.queue.submit(std::iter::once(encoder.finish()));
-        if target == 0 {
-            pctx.on_frame_complete();
-        }
+            },
+        );
+        draw_all(&mut pass);
     }
 
     Ok(())
@@ -262,10 +140,14 @@ fn dispatch_grouped(
 
 /// The bind group a glyph draw samples: its atlas, or the fallback texture when that atlas
 /// has not been uploaded.
-fn glyph_bind_group(pctx: &PaintContext, atlas_id: u32) -> &wgpu::BindGroup {
-    match pctx.atlases.get(atlas_id) {
+fn glyph_bind_group<'a>(
+    atlases: &'a atlas::AtlasRegistry,
+    fallback: &'a wgpu::BindGroup,
+    atlas_id: u32,
+) -> &'a wgpu::BindGroup {
+    match atlases.get(atlas_id) {
         Some(atlas) => &atlas.bind_group,
-        None => &pctx.fallback_bind_group,
+        None => fallback,
     }
 }
 
@@ -406,7 +288,7 @@ mod tests {
         {
             let rec = pctx.targets.get(target).unwrap();
             let layer = rec.active_layer.as_ref().unwrap();
-            assert!(layer.pass.is_some(), "Render pass must persist after paint dispatch");
+            assert_eq!(pctx.recorder.open_target(), Some(target), "Render pass must persist after paint dispatch");
         }
 
         // 2. Dispatch glyph instances without ending the layer or submitting encoder!
@@ -423,7 +305,7 @@ mod tests {
         {
             let rec = pctx.targets.get(target).unwrap();
             let layer = rec.active_layer.as_ref().unwrap();
-            assert!(layer.pass.is_some(), "Render pass must persist across glyph dispatch");
+            assert_eq!(pctx.recorder.open_target(), Some(target), "Render pass must persist across glyph dispatch");
         }
 
         // 3. A later paint dispatch keeps drawing in the same pass.
@@ -431,7 +313,7 @@ mod tests {
         {
             let rec = pctx.targets.get(target).unwrap();
             let layer = rec.active_layer.as_ref().unwrap();
-            assert!(layer.pass.is_some(), "Render pass must persist after the next paint dispatch");
+            assert_eq!(pctx.recorder.open_target(), Some(target), "Render pass must persist after the next paint dispatch");
         }
 
         // 4. End layer cleanly

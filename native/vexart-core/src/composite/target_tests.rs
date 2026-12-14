@@ -1,4 +1,5 @@
 #[allow(unused_imports)]
+use crate::paint::recorder::FrameRecorder;
 use crate::paint::{Color, LoadMode};
 use super::*;
 
@@ -12,13 +13,6 @@ fn test_registry_create_destroy_no_gpu() {
     // Insert a placeholder by calling destroy on a non-existent handle.
     assert!(!reg.destroy(99), "non-existent handle should return false");
     assert!(!reg.destroy(0), "handle 0 should not exist");
-}
-
-#[test]
-fn test_active_layer_finish_active_passes_no_active() {
-    let mut reg = TargetRegistry::new();
-    assert!(!reg.has_active_layers());
-    reg.finish_active_passes(); // safe no-op when empty
 }
 
 #[test]
@@ -148,20 +142,21 @@ fn test_begin_layer_nested_error() {
     }))
     .expect("device");
 
+    let mut recorder = FrameRecorder::default();
     let mut reg = TargetRegistry::new();
     let mut handle = 0u64;
     let rec = reg.create(&device, 32, 32, &mut handle).expect("create target");
     reg.insert(handle, rec);
 
     // First begin_layer must succeed.
-    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
+    assert!(reg.begin_layer(handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
     // Second begin_layer on same target (with active layer) must fail.
-    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_err());
+    assert!(reg.begin_layer(handle, LoadMode::Clear(Color::TRANSPARENT)).is_err());
     // end_layer clears the active layer.
-    assert!(reg.end_layer(&queue, handle).is_ok());
+    assert!(reg.end_layer(&mut recorder, &device, handle).is_ok());
     // After end, begin works again.
-    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
-    assert!(reg.end_layer(&queue, handle).is_ok());
+    assert!(reg.begin_layer(handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
+    assert!(reg.end_layer(&mut recorder, &device, handle).is_ok());
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -192,64 +187,53 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
     }))
     .expect("device");
 
+    let mut recorder = FrameRecorder::default();
     let mut reg = TargetRegistry::new();
     let mut handle = 0u64;
     let rec = reg.create(&device, 32, 32, &mut handle).expect("create target");
     reg.insert(handle, rec);
 
-    assert!(reg.begin_layer(&device, handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
+    assert!(reg.begin_layer(handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
 
     let target_rec = reg.get_mut(handle).unwrap();
-    let view = &target_rec.view;
     let layer = target_rec.active_layer.as_mut().unwrap();
 
-    assert!(layer.pass.is_none());
-    layer.finish_pass();
-    assert!(layer.pass.is_none());
+    // A layer owns no pass until something draws: the first shared pass takes the layer's clear,
+    // later ones load.
+    assert_eq!(recorder.open_target(), None);
+    assert!(layer.first_pass);
+    recorder.shared_pass(&device, handle, &target_rec.view, || layer.take_first_load_op());
+    assert_eq!(recorder.open_target(), Some(handle));
+    assert!(!layer.first_pass, "the first pass took the clear");
 
-    let pass = layer.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("test-persistent-pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-            depth_slice: None,
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    layer.pass = Some(pass.forget_lifetime());
-    assert!(layer.pass.is_some());
+    // The pass is shared: asking again records into the same one (the load closure is not called).
+    recorder.shared_pass(&device, handle, &target_rec.view, || unreachable!("the pass is already open"));
+    assert_eq!(recorder.pass_counts(), (1, 0));
 
-    // finish_pass must drop the active pass and unlock the encoder
-    layer.finish_pass();
-    assert!(layer.pass.is_none());
+    // Closing it unlocks the encoder for a pass of another kind, and the next shared pass loads.
+    recorder.close_pass();
+    assert_eq!(recorder.open_target(), None);
+    drop(recorder.render_pass(
+        &device,
+        &wgpu::RenderPassDescriptor {
+            label: Some("test-second-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_rec.view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        },
+    ));
+    assert!(matches!(layer.take_first_load_op(), wgpu::LoadOp::Load));
 
-    // Next pass can be begun on layer.encoder without panicking
-    let second_pass = layer.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("test-second-pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-            depth_slice: None,
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    drop(second_pass);
-
-    assert!(reg.end_layer(&queue, handle).is_ok());
+    assert!(reg.end_layer(&mut recorder, &device, handle).is_ok());
+    assert_eq!(recorder.open_target(), None, "ending the layer closes its pass");
+    queue.submit(recorder.finish());
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -280,9 +264,10 @@ fn test_invalid_handle_errors() {
     }))
     .expect("device");
 
+    let mut recorder = FrameRecorder::default();
     let mut reg = TargetRegistry::new();
-    assert!(reg.begin_layer(&device, 999, LoadMode::Clear(Color::TRANSPARENT)).is_err());
-    assert!(reg.end_layer(&queue, 999).is_err());
+    assert!(reg.begin_layer(999, LoadMode::Clear(Color::TRANSPARENT)).is_err());
+    assert!(reg.end_layer(&mut recorder, &device, 999).is_err());
     assert!(reg.get(999).is_none());
 }
 
