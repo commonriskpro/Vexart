@@ -225,10 +225,10 @@ The frontend sends only what changed. A frame is painted whole, the paint walk r
 shadow, glow, ring and text overhang, plus a hash of the exact instance bytes, scissor, text and
 style), the target is cut into 32 px tiles that each keep an order-dependent hash of the footprints over
 them, and the tiles whose hash changed are the damage. The damage is asked of the engine before anything is drawn
-(`Context::plan_recompose`: the engine's own rule, at most 3 rectangles covering at most 50 % of the screen, mode armed, target retained).
+(`Context::plan_recompose`: the engine's own rule, patches that cost no more than a whole frame under the measured cost model, mode armed, target retained).
 If the frame can be a patch it is painted on a scene target, only the damaged rectangles of the final target are recomposed from it
-(`Context::recompose`) and the engine reads back and sends those rectangles as Kitty `a=f` patches. If it cannot (damage unknown, over
-50 %, probe not answered yet, first frame, after a resize), it is painted straight onto the presented target exactly as with the mode off and
+(`Context::recompose`) and the engine reads back and sends those rectangles as Kitty `a=f` patches. If it cannot (damage unknown, patches dearer than
+a whole frame, probe not answered yet, first frame, after a resize), it is painted straight onto the presented target exactly as with the mode off and
 declared with `Context::mark_composed`: it costs what a whole frame costs, and a scene that never produces a patchable frame never allocates
 the second target. A frame whose footprints did not change draws and sends nothing. Moves,
 removals, restyles, stacking order, portals, scroll, transforms, filters and backdrop filters are all
@@ -244,7 +244,7 @@ backdrop blur) once with whole frames and once partially and requires the presen
 byte-identical after every step (with the probe disabled; a mutation that shrinks a footprint makes
 it fail), plus a scene that alternates whole-screen and small changes, so every transition between the painted-directly and the patched path is
 checked (the frame after a whole one is a patch, not a whole recomposition). It also checks that an unchanged frame writes nothing and a change writes `a=f` patches.
-The 50 % edge is tested in the engine (`composite/damage.rs`, `context/partial_tests.rs`: 1920x540 of 1920x1080 patches, one more row is whole).
+The patch-or-whole boundary is tested in the engine as a pure function (`composite/damage.rs`: a tie patches, one pixel more is whole; merging two rectangles at exactly the gap that costs a rectangle) and on live contexts (`context/partial_tests.rs`).
 
 Measured on 2026-12-09 (after the default-on work), Apple Silicon Mac (Metal), release build, 1920x1080, 300 frames after 40 warm-up,
 5 interleaved runs, medians, end to end behind the stand-in consumer (a TypeScript stand-in on a pty, removed with the TypeScript frontend, DEC-017; the `bench` example has its own: a stand-in, not a terminal; it
@@ -265,7 +265,7 @@ partial mode (`force`, scene target always painted and recomposed):
 
 Footprint / RSS at the end of the run, MB, opted out -> default (before): dashboard shm 42 / 32 -> 42 / 32 (53 / 33), direct 47 / 35 -> 47 / 34
 (58 / 38); text-heavy shm 43 / 33 -> 63 / 36, direct 47 / 38 -> 70 / 44; heavy-bg shm 52 / 35 -> 70 / 39, direct 59 / 42 -> 75 / 44.
-Reading it: the dashboard (whole frames in practice, about 45 % of the pixels changing and merging past the 50 % limit) now costs what whole frames
+Reading it (this table is from before the cost model; the dashboard's damage is 55 % of the frame by footprints, past the 43 % break-even of `docs/NATIVE-ENGINE.md` 6.5, so it goes whole): the dashboard (whole frames in practice) now costs what whole frames
 cost, in time (the old partial mode paid 0.3 to 0.4 ms on shm) and in memory (it paid 11 MB of footprint for a scene target it never used; the
 GPU resources show one target, not two); the scenes where little changes keep their win (1.9 to 4.7 times faster end to end, 95 to 98 % fewer bytes on direct). The
 price of the win is memory: 16 to 23 MB more footprint on those scenes (the scene target plus the engine's patch base) and 2 to 6 MB of RSS. The dashboard
@@ -295,7 +295,7 @@ dashboard's extra footprint and allocations in the table below no longer apply t
 
 | Scene, transport | whole p50 / p95 ms | partial p50 / p95 ms | allocs / frame | footprint MB | payload B / frame |
 |---|---|---|---|---|---|
-| dashboard (about 45 % of the pixels change), direct | 1.75 / 1.80 | 2.11 / 2.15 | 247 -> 297 | 47 -> 59 | 204,821 (whole in both: over the 50 % policy limit once merged) |
+| dashboard (about 45 % of the pixels change), direct | 1.75 / 1.80 | 2.11 / 2.15 | 247 -> 297 | 47 -> 59 | 204,821 (whole in both: its patches cost more than a whole frame) |
 | text-heavy (one of 40 lines changes), direct | 1.41 / 1.52 | 1.04 / 1.15 | 137 -> 226 | 48 -> 70 | 250,542 -> 11,418 |
 | heavy-bg (a few cells change), direct | 2.51 / 2.56 | 1.92 / 1.99 | 604 -> 678 | 59 -> 75 | 332,588 -> 6,270 |
 

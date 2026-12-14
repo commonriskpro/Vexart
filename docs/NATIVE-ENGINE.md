@@ -134,7 +134,7 @@ In early revisions, vertex buffers were allocated dynamically per batch, trigger
 
 ### 4.1 Steady-State Ring Buffer (2 MB)
 Vexart maintains a persistent GPU vertex buffer initialized to **2 MB** (`BASE_VERTEX_BUFFER_CAPACITY = 2 * 1024 * 1024`):
-- Operates via bump allocation: `vertex_buffer_offset` advances as instances are copied via `queue.write_buffer`.
+- Operates via bump allocation: `vertex_buffer_offset` advances as ranges are staged in a CPU mirror (`stage_upload`); the whole frame's mirror reaches the buffer in one `queue.write_buffer` per submission (section 4.4).
 - **Zero Allocations**: During standard 60/120 FPS execution, `device.create_buffer` is never called.
 
 ### 4.2 Elastic Doubling & Peak Tracking
@@ -150,52 +150,106 @@ To prevent high-water mark bloat from permanently hoarding VRAM:
    - Reallocates the base 2 MB vertex buffer.
    - Returns unused VRAM to the host OS.
 
+### 4.4 Frame recording: one encoder, one submit, one upload
+
+A presentation is recorded into **one `wgpu::CommandEncoder`** (`paint/recorder.rs`, `FrameRecorder`, owned by `PaintContext`)
+and submitted **once**. Layers own no encoder: `begin_layer` marks a target active, draws go to the recorder's shared render pass
+for that target (at most one pass is open; asking for another target, a standalone pass, a copy or a compute pass closes it),
+and `end_layer` settles a pending clear (an empty pass with the layer's clear) and closes the pass, but submits nothing.
+Composites, filter batches, copies, masks, backdrop quads and the readback compute pass record in call order, which is what makes
+reusing pooled textures and holding `retained_sources` safe without submit boundaries: a later pass can only be recorded after
+the earlier one that used the same texture.
+
+Submitting happens in exactly these places (`PaintContext::submit_recorded`): the readback that presents the frame
+(`readback_target_with` for full frames, `readback_rects_target_with` for partial ones, `Context::readback_rgba`),
+`Context::flush()`, and `advance_presentation_frame` for anything left over. `queue.submit` is followed by `map_async` and the single
+blocking `poll(Wait)` as before. The self-test of `clip_selftest.rs` runs once at startup with encoders of its own and flushes the
+frame before each of them.
+
+**Coalesced upload.** Instance data and the readback's rectangle table and parameters are allocated from the persistent buffer
+(usage `VERTEX | UNIFORM | STORAGE | COPY_DST`; binding ranges at the device's offset alignment) and written into a CPU mirror
+(`staged`). `flush_uploads` sends the mirror with **one** `write_buffer` just before the submit, so the writes land ahead of every
+recorded command. Growth mid-frame flushes what was staged into the old buffer and closes the open pass (passes recorded earlier keep
+the old buffer alive); the offsets of later ranges belong to the new one. Text atlas pages are append-only and images use fresh
+textures, so the wider window between `write_texture` and the commands that sample it cannot overwrite what an earlier recorded pass
+reads. The offset, mirror and 120-frame decay reset when a submission completes with no layer left open.
+
+**Measured trade-off** (release, `--emit partial`, ring-sim, 7 interleaved runs of 2000 frames, medians, A = before): CPU per frame
+(user+sys, whole process) fell on every scene that had more than one submit, and frame p50 did not improve: text-heavy 0.91 -> 0.75 ms CPU,
+p50 1.28 -> 1.31 ms; shadows 2.31 -> 1.77, p50 3.48 -> 3.44; blur-regions 2.70 -> 1.81, p50 4.15 -> 4.03; surface-blur-12 3.24 -> 2.64,
+p50 3.76 -> 4.59 ms. One submit means the GPU starts when the CPU has finished recording, where several submits let it run the
+earlier layers meanwhile, so GPU-heavy frames gain latency and lose it back. A submit after each filter batch (tried, not kept) restored
+part of the latency (surface-blur-12 p50 4.29 ms) and all of the CPU cost (3.32 ms). `Context::flush()` is the explicit place to choose
+that trade-off per frontend.
+
+`Context::gpu_stats()` returns cumulative `GpuStats` (`submits`, `render_passes`, `compute_passes`, `uploads`, `upload_bytes`;
+`since()` differences two readings), pinned by `tests/frame_recording.rs` (one submit and one upload for frames with nested layers,
+composites, copies, surface filters; growth and reuse of the upload buffer; failed operations) and the dashboard JSON
+(`gpuPerFrame`).
+
 ---
 
 ## 5. Backdrop Blur & Effect Intermediates
 
 `Context::filter_backdrop` (`composite/effects.rs`, `render_effect_chain`) and `Context::capture_backdrops`
-(see "Backdrop sets" below) blur a region and optionally colour-filter it, in one command encoder and one
-submit; both run `composite/filter_batch.rs`. The region is the box's own rectangle, so the blur never reads
+(see "Backdrop sets" below) blur a region and optionally colour-filter it, in passes recorded into the frame's
+encoder (section 4.4); both run `composite/filter_batch.rs`. The region is the box's own rectangle, so the blur never reads
 or writes outside it; texels beyond its edge repeat the edge texel.
 
 **Kernel.** A separable Gaussian, `sigma = max(radius / 2, 0.75)` px, truncated at about `radius`
-(2 sigma), radius clamped to 32, always two render passes of `shaders/backdrop_blur_core.wgsl` (one
+(2 sigma), radius clamped to 32. The passes are those of `shaders/backdrop_blur_core.wgsl` (one
 pipeline per instance layout; the instance's `mode` selects the pass; `backdrop_blur.wgsl` is the 32-byte wire
-kind 15 entry, `backdrop_blur_atlas.wgsl` the 64-byte batched one). It is evaluated on a grid `factor` times coarser
-than the image (`BlurPlan`): `factor` is 1 up to 8 px, then `max(2, radius / 6, radius / 8.5 + 1)`
-(2 at 9-16 px, 5 at 30-32 px), which keeps `sigma` at 2.8 grid texels or more and the taps per side
-at 8 or fewer.
+kind 15 entry, `backdrop_blur_atlas.wgsl` the 64-byte batched one), and `BlurPlan` (`composite/effects.rs`) picks them:
 
-| radius | pass 1 | pass 2 |
-|---|---|---|
-| <= 8 | horizontal, one texel load per tap over a straight-alpha image (colour is weighted by alpha, so it is premultiplied per texel), or one bilinear fetch per tap over a rendered target (already premultiplied), full size, premultiplied output | vertical over that image, two taps per bilinear fetch, straight alpha |
-| > 8 | horizontal and downsample: each tap is the box average of `factor` x `factor` source texels (over a straight-alpha image, one load per texel; over a rendered target, `ceil(factor / 2)` squared bilinear fetches, each between two texels: one fetch for factor 2), output `ceil(w / factor)` x `ceil(h / factor) + 2` (a border row above and below holds the repeated edge rows) | the same vertical pass, drawn at full size: the bilinear fetch is the upsample |
+| radius | passes |
+|---|---|
+| <= 8 | **two, on the image.** Horizontal: one texel load per tap over a straight-alpha image (colour is weighted by alpha, so it is premultiplied per texel), or one bilinear fetch per tap over a rendered target (already premultiplied); premultiplied output. Vertical: two taps per bilinear fetch, straight alpha out. Its support is exactly the radius. |
+| > 8 | **four, on a grid `factor` times coarser** (`factor` 2 to 8): (1) box average of `factor x factor` texels down to the grid (over a rendered target `ceil(factor / 2)` squared bilinear fetches per grid texel, a fetch on the boundary between two texels being their exact average; over a straight-alpha image `factor` squared loads), into a texture `ceil(w / factor) + 2` by `ceil(h / factor) + 2` whose one texel border holds the repeated edge texels; (2) horizontal Gaussian on the grid, one bilinear fetch per tap; (3) vertical Gaussian on the grid, two taps per fetch; (4) bilinear upsample at the final resolution, one fetch per pixel, back to straight alpha. |
+
+The factor is the largest the quality allows: `floor(sigma / 2)`, so the Gaussian keeps `sigma >= 2` texels on its grid
+(and at least `ceil(radius / 8)`, the shader's 8 taps per side). That bound is the upsample's: linear interpolation of an edge blurred by
+`sigma` texels is off by at most `h^2 / 8 * 0.242 / sigma^2` of the contrast, 0.76 % (2 levels of 255) at 2 texels. The
+box average widens the kernel by `(factor^2 - 1) / 12` px^2 of variance, which the Gaussian on the grid leaves out
+(`grid_sigma`): the whole is the `sigma` above. The border makes the blur continue past the image's edge as repeating its edge texels does,
+in both axes, and the upsample interpolates against it (the fused design this replaced down-sampled only inside the horizontal pass, had no border column and held the
+first and last half block flat). Radii 8.5 to 11.9 are factor 2, 12 to 15.9 factor 3, 16 to 19.9 factor 4, and so on up to factor 8 at 32.
 
 The weights and offsets (and the merging of tap pairs into one bilinear fetch,
 `(p a + q b) / (a + b)`) are computed in the vertex stage (6 invocations per pass), not per pixel,
-and reach the fragment stage as flat values: no `exp()` per tap per pixel. Edge texels repeat beyond
-the region, as before; translucent edges keep their colour. Accuracy against the former
-full-resolution kernel is checked by `vexart-rs/tests/blur_accuracy.rs` (`--features gpu-tests`):
-<= 1.6 levels for whole-texel radii up to 8 px, <= 8 levels max / 0.6 mean for the reduced ones on an
-adversarial pattern (a hard truncation at 2 sigma rings; the engine is about as far from the 4-sigma
-Gaussian as that truncated kernel is).
+and reach the fragment stage as flat values: no `exp()` per tap per pixel. The instance carries the kernel in texels of the grid
+the pass runs on (`radius`, `sigma`). Edge texels repeat beyond
+the region, as before; translucent edges keep their colour. A pass reads and writes only its own region (every fetch is clamped
+half a texel inside the region, the box average and the upsample as well), so no gutter between images in an atlas is needed at any factor.
 
-**Where the time of a blur goes.** On the Apple GPU (1080p, blur 16, twelve 384 x 288 panels or four 216 x 864 ones)
-the horizontal pass was about 3 ms of a 7.5 ms frame, the vertical pass under 1 ms, and the snapshot copy and the
-per-pass overhead close to nothing (measured by skipping each draw). The horizontal pass is bound by texture loads:
-at factor 2 every output texel took 17 taps of 4 loads each, 68 loads, because the source was straight alpha and a
-box of texels cannot be averaged by the sampler without premultiplying each one. A rendered target already holds
-premultiplied colour, so the batched horizontal pass now reads it as it is, with bilinear fetches (a fetch on the
-boundary between two texels is their exact average): one fetch per box at factor 2, `ceil(factor / 2)` squared in
-general, one per tap at full resolution. That removed the snapshot copy of blurred jobs as well. Frame p50, same
-scenes (`--emit full`): four tall panels 7.4 to 4.2 ms, twelve 7.7 to 5.2 ms, `blur-regions` (backdrop) 7.5 to
-4.1 ms. Straight-alpha images (`filter_backdrop` on an image) keep the load-per-texel path (modes 0 and 1 of
-`backdrop_blur_core.wgsl`; the premultiplied ones are 3 and 4).
+A "bilinear fetch" of the blur passes, and the read of a filtered surface when it is drawn (`fs_region`), is `textureLoad`s mixed in the shader
+(two along one axis in the Gaussian passes, four otherwise), not a hardware sampler read, and its position is split into texel and
+fraction in the region's own coordinates. A sampler rounds the sub-texel position of whole-atlas coordinates (to a few bits), so where an
+image sat in the atlas, and how big the atlas was, changed which weight a fetch got: a surface filtered next to different neighbours
+came out a level different in pixels nothing had touched, and partial recomposition (which redoes only damaged pixels and keeps the
+rest) then differed from a full repaint. The invariant is that a filtered image is byte-identical whatever else is in its batch
+(`a_surface_filters_to_the_same_bytes_wherever_it_sits_in_the_atlas`, and the `partial_emit` property test).
+
+Accuracy is checked by `vexart-rs/tests/blur_accuracy.rs` (`--features gpu-tests`) against the former
+full-resolution kernel (truncated at 2 sigma) and against the Gaussian cut at 4 sigma, on an adversarial pattern (step edge, chirp, 2 px checkerboard, per-pixel noise;
+opaque and translucent). Against the 4-sigma Gaussian the engine is closer than the truncated kernel is, at every radius above 8
+(opaque, max / mean levels, truncated kernel, then engine: radius 12 6 / 0.50 then 5 / 0.41; 16 6 / 0.54 then 3 / 0.27; 24 7 / 0.69 then 3 / 0.28; 32 7 / 0.80 then 3 / 0.35; translucent 12 6.4 / 1.29 then 4.4 / 0.63; 32 3.8 / 0.64 then 2.3 / 0.47), and within 9 levels of the truncated kernel
+itself (the previous engine was 8; it was further from the 4-sigma Gaussian: radius 32 8 / 0.94). `vexart-core/tests/backdrop_blur.rs` pins a uniform image of any size (including smaller than the factor in one or both directions) staying as it is,
+the antisymmetry of a blurred step (no half-texel shift of the box, grid or upsample), and the impulse response's density, symmetry and bound at factors 2, 4, 6 and 8;
+`tests/surface_filter.rs` compares odd and one-texel surfaces of every factor, batched next to one another, with the same surfaces filtered alone.
+
+**Where the time of a blur goes.** On the Apple GPU (1080p, blur 48 = 32 on four 384 x 864 panels, `--emit full`) the fused design this replaced
+(the horizontal Gaussian taken over boxes, `ceil(factor / 2)` squared fetches per tap, then the vertical Gaussian and the upsample fused at full resolution) spent
+2.3 ms in the horizontal pass and 0.8 ms in the vertical one of a 5.5 ms frame, measured by skipping each draw: 13 taps x 9 fetches per grid texel and 7 fetches per pixel.
+At factor 2 (blur 16) the vertical pass was the larger, 1.3 ms of 4.5. The four-pass plan does the box once (1 to 16 fetches per grid texel), the two directions on `1 / factor^2` of the pixels (at most 17 fetches per texel
+horizontally and 9 vertically, 9 and 5 for the usual `sigma` of 2 texels), and fetches once per pixel at full resolution; skipping draws again, the Gaussian passes on the grid are unmeasurable (under 0.05 ms),
+the upsample costs 0.4 ms. Frame p50, same scenes: blur 48 5.5 to 3.4 ms, blur 16 4.5 to 3.4 ms; the price is two more passes per batch (the Metal driver keeps about 2 MB
+per render pass) and three small textures. Straight-alpha images (`filter_backdrop` on an image) take the load-per-texel path (modes 0 and 1 of
+`backdrop_blur_core.wgsl`; the premultiplied ones are 4 and 3; 2 is the vertical pass at full resolution, 5 the vertical pass on the grid, 6 the upsample). Wire kind 15 takes the same modes with the kernel in
+texels of the grid (1 and 3 used to be the fused down-sampling horizontal pass, whose job is now mode 4 on the grid); its `_pad` is `sigma` (zero: the full-resolution default).
 
 **Intermediates** (the blur's temporary, the filter's output) come from the texture pool and go
-back to it once the submission that reads them is recorded; the horizontal pass of a reduced blur
-writes a texture `1 / factor^2` the size of the region.
+back to it once the submission that reads them is recorded; the first pass of a reduced blur
+writes a texture `1 / factor^2` the size of the region (plus its border), and two more of that size hold the Gaussian's passes.
 
 **Backdrop sets** (`composite/backdrop.rs`, `composite/filter_batch.rs`). The Metal driver keeps ~2 MB of
 its own memory per render pass until the GPU retires it, whatever the size of the pass, and a backdrop box
@@ -203,12 +257,14 @@ used to cost about six passes (end the layer, copy, two blur passes, mask, compo
 whole target: 12 blurred panels were ~75 passes and ~250 MB. Boxes that see the same pixels now share
 everything:
 
-1. `Context::capture_backdrops(target, &[BackdropBox])` submits the target's open layer (so the filters
-   see everything drawn so far), filters all the boxes in the same passes (`FilterJob`s: one instanced draw per stage, each
+1. `Context::capture_backdrops(target, &[BackdropBox])` ends the target's open layer (so the filters, recorded after it,
+   see everything drawn so far; nothing is submitted), filters all the boxes in the same passes (`FilterJob`s: one instanced draw per stage, each
    instance reads its own region of the source and writes its own region of the destination, edge texels
    repeating inside the region so neighbours never mix) and reopens the layer (`LoadMode::Load`, same
    scissor). Stages no box needs are not recorded: a blur-only set is two passes however many boxes it has
-   (horizontal, vertical). The horizontal pass reads the target as it is (it holds premultiplied colour,
+   when every blur is at most 8 px (horizontal, vertical) and four when any is wider (box average, the
+   Gaussian on the grid in two passes, upsample; narrow blurs of the same set take part in the first and last).
+   The first pass reads the target as it is (it holds premultiplied colour,
    which bilinear fetches average correctly: this is most of what the pass used to cost, see below); only a box
    with a colour filter and no blur is copied to straight alpha first (the snapshot pass, which the colour pass
    reads), and a colour filter is one more pass. Atlases are packed in rows
@@ -218,7 +274,7 @@ everything:
    of the image pipeline). It records no pass of its own, so the box lands in paint order among the draws
    before and after it.
 3. `Context::release_backdrops(set)` returns the atlases to the pool. A layer that drew the set holds them
-   until it is submitted (`ActiveLayerRecord::backdrop_sets`, as `retained_sources` does for targets), so a
+   until it ends (`ActiveLayerRecord::backdrop_sets`, as `retained_sources` does for targets), so a
    set may be released right after its last box was drawn, and a pooled atlas can never be overwritten before
    the pass that samples it ran. This replaced `composite/in_flight.rs` (a hard bound of 16 passes in
    flight): with the pass count small there is nothing to bound.
@@ -248,7 +304,7 @@ now filtered together, with the machinery above:
 
 1. `Context::filter_surfaces(&[SurfaceFilter { target, filter }])` filters every finished target whole
    (`filter_batch::Source::Targets`: the horizontal pass has one draw per target, each from its own texture) with
-   the batched blur and colour passes. A blur-only batch is two passes however many surfaces it has. The
+   the batched blur and colour passes. A blur-only batch is two passes (four when a blur is wider than 8 px) however many surfaces it has. The
    result is a set of the backdrop registry (same atlases, same `release_backdrops`, same retention by the
    layers that drew it); the targets may be destroyed as soon as the call returns.
 2. `Context::draw_filtered_surface(target, set, index, &ImageQuad)` draws one surface as a quad of any shape
@@ -262,16 +318,18 @@ Unlike a backdrop, a surface does not depend on what its parent drew, so no over
 frontend (`vexart-rs/src/surfaces.rs`, `app.rs`) draws the filtered children of a parent (a group) onto their
 targets when the first of them is reached, filters them together, and composites each one where its `Pop`
 stands, so paint order is exactly what it was. A surface that holds filtered surfaces is itself a member of its
-parent's group and is drawn after its own children's group was filtered (inside out). A group covers at most a
-quarter of the target's pixels: a group is a serial stretch of GPU work (the chain needs all its surfaces and
-the parent needs the chain), so one group for everything keeps the GPU from overlapping the chain with the
-drawing of later surfaces. Measured again after the kernel change below (1080p, blur 16, `--emit full`): one
-group for everything is 3% slower than groups of a quarter for four tall panels and 7% for twelve small ones,
-but uses 14% less CPU and 13% less memory footprint for the four; not grouping at all (every surface its own
-group) costs 40% more CPU and 37% more footprint for the twelve with no gain in frame time. The cap is
-therefore a latency-for-CPU trade, not a necessity: no atlas area is wasted either way (equal panels tile
-exactly) and the passes over the atlas are not the cost (see below). An earlier note here said one group was 30%
-slower for four tall panels; that does not reproduce. Measured with the `surface-blur-12` scene of the `dashboard` example (1080p, blur 16): 63 passes per frame to 25 (what is left is one pass per surface for its own content and two per group), frame p50 8.2 to 5.6 ms (and to 5.2 ms with the premultiplied horizontal pass below), CPU per frame 8.2 to 4.0 ms, memory footprint 217 to 131 MB; four tall surfaces and the existing `blur-regions`, `shadows` and `dashboard` scenes are unchanged within noise. `vexart-rs/src/app.rs` (tests) compare batched,
+parent's group and is drawn after its own children's group was filtered (inside out). A group has no size cap: all the filtered children of
+a parent are one group (the engine splits a batch only where its atlases would exceed the device's texture limit). Groups were capped at a quarter
+of the target's pixels so that the GPU could overlap one group's chain with the drawing of later surfaces; that
+overlap needs the work to be submitted in pieces, and a frame is one submit now (section 4.4), so the cap bought nothing and cost
+passes, driver memory and CPU. Measured (1080p, blur 16, `--emit full`, release, ring-sim, medians of 5 interleaved runs of 1000
+frames, load 2 to 6; frame p50 / CPU per frame / footprint / render passes, per-surface groups, groups of a quarter, of a half, one group):
+`surface-blur-4` 4.54 / 3.27 / 125 / 27, 4.51 / 3.26 / 125 / 27, 3.53 / 2.58 / 99 / 17, **3.37 / 2.29 / 87 / 12**;
+`surface-blur-12` 9.04 / 6.33 / 253 / 75, 4.84 / 3.34 / 133 / 30, 4.42 / 3.28 / 121 / 25, **4.48 / 3.12 / 109 / 20**;
+`surface-mixed` 7.89 / 5.67 / 222 / 63, 5.43 / 3.98 / 159 / 36, 4.81 / 3.51 / 146 / 29, **4.67 / 3.23 / 126 / 22**.
+One group is equal or better on all three measures on all three scenes (twelve panels: p50 equal to the half within noise), so the cap
+(`GROUP_AREA_DIVISOR`) and what existed only for it (the area bookkeeping of `SurfaceBatches`) are gone. Backdrop groups never had a cap: they are split only
+where the overlap invariant above says so. Measured with the `surface-blur-12` scene of the `dashboard` example (1080p, blur 16): 63 passes per frame to 25 (what is left is one pass per surface for its own content and two per group), frame p50 8.2 to 5.6 ms (and to 5.2 ms with the premultiplied horizontal pass below), CPU per frame 8.2 to 4.0 ms, memory footprint 217 to 131 MB; four tall surfaces and the existing `blur-regions`, `shadows` and `dashboard` scenes are unchanged within noise (that measurement was taken with groups of a quarter: 25 passes). `vexart-rs/src/app.rs` (tests) compare batched,
 one-by-one and the old per-surface path pixel for pixel (at most 2 levels apart); `tests/surface_filter.rs` of
 the engine does the same through the public API.
 
@@ -290,7 +348,7 @@ Vexart outputs graphics through four specialized transport channels:
 
 ### 6.2 POSIX Shared Memory Transport (`t=s`)
 Highest throughput transport on Linux/macOS:
-- **Ring Buffer (`SHM_RING_SLOTS = 3`)**: Pre-allocates a fixed pool of 3 reusable POSIX SHM slots.
+- **Ring Buffer (`SHM_RING_SLOTS = 3`)**: a fixed pool of 3 reusable slots, each the segments of one presentation (a whole frame is one segment; a frame of patches is one segment per rectangle, all in one slot, which is free again only once the terminal has unlinked every one of them).
 - **Naming Pattern**: Formats names as `/vx-{pid:x}-s{slot:x}-g{gen:x}` to stay well below the POSIX 31-character limit and guarantee monotonic generational isolation across frames.
 - **Identical-frame skip, one pass over the pixels**: a whole frame whose digest (xxh3 of its 128 KiB bands plus placement) equals the terminal's current image emits nothing. For an uncompressed ring frame the bands are hashed while they are copied into the slot (`BandZlib::copy_hashed`, caller plus one helper); if the digest says the frame is unchanged the slot is released unsent (`ring_fail_closed`), so no slot or segment stays claimed. Measured on 1080p (M1): this saves about 0.1 ms of frame p50 and 0.3-0.4 ms of user CPU per changed full frame over a separate parallel scan. After a frame that was itself an identical repeat the next one is hashed first and skipped before any slot is created (`FrameCache::repeated_last`), so a streak of identical frames pays only the scan; a full ring (`ShmRingFull`) also falls back to hash-first, since an identical frame needs no slot. Compressed payloads need the band hashes before they are built and always scan first.
 - Control code: `\x1b_Ga=T,f=32,s={w},v={h},t=s;{base64_shm_name}\x1b\\`.
@@ -309,8 +367,8 @@ Enables full-resolution graphics inside tmux 3.4+:
 ### 6.5 Partial (dirty-region) emission — default on, probe-gated
 
 **Status.** On by default (owner decision, 2026-12-09) for everything that reads its configuration from the
-environment: `ContextConfig::from_env()` and, in the Rust frontend, `AppConfig::from_env()` / `build_app`. It is used while the damaged area is at most 50 % of the
-target; above that the frame goes out whole. `VEXART_PARTIAL_EMIT=0` (`false`, `off`) opts out and the emission is then
+environment: `ContextConfig::from_env()` and, in the Rust frontend, `AppConfig::from_env()` / `build_app`. A frame is sent as patches while that costs less than sending it whole (a cost model, below: with the
+measured constants the crossover on 1080p is a damaged area of about 40 % of the target); past that the frame goes out whole. `VEXART_PARTIAL_EMIT=0` (`false`, `off`) opts out and the emission is then
 byte-identical to the whole-frame path described above. It was validated by the owner on Ghostty 1.4.0 (probe
 `a=f SUPPORTED`, visual check, the Rust showcase) and against the protocol stand-in of the `bench` example. It has
 NOT been tested on Kitty or WezTerm: what protects them is the runtime capability probe (no answer: whole frames, for
@@ -329,16 +387,34 @@ reads back only that region and sends it as Kitty animation-frame edits (`a=f,r=
 root frame of the already-displayed image. The terminal-side image after every frame must equal what a full
 frame would have shown, byte for byte.
 
-**Region readback buffers.** A region readback is synchronous (submit, wait, consume, unmap), so the paint
-context owns one set of buffers for all of them (`RegionalReadbackPool`): a uniform buffer and the storage buffer the
-unpremultiply compute pass writes, plus a `MAP_READ` staging buffer only on the `Staged` readback path. On the
-`Mappable` path (the adapter has `MAPPABLE_PRIMARY_BUFFERS`, as the full-frame readback also uses) the storage buffer is
-mapped itself: no staging buffer, no GPU copy. The pool starts at 1 MB, grows geometrically only when a region needs
-more, and never past the size of the target being read (a region is at most the whole target). It is released when a
+**One readback for all the rectangles.** A region readback is synchronous (wait, consume, unmap; its submit carries the whole frame) and its fixed
+cost is about 0.6 to 0.7 ms (submit, the GPU draining the frame's work, map), against about 0.5 ns per pixel read. A frame of k
+rectangles is therefore read back in one pass: a rectangle table (`x, y, w, h`, first output pixel, first tile) goes to the GPU and
+one compute dispatch (`unpremultiply_pack_rects.wgsl`) unpremultiplies every rectangle, reading the target in 16x16 tiles, and packs
+their pixels, rectangle after rectangle and row after row without padding, into one buffer that is mapped once. Each rectangle's pixels
+are a contiguous run of that buffer, so the emitter copies a rectangle into its segment with one memcpy and no row gather. The dispatch
+spreads its tiles over two dimensions when a target has more than 65535 of them (tested at 4112 x 4112). Before this the planner chose
+between reading the box around the rectangles and one readback per rectangle (a second readback cost another 0.6 to 0.7 ms) and merged
+to at most three rectangles; both choices are gone.
+
+The paint context owns one set of buffers for all readbacks (`RegionalReadbackPool`): the storage buffer the compute pass writes and, only on the `Staged` readback path, a `MAP_READ`
+staging buffer. On the `Mappable` path (the adapter has `MAPPABLE_PRIMARY_BUFFERS`, as the full-frame readback also uses) the storage
+buffer is mapped itself: no staging buffer, no GPU copy. The pool starts at 1 MB, grows geometrically only when a frame needs
+more, and never past the size of the target being read (the default policy patches only frames whose rectangles hold fewer pixels than the target, because a patch pixel costs more than a whole-frame one). It is released when a
 target is destroyed and no live target is as large as the pool (so a resize gives the old size back), by `Context::trim`
-and with the paint context; the next region readback builds it again. Measured on 1080p (Metal, `Mappable`, `examples/dashboard`): 2 to 9 MB less
-footprint than the former three-buffer pool on the partial scenes, frame time and CPU unchanged within noise (the CPU of a light frame is dominated by the one copy of the mapped
-pixels into the SHM segment).
+and with the paint context; the next region readback builds it again.
+
+**One render pass to recompose all of them.** `Context::recompose` redoes the damaged rectangles in a single render pass: for each, the
+scissor is set, the rectangle is reset to transparent through a pipeline that replaces instead of blending, and the layers are drawn.
+Doing that as separate passes (the previous design) loaded and stored the whole target for every step.
+
+**Emission of the patches.** Each rectangle is one `a=f,r=1,x,y,s,v,X=1,t=s,S=<bytes>,q=1` escape, written together between one pair of
+synchronized-update brackets, and one SHM segment of its own, copied straight from the packed readback. One segment cannot carry
+all of a frame's rectangles even though the protocol's `O=` (offset) and `S=` (size) keys could address sub-ranges of it: the terminal
+`shm_unlink`s the name as soon as it has read it (Kitty's specification; Ghostty's `readSharedMemory` does the same), so only the first
+escape that named the segment would find it. A regular file (`t=f`) is not unlinked and could be shared, but nothing tells the sender when the terminal
+has finished reading it. Per rectangle the producer pays a `shm_open`, `ftruncate`, `mmap`, copy, `munmap` and `close`, the ring probes the name once to learn that
+it is consumed, and the escape is about 100 bytes (the measured 4.0 us above).
 
 **Design choice: edit in place, not ping-pong.** The spec's `a=f` with `r=1` edits the root frame in place, and
 Ghostty applies it as a rectangle copy into the stored image. A ping-pong scheme (two frames, edit the hidden
@@ -366,18 +442,58 @@ target's pixel coordinates; pass `None` when unknown. Forward everything read fr
 `Context::observe_terminal_input` (observation only; handle the bytes as before). Anything else that writes the
 target (`begin_layer`, `dispatch`, ...) invalidates the retained state, and the next frame is whole.
 
-**The 50 % rule has one definition.** `plan_damage` (`composite/damage.rs`) merges the rectangles (at most `max_rects`, 3) and
-answers `Full` when they cover more than `max_area_percent` (50) of the target. `Context::recompose`, the emitter and the
-per-target ledger (which accumulates damage between emissions) all apply it, and `Context::plan_recompose(target, damage)` answers it
-before anything is drawn (`Damaged` only when the mode is armed, the target is retained and the plan is patchable). Boundary tests: 1920x1080
-at exactly 1920x540 patches, one row more is whole (`composite/damage.rs`), and the same edge through `plan_recompose` and `recompose`
-on a live context (`context/partial_tests.rs`).
+**The patch-or-whole decision has one definition, and it is a cost model.** `plan_damage` (`composite/damage.rs`) is the one place
+that decides, for the rectangles of a frame's damage, how many patches to send and whether to send the frame whole instead.
+`Context::recompose`, the emitter and the per-target ledger (which accumulates damage between emissions) all apply it, and
+`Context::plan_recompose(target, damage)` answers it before anything is drawn (`Damaged` only when the mode is armed, the target is
+retained and patching costs no more than a whole frame). It has no thresholds of its own: both decisions compare two costs under
+`DamagePolicy`, three constants.
+
+* A frame sent as patches pays `rect_ns` for every rectangle and `patch_pixel_ps` for every pixel of every rectangle.
+* A frame sent whole pays `full_pixel_ps` for every pixel of the target and nothing per rectangle.
+* *Merge* two rectangles into their bounding box when that saves cost: one rectangle fewer saves `rect_ns`, the pixels of the box that
+  belong to neither cost `patch_pixel_ps` each, and pixels the two share are no longer sent twice (a saving). The pair with the largest
+  saving is merged first and the pairs are re-ranked after each merge (a merge can make the next one cheaper), until no pair saves.
+  There is no cap on the number of rectangles and no separate overlap rule: the result is bounded by the costs
+  (k rectangles cost k x `rect_ns`, which cannot exceed a whole frame's cost for the frame to be patched at all).
+* Send the frame *whole* when the merged rectangles cost more than a whole frame.
+
+Two rectangles that overlap are sent as they are when merging them would cost more than sending their shared pixels twice: both patches
+carry the same pixels of the same retained target, so the terminal ends in the same state whichever lands last.
+
+**The measured constants** (Apple M-series, Metal, 1920x1080, SHM ring, release build, `examples/dashboard --scene scatter --rects K
+--side S --output ring-sim`, K squares of S pixels each changing every frame, 21 shapes, 3 runs of 400 frames each, medians, least-squares fit
+`frame = a0 + k x rect + P x pixel` over the patch frames, the whole-frame time taken from the same scene with the mode forced to
+whole frames; the terminal is the emulated SHM consumer of the benchmark, which maps, copies and unlinks each segment):
+
+| | per rectangle | per pixel | fixed |
+|---|---|---|---|
+| patch frame, producer wall clock | 4.0 us | 1.38 ns | 0.84 ms (`a0`) |
+| patch frame, emulated terminal CPU | 3.4 us | 0.47 ns | 0.02 ms |
+| whole frame, producer wall clock, beyond `a0` | | 0.42 ns | (1.71 ms in all) |
+| whole frame, emulated terminal CPU, beyond its `a0` | | 0.38 ns | (0.80 ms in all) |
+
+`DamagePolicy::default()` sums the producer and the terminal columns: `rect_ns` 7_400, `patch_pixel_ps` 1_850, `full_pixel_ps` 800 (the
+whole frame's fixed cost is subtracted because the patch frame pays it too). A patch pixel costs 2.3 times a whole-frame pixel (the
+whole-frame path reads the target with one persistent pass, hashes while it copies and paints without a scene target; the patch path
+recomposes, packs, copies per segment), so the break-even area is `full_pixel_ps / patch_pixel_ps` = 43 % of the target for a single rectangle (30 % counting the
+producer alone), not the 50 % this mode used to apply: scenes measured around it (K, S, damaged pixels, patch frame + terminal CPU against
+whole frame + terminal CPU, ms): 8 x 256 (0.66 M pixels, 2.27 against 2.59), 32 x 128 (0.82 M pixels, 2.63 against 2.60: the tie), 100 x 32 (0.42 M pixels, 2.43 against 2.63).
+Merging two rectangles pays when the pixels the box adds cost less than a rectangle: under 4000 pixels (`rect_ns / patch_pixel_ps`).
+Note the terminal column is a lower bound: a real terminal also converts and uploads, and the SHM consumer's own
+costs (`shm_open`, `mmap`, copy, `unlink` per segment) are all it counts. A terminal whose per-edit cost differs (an `a=f` edit
+that copies or uploads the whole image costs `rect_ns` more per rectangle) can pass its own `DamagePolicy`.
+
+**The dashboard scene goes whole for a legitimate reason.** Its per-frame damage, as the tile footprint reports it, is 15 to 17
+rectangles of 55 % of the target (the animated bars of 18 list rows, whose text slides with the bar width, plus the header badge): over the
+43 % break-even by itself, whatever the merge policy. The old planner merged those to three rectangles first, whose boxes cover more still. Forcing patches on
+it measures 2.9 ms against 2.2 ms for whole frames.
 
 The Rust frontend (`native/vexart-rs`) is such a frontend: with `AppConfig::partial_emit` (or `VEXART_PARTIAL_EMIT` through
 `AppConfig::from_env()`, or `AppOptions::partial_emission`) it derives the damage from the footprints of what it drew (see
 `native/vexart-rs/src/damage.rs`) and asks `Context::plan_recompose` what the frame can be before drawing. A patchable frame is
 painted on a scene target and the retained final target is updated with `Context::recompose`; a frame that cannot be a patch
-(damage unknown, over 50 %, the probe not answered, target not retained) is painted straight onto the presented target exactly as with
+(damage unknown, costing more as patches than whole, the probe not answered, target not retained) is painted straight onto the presented target exactly as with
 the mode off and declared with `Context::mark_composed`, so it costs what a whole frame costs, allocates no scene target, and the next
 frame can be a patch without an extra whole recomposition. The frontend forwards terminal input to `observe_terminal_input`. A frame
 whose footprints did not change draws and sends nothing. `native/vexart-rs/tests/partial_emit.rs` checks the retained target against a full
@@ -385,8 +501,7 @@ repaint, including across transitions between the two paths.
 
 **Automatic fallbacks (a full frame is sent, never a wrong image):** first frame; resize or a new target; image id
 change; no patch base after a failed or partial write; the terminal has not answered the capability probe;
-total damage over `max_area_percent` (default 50%); damage that does not merge into `max_rects` (default 3)
-rectangles without exceeding that area; tmux / Unicode-placeholder presentation (never patched); and, for the rest of the
+damage whose patches cost more than a whole frame (the cost model above); tmux / Unicode-placeholder presentation (never patched); and, for the rest of the
 session, after an error reply to a patch (the reply is parsed from terminal input without blocking the frame loop;
 the next full transmit repairs the terminal). Frame dedup still applies: an unchanged frame emits nothing.
 Pending damage accumulates per target until an emit succeeds, so frames the SHM ring defers or the presenter coalesces
