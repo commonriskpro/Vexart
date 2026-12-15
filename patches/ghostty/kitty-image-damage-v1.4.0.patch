@@ -1,0 +1,1844 @@
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+index 581b0ce..ce65fe0 100644
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -340,6 +340,12 @@ pub inline fn imageTextureOptions(
+             // We only need to read from this texture from a shader.
+             .shader_read = true,
+         },
++        // Images are rewritten from the CPU, in part (Kitty animation
++        // frame edits) or in whole, and drawn a few times per frame. A
++        // linear texture turns the CPU copy of a partial update into a
++        // row copy, instead of a tile-and-compress pass over the pixels
++        // that dominated its cost.
++        .linear = true,
+     };
+ }
+ 
+diff --git a/src/renderer/image.zig b/src/renderer/image.zig
+index 4ffa639..600ddaf 100644
+--- a/src/renderer/image.zig
++++ b/src/renderer/image.zig
+@@ -11,6 +11,7 @@ const Texture = GraphicsAPI.Texture;
+ const Overlay = @import("Overlay.zig");
+ 
+ const log = std.log.scoped(.renderer_image);
++const damage = terminal.kitty.graphics.damage;
+ 
+ /// Generic image rendering state for the renderer. This stores all
+ /// images and their placements and exposes only a limited public API
+@@ -47,6 +48,14 @@ pub const State = struct {
+     /// Overlays
+     overlay_placements: std.ArrayListUnmanaged(Placement),
+ 
++    /// A spare buffer for the pixels of an edited rectangle (`Patch`).
++    /// A partial update copies the rectangle out of the terminal on every
++    /// frame. Allocating and freeing a buffer of that size each time makes
++    /// the system allocator map and unmap fresh pages, whose first touch
++    /// costs more than the copy, so a buffer that was uploaded is kept
++    /// here for the next patch instead. Empty when there is none.
++    patch_spare: []u8,
++
+     pub const empty: State = .{
+         .images = .empty,
+         .kitty_placements = .empty,
+@@ -55,6 +64,7 @@ pub const State = struct {
+         .kitty_placements_generation = 0,
+         .kitty_storage_generation = 0,
+         .overlay_placements = .empty,
++        .patch_spare = &.{},
+     };
+ 
+     pub fn deinit(self: *State, alloc: Allocator) void {
+@@ -65,6 +75,8 @@ pub const State = struct {
+         }
+         self.kitty_placements.deinit(alloc);
+         self.overlay_placements.deinit(alloc);
++        alloc.free(self.patch_spare);
++        self.patch_spare = &.{};
+     }
+ 
+     /// Upload any images to the GPU that need to be uploaded,
+@@ -88,6 +100,16 @@ pub const State = struct {
+                 continue;
+             }
+ 
++            // A patch writes into the texture we have, and hands its
++            // buffer back to us.
++            if (img.* == .patch) {
++                img.uploadPatch(alloc, &self.patch_spare) catch |err| {
++                    log.warn("error uploading image region to GPU err={}", .{err});
++                    success = false;
++                };
++                continue;
++            }
++
+             if (img.isPending()) {
+                 img.upload(
+                     alloc,
+@@ -220,6 +242,7 @@ pub const State = struct {
+             alloc,
+             .overlay,
+             generation,
++            0,
+             pending,
+         );
+         errdefer comptime unreachable;
+@@ -400,6 +423,7 @@ pub const State = struct {
+         alloc: Allocator,
+         id: Id,
+         generation: u64,
++        transmission: u64,
+         pending: Image.Pending,
+     ) PrepImageError!void {
+         // If this image exists and its generation is the same it is the
+@@ -433,6 +457,7 @@ pub const State = struct {
+             gop.value_ptr.* = .{
+                 .image = new_image,
+                 .generation = 0,
++                .transmission = 0,
+             };
+         } else {
+             gop.value_ptr.image.markForReplace(
+@@ -449,6 +474,99 @@ pub const State = struct {
+             return error.ImageConversionError;
+         };
+         gop.value_ptr.generation = generation;
++        gop.value_ptr.transmission = transmission;
++    }
++
++    /// Try to bring an image that is already on the GPU up to date by
++    /// copying only the rectangle that changed, instead of the whole
++    /// image. `data` is the image's displayed pixels.
++    ///
++    /// Returns true if the image is up to date after this call: either
++    /// the region is now pending upload or there was nothing to do.
++    /// Returns false, having changed nothing, if the whole image must be
++    /// prepared. That is the case unless all of these hold:
++    ///
++    /// - We hold a ready texture made from the same transmission (not an
++    ///   earlier image with the same ID, and not another screen's image)
++    ///   with the same size.
++    /// - The terminal's damage history reaches back to the generation
++    ///   that texture was made from, and nothing but region edits
++    ///   happened since. So the texture differs from `data` only inside
++    ///   the rectangle.
++    /// - The pixels are RGBA. Every edit converts the image to RGBA
++    ///   first, but check anyway so that other formats can't be sliced
++    ///   by byte offsets.
++    ///
++    /// A texture that isn't ready (still pending, being replaced or
++    /// patched, or unloading) always takes the full path. It is rare,
++    /// and the full path knows how to deal with all of those.
++    fn prepKittyRegion(
++        self: *State,
++        alloc: Allocator,
++        image: *const terminal.kitty.graphics.Image,
++        data: []const u8,
++    ) bool {
++        if (image.format != .rgba) return false;
++        const entry = self.images.getPtr(.{ .kitty = image.id }) orelse return false;
++        if (entry.generation == image.generation) return true;
++        if (entry.transmission != image.transmission) return false;
++
++        const texture = switch (entry.image) {
++            .ready => |t| t,
++            else => return false,
++        };
++        if (texture.width != image.width or texture.height != image.height) return false;
++
++        const rects = image.damage.sinceRects(
++            entry.generation,
++            image.generation,
++        ) orelse return false;
++        for (rects.slice()) |r| {
++            if (!r.within(image.width, image.height)) return false;
++        }
++
++        // Edits that wrote nothing (they were clipped away entirely).
++        if (rects.len == 0) {
++            entry.generation = image.generation;
++            return true;
++        }
++
++        // Several uploads must beat one upload of the whole image, by the
++        // same cost model that merged the rectangles (see
++        // `damage.upload_overhead`). Otherwise copy everything: the full
++        // path then writes into the texture we have, in one call.
++        if (!rects.cheaperThanWhole(image.width, image.height)) return false;
++
++        const bpp = Image.Pending.PixelFormat.rgba.bpp();
++        assert(data.len == @as(usize, image.width) * image.height * bpp);
++
++        // This runs with the terminal locked: copy just the rows of the
++        // rectangles, each tightly packed as the texture upload wants
++        // them, one after another in one buffer.
++        const need: usize = @intCast(rects.totalArea() * bpp);
++        const buffer = if (self.patch_spare.len >= need) spare: {
++            const b = self.patch_spare;
++            self.patch_spare = &.{};
++            break :spare b;
++        } else alloc.alloc(u8, need) catch return false;
++        var offset: usize = 0;
++        for (rects.slice()) |rect| {
++            const row_bytes = @as(usize, rect.width) * bpp;
++            for (0..rect.height) |row| {
++                const src = (@as(usize, rect.y + row) * image.width + rect.x) * bpp;
++                @memcpy(buffer[offset..][0..row_bytes], data[src..][0..row_bytes]);
++                offset += row_bytes;
++            }
++        }
++        assert(offset == need);
++
++        entry.image = .{ .patch = .{
++            .texture = texture,
++            .buffer = buffer,
++            .rects = rects,
++        } };
++        entry.generation = image.generation;
++        return true;
+     }
+ 
+     /// Prepare the provided Kitty image for upload to the GPU by copying its
+@@ -462,10 +580,12 @@ pub const State = struct {
+         // the image generation changes whenever the current frame
+         // does, so the upload cache stays coherent.
+         const data = image.renderData().bytes() orelse unreachable;
++        if (self.prepKittyRegion(alloc, image, data)) return;
+         try self.prepImage(
+             alloc,
+             .{ .kitty = image.id },
+             image.generation,
++            image.transmission,
+             .{
+                 .width = image.width,
+                 .height = image.height,
+@@ -566,6 +686,14 @@ pub const ImageMap = std.AutoHashMapUnmanaged(Id, struct {
+     /// contents changed and the texture must be replaced. Zero is
+     /// never a valid stored generation so it marks "not yet uploaded".
+     generation: u64,
++
++    /// The terminal image's `transmission` (see
++    /// terminal.kitty.graphics.Image.transmission) that this was made
++    /// from. Generations of one transmission are a history of that
++    /// image, so only with a matching transmission can the terminal's
++    /// damage record tell what changed since `generation`. Zero for
++    /// images that don't come from the terminal.
++    transmission: u64,
+ });
+ 
+ /// The state for a single image that is to be rendered.
+@@ -582,6 +710,10 @@ pub const Image = union(enum) {
+     /// The image is uploaded and ready to be used.
+     ready: Texture,
+ 
++    /// The texture is current except for one rectangle, whose new pixels
++    /// are pending. Uploading writes just that rectangle in place.
++    patch: Patch,
++
+     /// The image isn't uploaded yet but is scheduled to be unloaded.
+     unload_pending: Pending,
+     /// The image is uploaded and is scheduled to be unloaded.
+@@ -589,12 +721,30 @@ pub const Image = union(enum) {
+     /// The image is uploaded and scheduled to be replaced
+     /// with new data, but it's also scheduled to be unloaded.
+     unload_replace: Replace,
++    /// The image is uploaded and has a pending rectangle, but it's
++    /// also scheduled to be unloaded.
++    unload_patch: Patch,
+ 
+     pub const Replace = struct {
+         texture: Texture,
+         pending: Pending,
+     };
+ 
++    pub const Patch = struct {
++        texture: Texture,
++
++        /// The allocation that holds the new pixels. It can be larger
++        /// than the rectangles need, because buffers are reused (see
++        /// `State.patch_spare`). This is what gets freed.
++        buffer: []u8,
++
++        /// The rectangles of the texture to write. Their pixels are in
++        /// `buffer`, each rectangle tightly packed, one after another in
++        /// this order. This is not a `Pending`: its size isn't the
++        /// texture's, so it is never converted or queried as one.
++        rects: damage.RectList,
++    };
++
+     /// Pending image data that needs to be uploaded to the GPU.
+     pub const Pending = struct {
+         height: u32,
+@@ -706,6 +856,11 @@ pub const Image = union(enum) {
+                 r.texture.deinit();
+             },
+ 
++            .patch, .unload_patch => |p| {
++                alloc.free(p.buffer);
++                p.texture.deinit();
++            },
++
+             .ready,
+             .unload_ready,
+             => |t| t.deinit(),
+@@ -717,12 +872,14 @@ pub const Image = union(enum) {
+         self.* = switch (self.*) {
+             .unload_pending,
+             .unload_replace,
++            .unload_patch,
+             .unload_ready,
+             => return,
+ 
+             .ready => |t| .{ .unload_ready = t },
+             .pending => |p| .{ .unload_pending = p },
+             .replace => |r| .{ .unload_replace = r },
++            .patch => |p| .{ .unload_patch = p },
+         };
+     }
+ 
+@@ -733,9 +890,7 @@ pub const Image = union(enum) {
+         assert(img.isPending());
+ 
+         // If we have pending data right now, free it.
+-        if (self.getPending()) |p| {
+-            alloc.free(p.dataSlice());
+-        }
++        self.freePending(alloc);
+         // If we have an existing texture, use it in the replace.
+         if (self.getTexture()) |t| {
+             self.* = .{ .replace = .{
+@@ -748,6 +903,14 @@ pub const Image = union(enum) {
+         self.* = .{ .pending = img.getPending().? };
+     }
+ 
++    /// Free the pending pixels, if any, leaving the state as it is.
++    fn freePending(self: Image, alloc: Allocator) void {
++        switch (self) {
++            .patch, .unload_patch => |p| alloc.free(p.buffer),
++            else => if (self.getPending()) |p| alloc.free(p.dataSlice()),
++        }
++    }
++
+     /// Returns true if this image is pending upload.
+     pub fn isPending(self: Image) bool {
+         return self.getPending() != null;
+@@ -763,11 +926,13 @@ pub const Image = union(enum) {
+         return switch (self) {
+             .unload_pending,
+             .unload_replace,
++            .unload_patch,
+             .unload_ready,
+             => true,
+ 
+             .pending,
+             .replace,
++            .patch,
+             .ready,
+             => false,
+         };
+@@ -784,6 +949,7 @@ pub const Image = union(enum) {
+         UploadFailed,
+     })!void {
+         assert(self.isPending());
++        assert(self.* != .patch); // see `uploadPatch`
+ 
+         // Get our pending info
+         const p = self.getPendingPointer().?;
+@@ -792,6 +958,22 @@ pub const Image = union(enum) {
+         // converts in place and is idempotent.
+         try p.prepForUpload(alloc);
+ 
++        // Write into the texture we already have when the new pixels are
++        // a replacement of the same size. This skips allocating a
++        // texture. The same caveat as `uploadPatch` applies.
++        const reuse: ?Texture = switch (self.*) {
++            .replace => |r| if (r.texture.width == p.width and
++                r.texture.height == p.height) r.texture else null,
++            else => null,
++        };
++        if (reuse) |texture| {
++            texture.replaceRegion(0, 0, p.width, p.height, p.dataSlice()) catch
++                return error.UploadFailed;
++            alloc.free(p.dataSlice());
++            self.* = .{ .ready = texture };
++            return;
++        }
++
+         // Create our texture
+         const texture = Texture.init(
+             api.imageTextureOptions(.rgba, true),
+@@ -803,16 +985,56 @@ pub const Image = union(enum) {
+ 
+         // Uploaded. We can now clear our data and change our state.
+         //
+-        // NOTE: For the `replace` state, this will free the old texture.
+-        //       We don't currently actually replace the existing texture
+-        //       in-place but that is an optimization we can do later.
++        // NOTE: For the `replace` state, this will free the old texture
++        //       (the one of a different size, otherwise it was reused).
+         self.deinit(alloc);
+         self.* = .{ .ready = texture };
+     }
+ 
++    /// Upload a `patch` into its texture and change the state of this
++    /// image to ready. The pixels' buffer goes to `spare` if that is
++    /// smaller (see `State.patch_spare`), otherwise it is freed. If the
++    /// upload fails the image stays a patch.
++    ///
++    /// The write happens while earlier frames may still be sampling the
++    /// texture on the GPU. That is accepted: the worst case is that such
++    /// a frame shows some of the newer pixels, which the next frame shows
++    /// anyway. The font atlas avoids this by having one texture per frame
++    /// in flight, but at one texture per image that costs more memory
++    /// than these images are worth.
++    fn uploadPatch(
++        self: *Image,
++        alloc: Allocator,
++        spare: *[]u8,
++    ) error{UploadFailed}!void {
++        const p = self.patch;
++        const bpp = Pending.PixelFormat.rgba.bpp();
++        var offset: usize = 0;
++        for (p.rects.slice()) |r| {
++            const size = @as(usize, r.width) * r.height * bpp;
++            p.texture.replaceRegion(
++                r.x,
++                r.y,
++                r.width,
++                r.height,
++                p.buffer[offset..][0..size],
++            ) catch return error.UploadFailed;
++            offset += size;
++        }
++
++        if (spare.len < p.buffer.len) {
++            alloc.free(spare.*);
++            spare.* = p.buffer;
++        } else {
++            alloc.free(p.buffer);
++        }
++        self.* = .{ .ready = p.texture };
++    }
++
+     /// Returns any pending image data for this image that requires upload.
+     ///
+-    /// If there is no pending data to upload, returns null.
++    /// If there is no pending data to upload, returns null. A patch is
++    /// not included: its pixels are several rectangles, see `Patch`.
+     fn getPending(self: Image) ?Pending {
+         return switch (self) {
+             .pending,
+@@ -823,7 +1045,11 @@ pub const Image = union(enum) {
+             .unload_replace,
+             => |r| r.pending,
+ 
+-            else => null,
++            .ready,
++            .unload_ready,
++            .patch,
++            .unload_patch,
++            => null,
+         };
+     }
+ 
+@@ -840,7 +1066,13 @@ pub const Image = union(enum) {
+             .unload_replace,
+             => |r| r.texture,
+ 
+-            else => null,
++            .patch,
++            .unload_patch,
++            => |p| p.texture,
++
++            .pending,
++            .unload_pending,
++            => null,
+         };
+     }
+ 
+@@ -853,7 +1085,11 @@ pub const Image = union(enum) {
+             .replace => return &self.replace.pending,
+             .unload_replace => return &self.unload_replace.pending,
+ 
+-            else => null,
++            .ready,
++            .unload_ready,
++            .patch,
++            .unload_patch,
++            => null,
+         };
+     }
+ };
+@@ -1424,3 +1660,402 @@ test "kitty renderer uploads the current animation frame" {
+         entry.image.pending.dataSlice(),
+     );
+ }
++
++/// Textures in tests are never created. Drop them, and any pending
++/// pixels, without calling `deinit` on them.
++fn dropFakeTextures(state: *State, alloc: Allocator) void {
++    var it = state.images.iterator();
++    while (it.next()) |kv| {
++        kv.value_ptr.image.freePending(alloc);
++    }
++    state.images.clearRetainingCapacity();
++}
++
++/// Pretend that the GPU upload of an image happened: free its pending
++/// pixels and make it ready with the given texture.
++fn fakeUpload(state: *State, alloc: Allocator, key: Id, texture: Texture) void {
++    const entry = state.images.getPtr(key).?;
++    entry.image.freePending(alloc);
++    entry.image = .{ .ready = texture };
++}
++
++test "kitty renderer copies only the edited rectangle of an uploaded image" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
++    defer t.deinit(alloc);
++    t.width_px = 30;
++    t.height_px = 30;
++
++    var state: State = .empty;
++    defer state.deinit(alloc);
++    defer dropFakeTextures(&state, alloc);
++    var render_state: terminal.RenderState = .empty;
++    defer render_state.deinit(alloc);
++
++    // A 4x4 image where pixel (x, y) is (x, y, 0, 255).
++    const pixels = try alloc.alloc(u8, 4 * 4 * 4);
++    for (0..4) |y| for (0..4) |x| {
++        pixels[(y * 4 + x) * 4 ..][0..4].* = .{ @intCast(x), @intCast(y), 0, 255 };
++    };
++    const storage = &t.screens.active.kitty_images;
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = 4,
++        .height = 4,
++        .format = .rgba,
++        .data = .{ .complete = pixels },
++    });
++    const pin = try t.screens.active.pages.trackPin(
++        t.screens.active.cursor.page_pin.*,
++    );
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin },
++        .columns = 1,
++        .rows = 1,
++    });
++
++    // The first update prepares the whole image.
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    const key: Id = .{ .kitty = 1 };
++    try testing.expectEqual(@as(u32, 4), state.images.get(key).?.image.pending.width);
++
++    // Pretend that the GPU upload happened.
++    var texture: Texture = undefined;
++    texture.width = 4;
++    texture.height = 4;
++    fakeUpload(&state, alloc, key, texture);
++    const uploaded_generation = state.images.get(key).?.generation;
++
++    // Edit two rows of pixels, as a frame edit does: change the data in
++    // place and record the rectangle.
++    const img = storage.images.getPtr(1).?;
++    const data = @constCast(img.data.bytes().?);
++    for (1..3) |y| for (1..4) |x| {
++        data[(y * 4 + x) * 4 ..][0..4].* = .{ 9, 9, 9, 255 };
++    };
++    storage.markImageRegionChanged(io, img, .{ .x = 1, .y = 1, .width = 3, .height = 2 });
++
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    {
++        const entry = state.images.get(key).?;
++        try testing.expect(entry.generation > uploaded_generation);
++        try testing.expectEqual(img.generation, entry.generation);
++        const patch = entry.image.patch;
++        try testing.expectEqual(@as(u8, 1), patch.rects.len);
++        const r = patch.rects.items[0];
++        try testing.expectEqual(@as(u32, 1), r.x);
++        try testing.expectEqual(@as(u32, 1), r.y);
++        try testing.expectEqual(@as(u32, 3), r.width);
++        try testing.expectEqual(@as(u32, 2), r.height);
++        const expected: [6][4]u8 = @splat(.{ 9, 9, 9, 255 });
++        try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), patch.buffer[0..24]);
++    }
++
++    // Pretend again, as `uploadPatch` does: the buffer of the uploaded
++    // patch is kept as the spare. Then make two edits between updates:
++    // the region is the union, copied into that same buffer.
++    // (This first patch is smaller than the next, so swap its buffer for
++    // one that is big enough, as a larger earlier patch would have left.)
++    alloc.free(state.images.get(key).?.image.patch.buffer);
++    state.images.getPtr(key).?.image = .{ .ready = texture };
++    const recycled = try alloc.alloc(u8, 4 * 4 * 4 + 8);
++    state.patch_spare = recycled;
++    data[0..4].* = .{ 7, 7, 7, 255 };
++    storage.markImageRegionChanged(io, img, .{ .x = 0, .y = 0, .width = 1, .height = 1 });
++    data[(3 * 4 + 3) * 4 ..][0..4].* = .{ 8, 8, 8, 255 };
++    storage.markImageRegionChanged(io, img, .{ .x = 3, .y = 3, .width = 1, .height = 1 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    {
++        const patch = state.images.get(key).?.image.patch;
++        try testing.expectEqual(@as(u8, 1), patch.rects.len);
++        const r = patch.rects.items[0];
++        try testing.expectEqual(@as(u32, 0), r.x);
++        try testing.expectEqual(@as(u32, 0), r.y);
++        try testing.expectEqual(@as(u32, 4), r.width);
++        try testing.expectEqual(@as(u32, 4), r.height);
++        try testing.expectEqualSlices(u8, data, patch.buffer[0..data.len]);
++        try testing.expectEqual(recycled.ptr, patch.buffer.ptr);
++        try testing.expectEqual(@as(usize, 0), state.patch_spare.len);
++    }
++
++    // An update while a patch is still waiting takes the full path.
++    storage.markImageRegionChanged(io, img, .{ .x = 2, .y = 0, .width = 1, .height = 1 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    {
++        const replace = state.images.get(key).?.image.replace;
++        try testing.expectEqual(@as(u32, 4), replace.pending.width);
++        try testing.expectEqualSlices(u8, data, replace.pending.dataSlice());
++    }
++}
++
++test "kitty renderer copies the whole image when the damage is not known" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
++    defer t.deinit(alloc);
++    t.width_px = 30;
++    t.height_px = 30;
++
++    var state: State = .empty;
++    defer state.deinit(alloc);
++    defer dropFakeTextures(&state, alloc);
++    var render_state: terminal.RenderState = .empty;
++    defer render_state.deinit(alloc);
++
++    const storage = &t.screens.active.kitty_images;
++    const pin = try t.screens.active.pages.trackPin(
++        t.screens.active.cursor.page_pin.*,
++    );
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = 2,
++        .height = 2,
++        .format = .rgba,
++        .data = .{ .complete = try alloc.alloc(u8, 16) },
++    });
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin },
++        .columns = 1,
++        .rows = 1,
++    });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++
++    const key: Id = .{ .kitty = 1 };
++    var texture: Texture = undefined;
++    texture.width = 2;
++    texture.height = 2;
++    fakeUpload(&state, alloc, key, texture);
++
++    // A change that isn't a region edit.
++    const img = storage.images.getPtr(1).?;
++    storage.markImageContentChanged(io, img);
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, 2), state.images.get(key).?.image.replace.pending.width);
++    fakeUpload(&state, alloc, key, texture);
++
++    // A region edit after it: the renderer is up to date as of the
++    // content change, so this one can be a patch.
++    storage.markImageRegionChanged(io, img, .{ .x = 1, .y = 1, .width = 1, .height = 1 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, 1), state.images.get(key).?.image.patch.rects.items[0].width);
++    fakeUpload(&state, alloc, key, texture);
++
++    // Two changes the renderer didn't see: a region edit, then a change
++    // that isn't one. The record ends there so it must not be used.
++    storage.markImageRegionChanged(io, img, .{ .x = 0, .y = 0, .width = 1, .height = 1 });
++    storage.markImageContentChanged(io, img);
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, 2), state.images.get(key).?.image.replace.pending.width);
++    fakeUpload(&state, alloc, key, texture);
++
++    // The image is replaced by a retransmission of the same ID and size.
++    // The new image has its own history, so whatever the old one's
++    // record said, the renderer must take the full path.
++    storage.markImageRegionChanged(io, img, .{ .x = 0, .y = 0, .width = 1, .height = 1 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    fakeUpload(&state, alloc, key, texture);
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = 2,
++        .height = 2,
++        .format = .rgba,
++        .data = .{ .complete = try alloc.alloc(u8, 16) },
++    });
++    const pin2 = try t.screens.active.pages.trackPin(
++        t.screens.active.cursor.page_pin.*,
++    );
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin2 },
++        .columns = 1,
++        .rows = 1,
++    });
++    const img2 = storage.images.getPtr(1).?;
++    storage.markImageRegionChanged(io, img2, .{ .x = 0, .y = 0, .width = 1, .height = 1 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, 2), state.images.get(key).?.image.replace.pending.width);
++}
++
++test "kitty renderer patches scattered edits as separate rectangles" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
++    defer t.deinit(alloc);
++    t.width_px = 30;
++    t.height_px = 30;
++
++    var state: State = .empty;
++    defer state.deinit(alloc);
++    defer dropFakeTextures(&state, alloc);
++    var render_state: terminal.RenderState = .empty;
++    defer render_state.deinit(alloc);
++
++    // A 256x256 image: two 16x16 corners cost less apart than the
++    // whole bounding box (see `damage.upload_overhead`).
++    const w = 256;
++    const pixels = try alloc.alloc(u8, w * w * 4);
++    @memset(pixels, 0);
++    const storage = &t.screens.active.kitty_images;
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = w,
++        .height = w,
++        .format = .rgba,
++        .data = .{ .complete = pixels },
++    });
++    const pin = try t.screens.active.pages.trackPin(
++        t.screens.active.cursor.page_pin.*,
++    );
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin },
++        .columns = 1,
++        .rows = 1,
++    });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    const key: Id = .{ .kitty = 1 };
++    var texture: Texture = undefined;
++    texture.width = w;
++    texture.height = w;
++    fakeUpload(&state, alloc, key, texture);
++
++    const img = storage.images.getPtr(1).?;
++    const data = @constCast(img.data.bytes().?);
++    const tl: damage.Rect = .{ .x = 0, .y = 0, .width = 16, .height = 16 };
++    const br: damage.Rect = .{ .x = 240, .y = 240, .width = 16, .height = 16 };
++    for ([_]damage.Rect{ tl, br }, 0..) |r, i| {
++        for (r.y..r.y + r.height) |y| for (r.x..r.x + r.width) |x| {
++            data[(y * w + x) * 4 ..][0..4].* = .{ @intCast(i + 1), 0, 0, 255 };
++        };
++        storage.markImageRegionChanged(io, img, r);
++    }
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    {
++        const patch = state.images.get(key).?.image.patch;
++        try testing.expectEqual(@as(u8, 2), patch.rects.len);
++        try testing.expectEqual(tl, patch.rects.items[0]);
++        try testing.expectEqual(br, patch.rects.items[1]);
++        // Two tightly packed 16x16 blocks, one after the other.
++        const block = 16 * 16 * 4;
++        try testing.expectEqual(@as(u8, 1), patch.buffer[0]);
++        try testing.expectEqual(@as(u8, 1), patch.buffer[block - 4]);
++        try testing.expectEqual(@as(u8, 2), patch.buffer[block]);
++        try testing.expectEqual(@as(u8, 2), patch.buffer[2 * block - 4]);
++    }
++    fakeUpload(&state, alloc, key, texture);
++
++    // A pending patch whose image is deleted is unloaded, buffer freed
++    // (the leak checker of the test allocator verifies the free).
++    const gen_before = state.images.get(key).?.generation;
++    storage.markImageRegionChanged(io, img, tl);
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expect(state.images.get(key).?.generation > gen_before);
++    try testing.expect(state.images.get(key).?.image == .patch);
++    storage.delete(io, alloc, &t, .{ .id = .{ .image_id = 1, .delete = true } });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expect(state.images.get(key).?.image == .unload_patch);
++}
++
++test "kitty renderer takes the full path when a patch is stale after retransmit or resize" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
++    defer t.deinit(alloc);
++    t.width_px = 30;
++    t.height_px = 30;
++
++    var state: State = .empty;
++    defer state.deinit(alloc);
++    defer dropFakeTextures(&state, alloc);
++    var render_state: terminal.RenderState = .empty;
++    defer render_state.deinit(alloc);
++
++    const storage = &t.screens.active.kitty_images;
++    const key: Id = .{ .kitty = 1 };
++    const w = 256;
++    var texture: Texture = undefined;
++    texture.width = w;
++    texture.height = w;
++
++    // Upload an image, then record two corner edits that the renderer
++    // has not seen, and replace the image (same ID, same size) before
++    // it looks: the old edits must not be applied to the new image.
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = w,
++        .height = w,
++        .format = .rgba,
++        .data = .{ .complete = try alloc.alloc(u8, w * w * 4) },
++    });
++    const pin = try t.screens.active.pages.trackPin(t.screens.active.cursor.page_pin.*);
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin },
++        .columns = 1,
++        .rows = 1,
++    });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    fakeUpload(&state, alloc, key, texture);
++
++    const img = storage.images.getPtr(1).?;
++    storage.markImageRegionChanged(io, img, .{ .x = 0, .y = 0, .width = 16, .height = 16 });
++    storage.markImageRegionChanged(io, img, .{ .x = 240, .y = 240, .width = 16, .height = 16 });
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = w,
++        .height = w,
++        .format = .rgba,
++        .data = .{ .complete = try alloc.alloc(u8, w * w * 4) },
++    });
++    const pin2 = try t.screens.active.pages.trackPin(t.screens.active.cursor.page_pin.*);
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin2 },
++        .columns = 1,
++        .rows = 1,
++    });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, w), state.images.get(key).?.image.replace.pending.width);
++    fakeUpload(&state, alloc, key, texture);
++
++    // A resize (new size, same ID) takes the full path too.
++    try storage.addImage(io, alloc, t.screens.active, .{
++        .id = 1,
++        .width = w / 2,
++        .height = w / 2,
++        .format = .rgba,
++        .data = .{ .complete = try alloc.alloc(u8, (w / 2) * (w / 2) * 4) },
++    });
++    const pin3 = try t.screens.active.pages.trackPin(t.screens.active.cursor.page_pin.*);
++    try storage.addPlacement(io, alloc, t.screens.active, 1, 1, .{
++        .location = .{ .pin = pin3 },
++        .columns = 1,
++        .rows = 1,
++    });
++    const img3 = storage.images.getPtr(1).?;
++    storage.markImageRegionChanged(io, img3, .{ .x = 0, .y = 0, .width = 8, .height = 8 });
++    try render_state.update(alloc, &t);
++    state.kittyUpdate(alloc, &t, &render_state);
++    try testing.expectEqual(@as(u32, w / 2), state.images.get(key).?.image.replace.pending.width);
++}
+diff --git a/src/renderer/metal/Texture.zig b/src/renderer/metal/Texture.zig
+index 51f7bd8..c8c8030 100644
+--- a/src/renderer/metal/Texture.zig
++++ b/src/renderer/metal/Texture.zig
+@@ -18,6 +18,15 @@ pub const Options = struct {
+     pixel_format: mtl.MTLPixelFormat,
+     resource_options: mtl.MTLResourceOptions,
+     usage: mtl.MTLTextureUsage,
++
++    /// Back the texture with a linear (row after row) shared buffer
++    /// instead of letting Metal pick its tiled, possibly compressed
++    /// layout. Use this for textures that the CPU rewrites often:
++    /// `replaceRegion` is then a plain row copy, where on a tiled
++    /// texture it is a swizzle of every pixel (and, by default, a
++    /// compression pass) done on the CPU. Falls back to a regular
++    /// texture if Metal can't make a linear one.
++    linear: bool = false,
+ };
+ 
+ /// The underlying MTLTexture Object.
+@@ -60,11 +69,12 @@ pub fn init(
+     desc.setProperty("usage", opts.usage);
+ 
+     // Initialize
+-    const id = opts.device.msgSend(
+-        ?*anyopaque,
+-        objc.sel("newTextureWithDescriptor:"),
+-        .{desc},
+-    ) orelse return error.MetalFailed;
++    const id = (if (opts.linear) newLinear(opts, desc, width, height) else null) orelse
++        opts.device.msgSend(
++            ?*anyopaque,
++            objc.sel("newTextureWithDescriptor:"),
++            .{desc},
++        ) orelse return error.MetalFailed;
+ 
+     const self: Self = .{
+         .texture = objc.Object.fromId(id),
+@@ -82,6 +92,41 @@ pub fn init(
+     return self;
+ }
+ 
++/// A texture whose pixels live in a linear shared buffer, or null if
++/// Metal can't make one. `desc` has the texture's properties.
++fn newLinear(
++    opts: Options,
++    desc: objc.Object,
++    width: usize,
++    height: usize,
++) ?*anyopaque {
++    // Rows of a linear texture start at multiples of an alignment that
++    // depends on the device and the format.
++    const alignment = opts.device.msgSend(
++        c_ulong,
++        objc.sel("minimumLinearTextureAlignmentForPixelFormat:"),
++        .{@backingInt(opts.pixel_format)},
++    );
++    if (alignment == 0) return null;
++    const row_bytes: c_ulong = @intCast(bppOf(opts.pixel_format) * width);
++    const bytes_per_row = (row_bytes + alignment - 1) / alignment * alignment;
++
++    const buffer_id = opts.device.msgSend(
++        ?*anyopaque,
++        objc.sel("newBufferWithLength:options:"),
++        .{ @as(c_ulong, bytes_per_row * height), opts.resource_options },
++    ) orelse return null;
++    const buffer = objc.Object.fromId(buffer_id);
++    // The texture keeps the buffer alive.
++    defer buffer.release();
++
++    return buffer.msgSend(
++        ?*anyopaque,
++        objc.sel("newTextureWithDescriptor:offset:bytesPerRow:"),
++        .{ desc, @as(c_ulong, 0), bytes_per_row },
++    );
++}
++
+ pub fn deinit(self: Self) void {
+     self.texture.release();
+ }
+diff --git a/src/terminal/kitty/graphics.zig b/src/terminal/kitty/graphics.zig
+index ef45ee8..7513cee 100644
+--- a/src/terminal/kitty/graphics.zig
++++ b/src/terminal/kitty/graphics.zig
+@@ -17,6 +17,7 @@ const exec = @import("graphics_exec.zig");
+ const image = @import("graphics_image.zig");
+ const storage = @import("graphics_storage.zig");
+ pub const animation = @import("graphics_animation.zig");
++pub const damage = @import("graphics_damage.zig");
+ pub const pixel = @import("graphics_pixel.zig");
+ pub const unicode = @import("graphics_unicode.zig");
+ pub const Animation = animation.Animation;
+diff --git a/src/terminal/kitty/graphics_exec.zig b/src/terminal/kitty/graphics_exec.zig
+index 13bdaf1..b92d02a 100644
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -4,7 +4,8 @@ const Allocator = std.mem.Allocator;
+ 
+ const Terminal = @import("../Terminal.zig");
+ const command = @import("graphics_command.zig");
+-const image = @import("graphics_image.zig");
++const damage = @import("graphics_damage.zig");
++const image =@import("graphics_image.zig");
+ const animation = @import("graphics_animation.zig");
+ const pixel = @import("graphics_pixel.zig");
+ const Command = command.Command;
+@@ -756,7 +757,14 @@ fn completeAnimationFrame(
+             // The displayed pixels changed; restart the frame's gap
+             // timer like Kitty's re-upload does.
+             anim.frame_shown_at_ms = null;
+-            storage.markImageContentChanged(io, img);
++            storage.markImageRegionChanged(io, img, .clipped(
++                f.x,
++                f.y,
++                frame_img.width,
++                frame_img.height,
++                img.width,
++                img.height,
++            ));
+         } else {
+             storage.markMutated(io);
+         }
+@@ -958,7 +966,13 @@ fn composeAnimation(
+     // content changed.
+     const current: u32 = if (img.animation) |anim| anim.current_index else 0;
+     if (c.dest_frame - 1 == current) {
+-        storage.markImageContentChanged(io, img);
++        // The rectangle was validated to lie inside the image above.
++        storage.markImageRegionChanged(io, img, .{
++            .x = c.x,
++            .y = c.y,
++            .width = @intCast(width),
++            .height = @intCast(height),
++        });
+     } else {
+         storage.markMutated(io);
+     }
+@@ -3758,3 +3772,150 @@ test "kittygfx animation: control negative gap makes frame gapless" {
+     const anim = storage.imagePtrByIdOrNumber(1, 0).?.animation.?;
+     try testing.expectEqual(@as(u32, 0), anim.frames.items[0].gap_ms);
+ }
++
++/// An all-zero 4x4 RGBA image as a=t payload: 64 bytes in base64.
++const test_image_4x4 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
++
++/// 8 bytes of 0xFF (two white RGBA pixels) in base64.
++const test_two_white_pixels = "//////////8=";
++
++test "kittygfx animation: editing the displayed frame records the damaged rectangle" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try Terminal.init(io, alloc, .{ .rows = 5, .cols = 5 });
++    defer t.deinit(alloc);
++    const storage = &t.screens.active.kitty_images;
++    {
++        const cmd = try command.Parser.parseString(alloc, "a=t,f=32,s=4,v=4,i=1;" ++ test_image_4x4);
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    const img = storage.imagePtrByIdOrNumber(1, 0).?;
++    const gen1 = img.generation;
++
++    // Nothing has been edited, so there is no history to answer with.
++    try testing.expect(img.damage.since(gen1, gen1) == null);
++
++    // Edit two pixels at (1, 2).
++    {
++        const cmd = try command.Parser.parseString(
++            alloc,
++            "a=f,i=1,r=1,x=1,y=2,s=2,v=1,f=32,X=1;" ++ test_two_white_pixels,
++        );
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    const gen2 = img.generation;
++    try testing.expect(gen2 > gen1);
++    try testing.expectEqual(
++        damage.Rect{ .x = 1, .y = 2, .width = 2, .height = 1 },
++        img.damage.since(gen1, gen2).?,
++    );
++    try testing.expect(img.damage.since(gen2, gen2).?.isEmpty());
++
++    // An edit that hangs over the right edge is clipped, exactly as the
++    // pixels are, and a consumer that skipped the first edit gets both.
++    {
++        const cmd = try command.Parser.parseString(
++            alloc,
++            "a=f,i=1,r=1,x=3,y=3,s=2,v=1,f=32,X=1;" ++ test_two_white_pixels,
++        );
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    const gen3 = img.generation;
++    try testing.expectEqual(
++        damage.Rect{ .x = 3, .y = 3, .width = 1, .height = 1 },
++        img.damage.since(gen2, gen3).?,
++    );
++    try testing.expectEqual(
++        damage.Rect{ .x = 1, .y = 2, .width = 3, .height = 2 },
++        img.damage.since(gen1, gen3).?,
++    );
++
++    // Anything that is not a region edit ends the history.
++    storage.markImageContentChanged(io, img);
++    try testing.expect(img.damage.since(gen3, img.generation) == null);
++    try testing.expect(img.damage.since(gen1, img.generation) == null);
++
++    // And the next edit starts a new one that doesn't reach back.
++    const gen4 = img.generation;
++    {
++        const cmd = try command.Parser.parseString(
++            alloc,
++            "a=f,i=1,r=1,x=0,y=0,s=2,v=1,f=32,X=1;" ++ test_two_white_pixels,
++        );
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    try testing.expectEqual(
++        damage.Rect{ .x = 0, .y = 0, .width = 2, .height = 1 },
++        img.damage.since(gen4, img.generation).?,
++    );
++    try testing.expect(img.damage.since(gen3, img.generation) == null);
++}
++
++test "kittygfx animation: an edit of another frame records no damage" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try Terminal.init(io, alloc, .{ .rows = 5, .cols = 5 });
++    defer t.deinit(alloc);
++    const storage = &t.screens.active.kitty_images;
++    {
++        const cmd = try command.Parser.parseString(alloc, "a=t,f=32,s=4,v=4,i=1;" ++ test_image_4x4);
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    // Create frame 2, then edit it while frame 1 stays displayed.
++    {
++        const cmd = try command.Parser.parseString(alloc, "a=f,i=1,s=4,v=4,f=32;" ++ test_image_4x4);
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    const img = storage.imagePtrByIdOrNumber(1, 0).?;
++    const gen = img.generation;
++    {
++        const cmd = try command.Parser.parseString(
++            alloc,
++            "a=f,i=1,r=2,x=1,y=2,s=2,v=1,f=32,X=1;" ++ test_two_white_pixels,
++        );
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    try testing.expectEqual(gen, img.generation);
++    try testing.expect(img.damage.since(gen, gen) == null);
++}
++
++test "kittygfx animation: composing onto the displayed frame records the damaged rectangle" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try Terminal.init(io, alloc, .{ .rows = 5, .cols = 5 });
++    defer t.deinit(alloc);
++    const storage = &t.screens.active.kitty_images;
++    {
++        const cmd = try command.Parser.parseString(alloc, "a=t,f=32,s=4,v=4,i=1;" ++ test_image_4x4);
++        defer cmd.deinit(alloc);
++        try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    }
++    const img = storage.imagePtrByIdOrNumber(1, 0).?;
++    const gen1 = img.generation;
++
++    // Copy a 2x2 block from the top left onto (2, 1) of the same frame.
++    const cmd = try command.Parser.parseString(
++        alloc,
++        "a=c,i=1,r=1,c=1,w=2,h=2,x=2,y=1",
++    );
++    defer cmd.deinit(alloc);
++    try testing.expect(execute(io, alloc, &t, &cmd).?.ok());
++    try testing.expect(img.generation > gen1);
++    try testing.expectEqual(
++        damage.Rect{ .x = 2, .y = 1, .width = 2, .height = 2 },
++        img.damage.since(gen1, img.generation).?,
++    );
++}
+diff --git a/src/terminal/kitty/graphics_image.zig b/src/terminal/kitty/graphics_image.zig
+index d0e3252..01e3750 100644
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -9,6 +9,7 @@ const posix = std.posix;
+ const fastmem = @import("../../fastmem.zig");
+ const animation = @import("graphics_animation.zig");
+ const command = @import("graphics_command.zig");
++const damage = @import("graphics_damage.zig");
+ const kitty_windows = @import("windows.zig");
+ const PageList = @import("../PageList.zig");
+ const sys = @import("../sys.zig");
+@@ -277,7 +278,8 @@ pub const LoadingImage = struct {
+         defer std.posix.munmap(map);
+ 
+         assert(self.data.items.len == 0);
+-        try self.data.appendSlice(alloc, map[range.start..range.end]);
++        try self.data.ensureTotalCapacityPrecise(alloc, range.end - range.start);
++        self.data.appendSliceAssumeCapacity(map[range.start..range.end]);
+     }
+ 
+     const SharedMemoryRange = struct {
+@@ -784,6 +786,17 @@ pub const Image = struct {
+     /// ```
+     transmission: u64 = 0,
+ 
++    /// Which pixels of the displayed frame changed in the most recent
++    /// region edits (animation frame edits and compositions). A consumer
++    /// that keeps a copy of the pixels, as of some earlier `generation`
++    /// of this same `transmission`, can use it to refresh only the part
++    /// that changed. See `Damage.since`.
++    ///
++    /// Anything else that changes the pixels stamps a new `generation`
++    /// without recording damage, which makes `since` answer "unknown".
++    /// Update this only through `ImageStorage.markImageRegionChanged`.
++    damage: damage.Damage = .{},
++
+     /// Animation state, non-null once any animation command (a=f,
+     /// a=a) has attached animation state to this image. Owned by the
+     /// image; replaced/retransmitted images drop it, which implements
+diff --git a/src/terminal/kitty/graphics_storage.zig b/src/terminal/kitty/graphics_storage.zig
+index a2db227..0a13175 100644
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -9,6 +9,7 @@ const size = @import("../size.zig");
+ const animation = @import("graphics_animation.zig");
+ const pixel = @import("graphics_pixel.zig");
+ const command = @import("graphics_command.zig");
++const damage = @import("graphics_damage.zig");
+ const PageList = @import("../PageList.zig");
+ const Screen = @import("../Screen.zig");
+ const LoadingImage = @import("graphics_image.zig").LoadingImage;
+@@ -472,6 +473,7 @@ pub const ImageStorage = struct {
+         self.markMutated(io);
+         gop.value_ptr.generation = self.generation;
+         gop.value_ptr.transmission = self.generation;
++        gop.value_ptr.damage.clear();
+     }
+ 
+     /// Add an image whose pixels have not arrived yet. `img.data` must be
+@@ -1152,6 +1154,27 @@ pub const ImageStorage = struct {
+     ) void {
+         self.markMutated(io);
+         img.generation = self.generation;
++        img.damage.clear();
++    }
++
++    /// Like `markImageContentChanged`, but for an edit that changed only
++    /// the pixels inside `rect` of the displayed frame, such as a frame
++    /// edit that is composed in place. The rectangle is in image pixels
++    /// and must be what the edit really wrote.
++    ///
++    /// The image still gets a fresh generation. The rectangle is
++    /// remembered in `Image.damage` so that a consumer that is only a few
++    /// generations behind can refresh just that part.
++    pub fn markImageRegionChanged(
++        self: *ImageStorage,
++        io: std.Io,
++        img: *Image,
++        rect: damage.Rect,
++    ) void {
++        const previous = img.generation;
++        self.markMutated(io);
++        img.generation = self.generation;
++        img.damage.record(previous, img.generation, rect);
+     }
+ 
+     /// Convert a stored image's base data to RGBA in place, adjusting
+diff --git a/src/terminal/kitty/graphics_damage.zig b/src/terminal/kitty/graphics_damage.zig
+new file mode 100644
+index 0000000..12c0b2b
+--- /dev/null
++++ b/src/terminal/kitty/graphics_damage.zig
+@@ -0,0 +1,587 @@
++//! Damage tracking for Kitty graphics images.
++//!
++//! An animation frame edit (`a=f`) or composition (`a=c`) that changes
++//! the displayed frame touches only a rectangle of the image. Consumers
++//! that keep a copy of the pixels, such as the renderer's GPU texture,
++//! would like to refresh just that rectangle. `Damage` records, per
++//! image, which rectangle each recent change touched, so that a consumer
++//! that last saw the image at some generation can ask for the union of
++//! everything that changed since.
++//!
++//! Edits that are far apart are kept apart: the answer is a short list of
++//! rectangles, merged only where one bigger upload is cheaper than two
++//! (see `coalesce`).
++//!
++//! The record is advisory. Whenever the history can't answer, because
++//! the consumer is too far behind or something other than a region edit
++//! changed the image, the answer is "unknown" and the consumer must copy
++//! the whole image.
++
++const std = @import("std");
++const assert = @import("../../quirks.zig").inlineAssert;
++
++/// A rectangle of pixels in an image. The origin is the top left.
++pub const Rect = struct {
++    x: u32,
++    y: u32,
++    width: u32,
++    height: u32,
++
++    pub const empty: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
++
++    pub fn isEmpty(self: Rect) bool {
++        return self.width == 0 or self.height == 0;
++    }
++
++    /// The part of a `width` x `height` rectangle placed at (x, y) that
++    /// lies inside a `bound_width` x `bound_height` image. This is the
++    /// rectangle that clipping composition (`pixel.composeRect`) writes.
++    pub fn clipped(
++        x: u32,
++        y: u32,
++        width: u32,
++        height: u32,
++        bound_width: u32,
++        bound_height: u32,
++    ) Rect {
++        if (x >= bound_width or y >= bound_height) return .empty;
++        return .{
++            .x = x,
++            .y = y,
++            .width = @min(width, bound_width - x),
++            .height = @min(height, bound_height - y),
++        };
++    }
++
++    /// The smallest rectangle containing both. An empty rectangle
++    /// contributes nothing.
++    pub fn combine(a: Rect, b: Rect) Rect {
++        if (a.isEmpty()) return b;
++        if (b.isEmpty()) return a;
++        const x0 = @min(a.x, b.x);
++        const y0 = @min(a.y, b.y);
++        // Computed in u64: the right edge of a clipped rectangle fits
++        // in u32, but this is also used on arbitrary values in tests.
++        const x1 = @max(@as(u64, a.x) + a.width, @as(u64, b.x) + b.width);
++        const y1 = @max(@as(u64, a.y) + a.height, @as(u64, b.y) + b.height);
++        return .{
++            .x = x0,
++            .y = y0,
++            .width = @intCast(x1 - x0),
++            .height = @intCast(y1 - y0),
++        };
++    }
++
++    /// Number of pixels.
++    pub fn area(self: Rect) u64 {
++        return @as(u64, self.width) * self.height;
++    }
++
++    /// True if the rectangle lies entirely inside a `width` x `height`
++    /// image.
++    pub fn within(self: Rect, width: u32, height: u32) bool {
++        return @as(u64, self.x) + self.width <= width and
++            @as(u64, self.y) + self.height <= height;
++    }
++};
++
++/// The cost, in pixels, of one upload call on top of the pixels it
++/// copies: the call into the graphics API, the row loop setup and, in the
++/// renderer, the separate copy out of the terminal. This is an estimate
++/// (the size of a copy of 64 KiB of RGBA, a few microseconds), not a
++/// measured constant: the rule only needs it to be the right order of
++/// magnitude, since a wrong value costs a little extra copying and never
++/// correctness. Uploading two
++/// rectangles separately costs this twice, so two rectangles whose
++/// bounding box adds fewer extra pixels than this are better uploaded as
++/// one.
++pub const upload_overhead: u64 = 16 * 1024;
++
++/// A short list of disjoint-ish rectangles. Never longer than
++/// `Damage.capacity`, which is the most entries a history can hold, so
++/// the list never needs to drop or truncate anything.
++pub const RectList = struct {
++    pub const capacity = Damage.capacity;
++
++    len: u8 = 0,
++    items: [capacity]Rect = @splat(.empty),
++
++    pub fn slice(self: *const RectList) []const Rect {
++        return self.items[0..self.len];
++    }
++
++    /// Appends a rectangle. Empty rectangles are ignored.
++    pub fn append(self: *RectList, r: Rect) void {
++        if (r.isEmpty()) return;
++        self.items[self.len] = r;
++        self.len += 1;
++    }
++
++    /// The smallest rectangle containing all of them.
++    pub fn bounds(self: *const RectList) Rect {
++        var result: Rect = .empty;
++        for (self.slice()) |r| result = result.combine(r);
++        return result;
++    }
++
++    /// Total pixels of all rectangles (overlaps counted twice).
++    pub fn totalArea(self: *const RectList) u64 {
++        var n: u64 = 0;
++        for (self.slice()) |r| n += r.area();
++        return n;
++    }
++
++    /// Whether uploading these rectangles separately costs no more than
++    /// uploading a whole `width` x `height` image in one call, by the same
++    /// cost model as `coalesce`. When it doesn't, the caller should copy
++    /// the whole image instead. (After `coalesce` this is rare: it needs
++    /// several rectangles that each cover a large part of the image but
++    /// were not worth merging.)
++    pub fn cheaperThanWhole(self: *const RectList, width: u32, height: u32) bool {
++        const whole = @as(u64, width) * height;
++        return self.totalArea() + @as(u64, self.len) * upload_overhead <=
++            whole + upload_overhead;
++    }
++
++    /// Merge rectangles until no merge pays off.
++    ///
++    /// Uploading a rectangle costs `overhead + area`. The pair whose
++    /// replacement by its bounding box saves the most, that is
++    /// `cost(a) + cost(b) - cost(bounding box)`, is merged first, and
++    /// this repeats until no pair saves anything. Rectangles that overlap
++    /// or touch, or that are close together, merge; two small ones in
++    /// opposite corners of a big image stay apart. The result covers
++    /// every input pixel, so it can only be larger than the truth, never
++    /// wrong.
++    pub fn coalesce(self: *RectList, overhead: u64) void {
++        while (self.len > 1) {
++            var best: i128 = 0;
++            var bi: usize = 0;
++            var bj: usize = 0;
++            for (0..self.len) |i| {
++                for (i + 1..self.len) |j| {
++                    const a = self.items[i];
++                    const b = self.items[j];
++                    const merged = a.combine(b);
++                    const saving: i128 = @as(i128, a.area()) + b.area() + overhead -
++                        merged.area();
++                    if (saving > best) {
++                        best = saving;
++                        bi = i;
++                        bj = j;
++                    }
++                }
++            }
++            if (best <= 0) return;
++
++            self.items[bi] = self.items[bi].combine(self.items[bj]);
++            self.items[bj] = self.items[self.len - 1];
++            self.len -= 1;
++        }
++    }
++};
++
++/// The recent history of region edits to one image.
++///
++/// Generations are the stamps of `Image.generation`: unique, and
++/// increasing over time. The history is a chain. Each entry says that
++/// the image at its generation differs from the image at the previous
++/// entry's generation (or at `base`, for the first entry) only inside
++/// its rectangle.
++///
++/// The chain holds at most `capacity` entries (enough for two frames of
++/// eight patches each). When a new entry doesn't
++/// fit, the two oldest are merged into one that covers both, which only
++/// ever makes an answer larger, never wrong. Memory use is fixed.
++pub const Damage = struct {
++    pub const capacity = 16;
++
++    const Entry = struct {
++        /// The image generation this edit produced.
++        generation: u64,
++        /// Where the pixels at `generation` can differ from those at
++        /// the previous generation in the chain.
++        rect: Rect,
++    };
++
++    /// The generation the image had just before the first entry. Only
++    /// meaningful while `len` is nonzero.
++    base: u64 = 0,
++    len: u8 = 0,
++    entries: [capacity]Entry = @splat(.{ .generation = 0, .rect = .empty }),
++
++    /// Forget everything. Afterwards every consumer must copy the whole
++    /// image.
++    pub fn clear(self: *Damage) void {
++        self.len = 0;
++    }
++
++    /// Record that an edit changed `rect` and moved the image from
++    /// generation `previous` to `generation`.
++    ///
++    /// If `previous` isn't where the chain ends, something changed the
++    /// image without being recorded (a change that is not a region edit),
++    /// so the chain no longer describes the image and starts over.
++    pub fn record(
++        self: *Damage,
++        previous: u64,
++        generation: u64,
++        rect: Rect,
++    ) void {
++        assert(generation > previous);
++
++        if (self.len > 0 and self.entries[self.len - 1].generation != previous) {
++            self.len = 0;
++        }
++        if (self.len == 0) self.base = previous;
++
++        if (self.len == capacity) {
++            // Merge the two oldest. The merged entry keeps the newer
++            // generation, so a consumer between the two still gets the
++            // older edit's rectangle (more than it needs).
++            self.entries[1].rect = self.entries[0].rect.combine(self.entries[1].rect);
++            std.mem.copyForwards(
++                Entry,
++                self.entries[0 .. capacity - 1],
++                self.entries[1..capacity],
++            );
++            self.len -= 1;
++        }
++
++        self.entries[self.len] = .{ .generation = generation, .rect = rect };
++        self.len += 1;
++    }
++
++    /// The rectangle a consumer that holds the pixels the image had at
++    /// generation `held` must refresh to match the image at generation
++    /// `current` (the image's current generation). The rectangle is
++    /// empty if nothing needs to change.
++    ///
++    /// Returns null if the history can't say, in which case the whole
++    /// image must be copied. That is the case when `current` is not the
++    /// end of the chain (the latest change was not a region edit) or
++    /// `held` is older than the chain.
++    ///
++    /// The caller must make sure `held` is a generation of this very
++    /// image (compare `Image.transmission`), not of an earlier image that
++    /// had the same ID. Generations are unique so a stale value can only
++    /// be older than the chain, but not if it came from a different image
++    /// that happens to be older than this image's edits.
++    pub fn since(self: *const Damage, held: u64, current: u64) ?Rect {
++        const list = self.sinceRects(held, current) orelse return null;
++        return list.bounds();
++    }
++
++    /// Like `since`, but the answer is a list of rectangles, merged by
++    /// `RectList.coalesce` so that a few small edits far apart are not
++    /// widened into one big rectangle. The list is empty if nothing needs
++    /// to change; null has the same meaning as in `since`.
++    pub fn sinceRects(self: *const Damage, held: u64, current: u64) ?RectList {
++        if (self.len == 0) return null;
++        if (self.entries[self.len - 1].generation != current) return null;
++        if (held < self.base or held > current) return null;
++
++        var result: RectList = .{};
++        for (self.entries[0..self.len]) |e| {
++            if (e.generation > held) result.append(e.rect);
++        }
++        result.coalesce(upload_overhead);
++        return result;
++    }
++};
++
++test "Rect.clipped matches composition clipping" {
++    const testing = std.testing;
++    try testing.expectEqual(Rect{ .x = 10, .y = 20, .width = 30, .height = 40 }, Rect.clipped(10, 20, 30, 40, 100, 100));
++    try testing.expectEqual(Rect{ .x = 90, .y = 95, .width = 10, .height = 5 }, Rect.clipped(90, 95, 30, 40, 100, 100));
++    try testing.expect(Rect.clipped(100, 0, 5, 5, 100, 100).isEmpty());
++    try testing.expect(Rect.clipped(0, 100, 5, 5, 100, 100).isEmpty());
++    try testing.expect(Rect.clipped(0, 0, 0, 5, 100, 100).isEmpty());
++}
++
++test "Rect.combine" {
++    const testing = std.testing;
++    const a: Rect = .{ .x = 10, .y = 10, .width = 5, .height = 5 };
++    const b: Rect = .{ .x = 20, .y = 0, .width = 5, .height = 5 };
++    try testing.expectEqual(Rect{ .x = 10, .y = 0, .width = 15, .height = 15 }, a.combine(b));
++    try testing.expectEqual(a, a.combine(.empty));
++    try testing.expectEqual(b, Rect.empty.combine(b));
++    try testing.expect(Rect.empty.combine(.empty).isEmpty());
++}
++
++test "Damage: nothing recorded means unknown" {
++    const d: Damage = .{};
++    try std.testing.expect(d.since(1, 2) == null);
++}
++
++test "Damage: a single edit" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    const r: Rect = .{ .x = 5, .y = 6, .width = 7, .height = 8 };
++    d.record(10, 11, r);
++    try testing.expectEqual(r, d.since(10, 11).?);
++    // Already current: nothing to refresh.
++    try testing.expect(d.since(11, 11).?.isEmpty());
++    // Older than the chain, newer than the image, or not at the end.
++    try testing.expect(d.since(9, 11) == null);
++    try testing.expect(d.since(12, 11) == null);
++    try testing.expect(d.since(10, 12) == null);
++}
++
++test "Damage: a consumer that skipped edits gets their union" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    d.record(10, 11, .{ .x = 0, .y = 0, .width = 10, .height = 10 });
++    d.record(11, 12, .{ .x = 50, .y = 0, .width = 10, .height = 10 });
++    d.record(12, 13, .{ .x = 0, .y = 50, .width = 10, .height = 10 });
++
++    // Caught up to 12: only the last edit.
++    try testing.expectEqual(
++        Rect{ .x = 0, .y = 50, .width = 10, .height = 10 },
++        d.since(12, 13).?,
++    );
++    // Caught up to 11: the last two.
++    try testing.expectEqual(
++        Rect{ .x = 0, .y = 0, .width = 60, .height = 60 },
++        d.since(11, 13).?,
++    );
++    // Behind everything, but still within the chain.
++    try testing.expectEqual(
++        Rect{ .x = 0, .y = 0, .width = 60, .height = 60 },
++        d.since(10, 13).?,
++    );
++}
++
++test "Damage: generations are shared with other images, so they have gaps" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    d.record(10, 15, .{ .x = 0, .y = 0, .width = 10, .height = 10 });
++    d.record(15, 20, .{ .x = 50, .y = 0, .width = 10, .height = 10 });
++
++    // A consumer that saw 17 (some other image's stamp can't be held, but
++    // an edit of ours between the two entries can have been merged away)
++    // behaves like one that saw the entry before it.
++    try testing.expectEqual(
++        Rect{ .x = 50, .y = 0, .width = 10, .height = 10 },
++        d.since(17, 20).?,
++    );
++    try testing.expectEqual(
++        Rect{ .x = 0, .y = 0, .width = 60, .height = 10 },
++        d.since(12, 20).?,
++    );
++}
++
++test "Damage: an unrecorded change breaks the chain" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    d.record(10, 11, .{ .x = 0, .y = 0, .width = 10, .height = 10 });
++
++    // The image moved on to 20 without a record (a frame switch, say).
++    try testing.expect(d.since(11, 20) == null);
++
++    // The next edit starts a new chain from 20; consumers older than
++    // that can't be answered.
++    d.record(20, 21, .{ .x = 1, .y = 1, .width = 2, .height = 2 });
++    try testing.expectEqual(Rect{ .x = 1, .y = 1, .width = 2, .height = 2 }, d.since(20, 21).?);
++    try testing.expect(d.since(11, 21) == null);
++    try testing.expect(d.since(10, 21) == null);
++}
++
++test "Damage: clear forgets everything" {
++    var d: Damage = .{};
++    d.record(1, 2, .{ .x = 0, .y = 0, .width = 1, .height = 1 });
++    d.clear();
++    try std.testing.expect(d.since(1, 2) == null);
++}
++
++test "Damage: overflow merges the oldest entries and stays conservative" {
++    const testing = std.testing;
++    var d: Damage = .{};
++
++    // One more edit than fits, each a 1x1 pixel on the diagonal.
++    const n = Damage.capacity + 3;
++    var gen: u64 = 100;
++    for (0..n) |i| {
++        d.record(gen, gen + 1, .{
++            .x = @intCast(i * 10),
++            .y = @intCast(i * 10),
++            .width = 1,
++            .height = 1,
++        });
++        gen += 1;
++    }
++    try testing.expectEqual(@as(u8, Damage.capacity), d.len);
++
++    // A consumer that is current on the last edit needs only that pixel.
++    const last: u32 = @intCast((n - 1) * 10);
++    try testing.expectEqual(
++        Rect{ .x = last, .y = last, .width = 1, .height = 1 },
++        d.since(gen - 1, gen).?,
++    );
++
++    // A consumer that is a few edits behind needs at least those edits.
++    // (Merging can only add more.)
++    const behind = d.since(gen - 3, gen).?;
++    for (n - 3..n) |i| {
++        const px: Rect = .{ .x = @intCast(i * 10), .y = @intCast(i * 10), .width = 1, .height = 1 };
++        try testing.expect(behind.x <= px.x and behind.y <= px.y);
++        try testing.expect(behind.x + behind.width >= px.x + px.width);
++        try testing.expect(behind.y + behind.height >= px.y + px.height);
++    }
++
++    // A consumer from the very beginning is still answered, with the
++    // union of everything. It never gets less than the truth.
++    const all = d.since(100, gen).?;
++    try testing.expectEqual(@as(u32, 0), all.x);
++    try testing.expect(all.width >= last + 1);
++}
++
++test "RectList.coalesce keeps small distant rectangles apart" {
++    const testing = std.testing;
++    var l: RectList = .{};
++    // Two 64x64 patches in opposite corners of a 1000x1000 image.
++    l.append(.{ .x = 0, .y = 0, .width = 64, .height = 64 });
++    l.append(.{ .x = 936, .y = 936, .width = 64, .height = 64 });
++    l.coalesce(upload_overhead);
++    try testing.expectEqual(@as(u8, 2), l.len);
++    try testing.expectEqual(@as(u64, 2 * 64 * 64), l.totalArea());
++    try testing.expect(l.bounds().area() > 100 * l.totalArea());
++}
++
++test "RectList.coalesce merges neighbours and overlaps" {
++    const testing = std.testing;
++    var l: RectList = .{};
++    // Adjacent (the union is exactly the sum), overlapping, and nested.
++    l.append(.{ .x = 0, .y = 0, .width = 100, .height = 100 });
++    l.append(.{ .x = 100, .y = 0, .width = 100, .height = 100 });
++    l.append(.{ .x = 150, .y = 50, .width = 100, .height = 100 });
++    l.append(.{ .x = 10, .y = 10, .width = 5, .height = 5 });
++    l.coalesce(upload_overhead);
++    try testing.expectEqual(@as(u8, 1), l.len);
++    try testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 250, .height = 150 }, l.items[0]);
++}
++
++test "RectList.coalesce merges when the gap is cheaper than a second upload" {
++    const testing = std.testing;
++    // Two 10x10 rects 20 px apart: extra area (~ 10*30 - ...) is far less
++    // than the per-upload overhead, so one upload wins.
++    var near: RectList = .{};
++    near.append(.{ .x = 0, .y = 0, .width = 10, .height = 10 });
++    near.append(.{ .x = 30, .y = 0, .width = 10, .height = 10 });
++    near.coalesce(upload_overhead);
++    try testing.expectEqual(@as(u8, 1), near.len);
++
++    // With no overhead, only merges that add nothing (or shrink) pay off.
++    var free: RectList = .{};
++    free.append(.{ .x = 0, .y = 0, .width = 10, .height = 10 });
++    free.append(.{ .x = 30, .y = 0, .width = 10, .height = 10 });
++    free.coalesce(0);
++    try testing.expectEqual(@as(u8, 2), free.len);
++}
++
++test "RectList.coalesce always covers every input pixel" {
++    const testing = std.testing;
++    var prng = std.Random.DefaultPrng.init(42);
++    const rand = prng.random();
++    for (0..200) |_| {
++        var l: RectList = .{};
++        var orig: RectList = .{};
++        const n = rand.intRangeAtMost(usize, 1, RectList.capacity);
++        for (0..n) |_| {
++            const r: Rect = .{
++                .x = rand.intRangeAtMost(u32, 0, 900),
++                .y = rand.intRangeAtMost(u32, 0, 900),
++                .width = rand.intRangeAtMost(u32, 1, 100),
++                .height = rand.intRangeAtMost(u32, 1, 100),
++            };
++            l.append(r);
++            orig.append(r);
++        }
++        l.coalesce(rand.intRangeAtMost(u64, 0, upload_overhead * 4));
++        try testing.expect(l.len >= 1 and l.len <= orig.len);
++        for (orig.slice()) |o| {
++            var covered = false;
++            for (l.slice()) |c| {
++                if (c.combine(o).area() == c.area()) covered = true;
++            }
++            try testing.expect(covered);
++        }
++    }
++}
++
++test "Damage.sinceRects: scattered edits stay separate for a consumer" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    d.record(10, 11, .{ .x = 0, .y = 0, .width = 32, .height = 32 });
++    d.record(11, 12, .{ .x = 960, .y = 960, .width = 32, .height = 32 });
++    d.record(12, 13, .{ .x = 0, .y = 0, .width = 32, .height = 32 });
++
++    // From the start: the two corners (the first and third edit merge).
++    const all = d.sinceRects(10, 13).?;
++    try testing.expectEqual(@as(u8, 2), all.len);
++    try testing.expectEqual(@as(u64, 2 * 32 * 32), all.totalArea());
++    // The bounding rectangle answer is still the union.
++    try testing.expectEqual(
++        Rect{ .x = 0, .y = 0, .width = 992, .height = 992 },
++        d.since(10, 13).?,
++    );
++
++    // Only the last edit for a consumer that is nearly current.
++    const last = d.sinceRects(12, 13).?;
++    try testing.expectEqual(@as(u8, 1), last.len);
++    // Nothing to do when current; unknown in the cases `since` has.
++    try testing.expectEqual(@as(u8, 0), d.sinceRects(13, 13).?.len);
++    try testing.expect(d.sinceRects(9, 13) == null);
++    try testing.expect(d.sinceRects(10, 14) == null);
++
++    // A broken chain or a clear forgets all rectangles.
++    d.clear();
++    try testing.expect(d.sinceRects(10, 13) == null);
++}
++
++test "Damage.sinceRects: eight patches in one frame fit without merging" {
++    const testing = std.testing;
++    var d: Damage = .{};
++    var gen: u64 = 100;
++    for (0..8) |i| {
++        d.record(gen, gen + 1, .{
++            .x = @intCast((i % 4) * 1500),
++            .y = @intCast((i / 4) * 1500),
++            .width = 16,
++            .height = 16,
++        });
++        gen += 1;
++    }
++    // A second frame's worth: the chain keeps both.
++    for (0..8) |i| {
++        d.record(gen, gen + 1, .{
++            .x = @intCast((i % 4) * 1500 + 100),
++            .y = @intCast((i / 4) * 1500 + 100),
++            .width = 16,
++            .height = 16,
++        });
++        gen += 1;
++    }
++    try testing.expectEqual(@as(u8, 16), d.len);
++    // The consumer is current as of the first frame: exactly the eight
++    // second-frame rectangles, none merged.
++    const second = d.sinceRects(108, gen).?;
++    try testing.expectEqual(@as(u8, 8), second.len);
++    try testing.expectEqual(@as(u64, 8 * 16 * 16), second.totalArea());
++}
++
++test "RectList.cheaperThanWhole" {
++    const testing = std.testing;
++    var l: RectList = .{};
++    l.append(.{ .x = 0, .y = 0, .width = 16, .height = 16 });
++    l.append(.{ .x = 984, .y = 984, .width = 16, .height = 16 });
++    try testing.expect(l.cheaperThanWhole(1000, 1000));
++
++    // Three strips that each cover a third of the image: three calls
++    // cost two overheads more than one call for the whole.
++    var big: RectList = .{};
++    big.append(.{ .x = 0, .y = 0, .width = 1000, .height = 330 });
++    big.append(.{ .x = 0, .y = 330, .width = 1000, .height = 330 });
++    big.append(.{ .x = 0, .y = 660, .width = 1000, .height = 340 });
++    try testing.expect(!big.cheaperThanWhole(1000, 1000));
++}
