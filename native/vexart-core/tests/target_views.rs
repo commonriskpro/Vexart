@@ -506,3 +506,45 @@ fn what_a_view_cannot_do_is_refused() {
     context.destroy_target(kid).expect("destroy");
 }
 
+/// A draw into the parent between draws into a view of it, all in one pass: the view draws after it
+/// come out as in a pass of views alone (the exact variant needs its frame again after the parent's
+/// interpolated pipeline changed the layout). Metal keeps immediates across layout changes, so this
+/// cannot fail there; the state it guards is checked by `test_frame_immediates_are_invalidated_by_a_draw_outside_a_view`.
+#[test]
+fn a_view_drawn_after_its_parent_in_one_pass_is_drawn_like_one_drawn_alone() {
+    let Some(mut context) = gpu() else { return };
+    let image = picture(&mut context);
+    let content = Content { w: 40, h: 40, seed: 3, overflow: false };
+
+    let alone = in_view(&mut context, content, image);
+
+    let before = context.gpu_stats();
+    let atlas = atlas(&mut context, 100, 40);
+    let first = context.create_target_view(atlas, 0, 0, 40, 40).expect("view");
+    let second = context.create_target_view(atlas, 50, 0, 40, 40).expect("view");
+    let mut parent = CommandBuffer::new();
+    parent
+        .push_shape_rect(&ShapeRect {
+            rect: Rect::from_pixels(92.0, 4.0, 6.0, 6.0, 100.0, 40.0),
+            size: Size { w: 6.0, h: 6.0 },
+            radii: Radii::Uniform(0.0),
+            fill: Color::rgba(0, 0, 255, 255),
+            stroke: Color::TRANSPARENT,
+            stroke_width: 0.0,
+            emulated_clip: false,
+        })
+        .expect("shape");
+    content.draw(&mut context, first, image);
+    context.submit(atlas, &parent).expect("parent draw");
+    content.draw(&mut context, second, image);
+    context.end_layer(atlas).expect("end");
+    let spent = context.gpu_stats().since(before);
+    assert_eq!(spent.render_passes, 1, "one pass for parent and views: {spent:?}");
+    let pixels = readback(&mut context, atlas, 100, 40);
+    assert_eq!(crop(&pixels, 100, 0, 0, 40, 40), alone, "the view before the parent draw");
+    assert_eq!(crop(&pixels, 100, 50, 0, 40, 40), alone, "the view after the parent draw");
+    assert_eq!(crop(&pixels, 100, 92, 4, 6, 6), vec![0, 0, 255, 255].repeat(36), "the parent draw landed");
+    context.destroy_target(first).expect("destroy view");
+    context.destroy_target(second).expect("destroy view");
+    context.destroy_target(atlas).expect("destroy atlas");
+}

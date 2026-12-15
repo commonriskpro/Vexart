@@ -43,8 +43,9 @@ struct OpenPass {
     /// The viewport the pass is in: `[x, y, width, height]` in the target's texels. Draws into a
     /// view of the target move it to the view's rectangle; the rest keep it on the whole texture.
     viewport: [u32; 4],
-    /// The window the immediate data (the frame the exact shader variant reads) was last set to,
-    /// if it was: only draws into a view set it.
+    /// The window the immediate data (the frame the exact shader variant reads) is set to for the
+    /// pipeline layout the next draw binds, if it is: only draws into a view set it, and a draw
+    /// outside a view (an interpolated pipeline, a layout without immediates) invalidates it.
     framed: Option<[u32; 4]>,
     pass: wgpu::RenderPass<'static>,
 }
@@ -87,6 +88,12 @@ impl FrameRecorder {
     #[cfg(test)]
     pub(crate) fn open_target(&self) -> Option<u64> {
         self.open.as_ref().map(|open| open.target)
+    }
+
+    /// The window the open pass's immediate data is set to for the layout the next draw binds.
+    #[cfg(test)]
+    pub(crate) fn framed(&self) -> Option<[u32; 4]> {
+        self.open.as_ref().and_then(|open| open.framed)
     }
 
     /// Close the render pass of the draws in progress, if any.
@@ -175,7 +182,12 @@ impl FrameRecorder {
             open.pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
             open.viewport = window;
         }
-        if frame.is_view && open.framed != Some(window) {
+        if !frame.is_view {
+            // A draw outside a view binds an interpolated pipeline, whose layout carries no
+            // immediate data: whatever was set for an earlier exact pipeline is gone after the
+            // layout change, so the next view draw has to set its frame again.
+            open.framed = None;
+        } else if open.framed != Some(window) {
             super::pipelines::set_frame(&mut open.pass, window);
             open.framed = Some(window);
         }

@@ -372,3 +372,58 @@ fn test_staging_double_buffering_and_raii_unmap() {
     assert!(!rec.staging_mapped[0]);
     assert!(!rec.staging_mapped[1]);
 }
+
+/// The immediate data of the exact variant do not survive a draw that binds a layout without them:
+/// a view draw after a draw outside a view in the same pass has to set its frame again.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn test_frame_immediates_are_invalidated_by_a_draw_outside_a_view() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::empty(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: Default::default(),
+        display: Default::default(),
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::default(),
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .expect("no adapter");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("test"),
+        required_features: wgpu::Features::IMMEDIATES,
+        required_limits: wgpu::Limits { max_immediate_size: 16, ..wgpu::Limits::downlevel_defaults() },
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+        experimental_features: Default::default(),
+        default_queue: Default::default(),
+    }))
+    .expect("device");
+
+    let mut recorder = FrameRecorder::default();
+    let mut reg = TargetRegistry::new();
+    let mut handle = 0u64;
+    let rec = reg.create(&device, 64, 64, &mut handle).expect("create target");
+    reg.insert(handle, rec);
+    assert!(reg.begin_layer(handle, LoadMode::Clear(Color::TRANSPARENT)).is_ok());
+    let target_rec = reg.get_mut(handle).unwrap();
+    let layer = target_rec.active_layer.as_mut().unwrap();
+
+    let whole = Frame::whole(handle, (64, 64));
+    let view = Frame { owner: handle, origin: [8, 8], size: (16, 16), scissor: None, is_view: true };
+
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &view, || layer.take_first_load_op());
+    assert_eq!(recorder.framed(), Some(view.window()), "a view draw sets its frame");
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &view, || unreachable!("the pass is open"));
+    assert_eq!(recorder.framed(), Some(view.window()), "the same window is not set again");
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &whole, || unreachable!("the pass is open"));
+    assert_eq!(recorder.framed(), None, "a draw outside a view binds a layout without immediates");
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &view, || unreachable!("the pass is open"));
+    assert_eq!(recorder.framed(), Some(view.window()), "the view draw after it sets its frame again");
+
+    assert!(reg.end_layer(&mut recorder, &device, handle).is_ok());
+    queue.submit(recorder.finish());
+}
