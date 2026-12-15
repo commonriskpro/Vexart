@@ -333,6 +333,90 @@ where the overlap invariant above says so. Measured with the `surface-blur-12` s
 one-by-one and the old per-surface path pixel for pixel (at most 2 levels apart); `tests/surface_filter.rs` of
 the engine does the same through the public API.
 
+**Target views** (`Context::create_target_view`, `composite/target.rs`: `ViewRecord`, `Frame`). A view is a handle that
+aliases a rectangle of a parent target's texture, so the surfaces of a filter batch can be drawn into cells of one
+atlas target in the one render pass of its layer instead of one target and one pass each. A view owns no texture and has no
+layer: the parent's layer is the one that is open, and `recorder.shared_pass` is keyed by the parent, with the pass's
+viewport moved to the view's rectangle (only when it changes). Draws into a view lay out for the view's size (the
+frontend's clip-space coordinates and `render_text_batch`'s glyph quads use it as the target size), the scissor is the view's own
+(`set_scissor` on a view is in its coordinates; the parent's scissor does not apply) offset by its origin, and the viewport cuts
+everything else at the cell, so content that overflows its box cannot land in a neighbour (`tests/target_views.rs`, a 3 x 3 block
+of touching cells in several draw orders, with shadow, glow, text and a picture overflowing). Cells need no gutter: the draws never
+leave the cell and every filter pass reads only its own region (the clamp above), `filter_surfaces` takes a view as a source
+(`source_region`: the parent's texture, the view's rectangle).
+
+Accepted by a view: `submit`/`dispatch`, `render_text`/`render_text_batch`, `render_image_transform_layer`, `set_scissor`/`reset_scissor`,
+`filter_surfaces`, `destroy_target`, and only while the parent's layer is open (a view is drawn into it). Everything else (layers, readback,
+copies, composites to or from it, backdrops, `draw_filtered_surface`, being the parent of a view, being presented) fails with `Error::InvalidHandle`,
+because the registry resolves views only on those paths. Destroying a parent removes its views (a handle never aliases a texture
+that went back to the pool); destroying a view leaves the parent alone.
+
+**Two builds of the paint shaders (why a view has its own).** A fragment shader that reads an interpolated varying (a UV, a
+local position) does not compute the same value in every place of a target: the rasterizer's precision follows the quad's absolute
+position, so a surface drawn at another place of an atlas differed from the same surface drawn alone, measured on Apple Metal in 10
+to 20 % of random surfaces (up to 8 levels for shapes, 16 for a picture, 1 level of alpha on glyph edges), while at (0, 0) it was
+exact. A view's offset is only in the viewport, so `@builtin(position)` is absolute in the atlas. Every pipeline a view can draw
+(shape_rect and its clip-emulating entry, rect_corners, glow, shadow, the three gradients, glyph, image, image_transform) therefore
+has two builds, made from one source each (`pipelines::Variant`, `shaders/frame_interpolated.wgsl`, `shaders/frame_exact.wgsl`,
+`shaders/frame_common.wgsl`; `pipelines::shader_source` puts the variant's prelude, which defines `const EXACT`, in front of the
+shader, and the shader branches on `EXACT`, which the compiler folds):
+
+* **Interpolated** is what the shaders always were: a varying carries the quad's coordinate and the rasterizer interpolates it.
+  Every standalone target and the main target are drawn with it, as before views (the `scene_parity` snapshots did not change and the
+  frame time is that of the build without views, below). It reads no immediate data and its pipeline layouts have none.
+* **Exact** derives where a fragment is in its quad from integers: `frame_pixel` (the whole pixel minus the window's origin) and
+  `frame_point` (a vertex in the same pixels). The vertex stage turns the per-quad constants into one flat value (`center`, or `map`:
+  `uv = pixel * map.xy + map.zw`; image_transform uses the inverse affine map of the quad's triangle, whose rates also replace
+  `dpdx`/`dpdy`/`fwidth`, and text's `fwidth` is `|map.xy|`) and the fragment evaluates it at its pixel, so the same inputs give the
+  same bits at any origin. A draw into a view uses it (`pipeline_for_kind(kind, registry, Variant::for_view(frame.is_view))`). The
+  window's origin and size reach it as immediate data (push constants, 16 bytes), set when a shared pass starts on a view and
+  whenever its window changes (`FrameRecorder::shared_pass`, `pipelines::set_frame`). The instance's size lanes must be the quad's size
+  in pixels, which the exact shape shaders measure by (the interpolated ones scale the quad to them, so they are free there).
+
+The exact pipelines are created on first use and are not part of the warm-up thread, so an app that never draws into a view neither
+compiles nor holds them; the first filtered-surface frame pays their creation. A draw into a view that the exact build cannot do is
+refused with `Error::InvalidArg` (`view_draws_kind`): circles, polygons and beziers have no exact build, and backdrop blur/filter, image mask and self filter
+read other targets. `Features::IMMEDIATES` is required of the device whether or not a view is ever made (only the exact build reads it, but
+a context without it would need a second shader module for every interpolated pipeline and a fallback in the frontend to standalone
+targets, which has no adapter to test it on here; Metal has the feature).
+
+**Invariants.** (1) A surface drawn in a view has the same bytes at any origin, in an atlas of any size, beside any neighbours
+(`tests/target_views.rs`, tie-heavy content: a stroke exactly 2.5 wide, the hard texels of a checkerboard picture, 400 random surfaces,
+neighbours that overflow into the cell). (2) Standalone targets render exactly as before views (`scene_parity`, and the unmodified
+tests that leave the size lanes free). (3) Partial frames equal full repaints, which holds only if a surface's variant never changes
+with what is drawn beside it: a view is not byte for byte a standalone target (the two draw the same picture and differ where
+rounding breaks a tie the other way, measured at up to 4.7 % of the bytes of a surface with a picture, 0.7 % of one of shapes and
+2 levels of premultiplied alpha on text), so the frontend decides view or standalone for a surface from the surface alone
+(`surfaces::view_size`: its size and whether it holds only plain draws and pictures) and never from the frame, the batch or how many
+there are. The atlas packer only decides which page and cell (`surfaces::Atlas::pack`: shelves, a new page when one is full, a page
+of exactly its size for a surface larger than the main target's larger side), never whether; `surfaces.rs` tests pin both.
+
+**Cost.** Flat varyings are expensive on Apple GPUs (all-flat varyings made `text-heavy` 60 % slower, measured by switching shaders one at a
+time), and an all-exact build (every target drawn with the exact shaders) cost the scenes that have no views 2 to 11 % of frame time; that
+is why the interpolated build stays for everything but views. Both builds declare both sets of varyings in one `VSOut` and branch on
+`EXACT`; the interpolated build compiles to what it was (measured below), so the unused flat members cost nothing. The frontend
+(`vexart-rs` `App::filter_group`) draws the surfaces of a filter batch that hold only plain draws and pictures into cells of atlas targets (one
+render pass per page, all cells laid out before anything is drawn, the page cleared once) and the others onto targets of their own.
+Measured on 1080p, shm ring-sim, `--emit partial`, interleaved, 7 runs of 2000 frames each, machine load mean 3.0 (it was not quiet: a rerun
+with an identical copy of the baseline binary differs from it by up to 3.6 % on min p50 and 13 % on min CPU, so only medians are read);
+frame p50 ms (min of runs), then CPU ms per frame (median):
+
+| scene | before views | all-exact (previous build) | two variants | CPU: before / all-exact / two variants |
+|---|---|---|---|---|
+| text-heavy | 1.26 (1.17) | 1.34 (1.27) | 1.29 (1.19) | 0.71 / 0.73 / 0.75 |
+| dashboard | 2.23 (2.20) | 2.37 (2.35) | 2.23 (2.21) | 1.89 / 1.95 / 1.89 |
+| shadows | 3.13 (3.00) | 3.48 (3.33) | 3.17 (3.11) | 1.66 / 1.82 / 1.68 |
+| blur-regions | 3.19 (3.15) | 3.42 (3.38) | 3.20 (3.15) | 1.63 / 1.79 / 1.64 |
+| corners | 1.09 (1.05) | 1.11 (1.01) | 1.09 (1.07) | 0.65 / 0.61 / 0.63 |
+| heavy-bg | 3.74 (3.60) | 3.98 (3.91) | 3.65 (3.52) | 2.23 / 2.29 / 2.19 |
+| surface-blur-4 | 3.31 (3.25) | 3.50 (3.39) | 3.26 (3.20) | 1.77 / 1.78 / 1.66 |
+| surface-blur-12 | 4.58 (4.38) | 3.57 (3.48) | 3.34 (3.28) | 2.69 / 1.73 / 1.67 |
+| surface-mixed | 5.21 (5.19) | 4.36 (4.25) | 4.14 (4.02) | 2.94 / 2.04 / 1.98 |
+
+The scenes without filtered surfaces are within noise of the build before views (medians within 0.1 to 2.5 %; a second round of
+`text-heavy`, `shadows` and `corners`, 9 runs with a control copy of the baseline: -3.3 to +0.5 %); the scenes with surfaces keep what
+views gave (`surface-blur-12` p50 4.58 to 3.34 ms and CPU 2.69 to 1.67 ms; `surface-mixed` 5.21 to 4.14 ms and 2.94 to 1.98 ms) and are at
+least as fast as the all-exact build. `surface-blur-4` is not slower than separate targets here (3.26 against 3.31 ms).
 ---
 
 ## 6. Kitty Protocol Transports
