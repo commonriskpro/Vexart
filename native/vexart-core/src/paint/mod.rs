@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 
 pub use command::{Command, CommandBuffer, DecodeInfo};
 pub use recorder::GpuStats;
+use crate::composite::target::Frame;
 pub use shapes::{Color, CornerRadii, Glow, Gradient, LoadMode, Radii, Rect, Scissor, Shadow, ShapeRect, Size};
 use crate::types::FrameStats;
 
@@ -566,17 +567,32 @@ impl PaintContext {
             return Ok(FrameStats::default());
         }
 
-        // Resolve what the draw needs of its target: the layer it draws into (if open), its size
-        // and scissor. A target without an open layer, or the default target, is drawn in a pass
-        // of its own that clears first.
-        let (has_layer, target_dims, target_scissor) = match (target != 0).then(|| self.targets.get(target)).flatten() {
-            Some(rec) => (
-                rec.active_layer.is_some(),
-                (rec.width, rec.height),
-                rec.active_layer.as_ref().and_then(|l| l.scissor).or(rec.scissor),
-            ),
-            None => (false, (self.target_texture.width(), self.target_texture.height()), None),
+        // Resolve what the draw needs of its target: where it lands (the whole texture, or the
+        // window of a view), whether the layer it draws into is open, and its scissor. A target
+        // without an open layer, or the default target, is drawn in a pass of its own that clears
+        // first; a view has no pass of its own, so its parent's layer must be open.
+        let (has_layer, frame) = match (target != 0).then(|| self.targets.frame(target)).flatten() {
+            Some(frame) => {
+                let has_layer = self.targets.get(frame.owner).is_some_and(|rec| rec.active_layer.is_some());
+                if frame.is_view && !has_layer {
+                    return Err(Error::invalid("a view is drawn while its parent has an open layer: the parent has none"));
+                }
+                (has_layer, frame)
+            }
+            None => {
+                let size = (self.target_texture.width(), self.target_texture.height());
+                (false, Frame::whole(0, size))
+            }
         };
+
+        if frame.is_view {
+            if let Some(batch) = commands.batches().iter().find(|b| !view_draws_kind(b.kind)) {
+                return Err(Error::invalid(format!(
+                    "a view cannot draw command kind {}: it is drawn from a quad's interpolated varyings, which are not the same at every place of an atlas",
+                    batch.kind
+                )));
+            }
+        }
 
         let t_gpu_start = Instant::now();
 
@@ -592,17 +608,17 @@ impl PaintContext {
             fallback: fallback_bind_group,
             vertex_buffer,
             base_offset,
-            target_scissor,
-            target_dims,
+            frame,
         };
         if has_layer {
-            let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+            let rec = targets.get_mut(frame.owner).ok_or(Error::InvalidHandle)?;
+            let extent = (rec.width, rec.height);
             let Some(layer) = rec.active_layer.as_mut() else {
                 return Err(Error::invalid("paint_dispatch: target has no active layer"));
             };
             // The pass stays open for subsequent dispatches: the frame is submitted by whoever
             // presents it (`submit_recorded`), not here.
-            let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
+            let pass = recorder.shared_pass(&wgpu.device, frame.owner, &rec.view, extent, &frame, || layer.take_first_load_op());
             draw.record(pass);
         } else {
             let view = match (target != 0).then(|| targets.get(target)).flatten() {
@@ -655,8 +671,9 @@ struct BatchDraw<'a> {
     vertex_buffer: &'a wgpu::Buffer,
     /// Where this command buffer's staging bytes start in `vertex_buffer`.
     base_offset: usize,
-    target_scissor: Option<[u32; 4]>,
-    target_dims: (u32, u32),
+    /// Where the draws land: the commands are laid out for `frame.size` and are drawn in the
+    /// window of the texture the frame names (the pass's viewport, which the caller set).
+    frame: Frame,
 }
 
 impl BatchDraw<'_> {
@@ -664,10 +681,17 @@ impl BatchDraw<'_> {
     /// scissor that clips everything away stops drawing until the next one), the rest
     /// switch pipeline when the kind changes and draw their slice of the vertex buffer.
     fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let (width, height) = self.target_dims;
-        let mut can_draw = match resolve_scissor(None, self.target_scissor, width, height) {
-            Some([sx, sy, sw, sh]) => {
-                pass.set_scissor_rect(sx, sy, sw, sh);
+        let (width, height) = self.frame.size;
+        let target_scissor = self.frame.scissor;
+        let variant = pipelines::Variant::for_view(self.frame.is_view);
+        // Scissors are in the frame's coordinates; the pass's are the texture's.
+        let set_scissor = |pass: &mut wgpu::RenderPass<'_>, rect: [u32; 4]| {
+            let [x, y, w, h] = self.frame.absolute(rect);
+            pass.set_scissor_rect(x, y, w, h);
+        };
+        let mut can_draw = match resolve_scissor(None, target_scissor, width, height) {
+            Some(rect) => {
+                set_scissor(pass, rect);
                 true
             }
             None => false,
@@ -683,9 +707,9 @@ impl BatchDraw<'_> {
                         u32::from_le_bytes([staging[at], staging[at + 1], staging[at + 2], staging[at + 3]])
                     };
                     let requested = [word(off), word(off + 4), word(off + 8), word(off + 12)];
-                    match resolve_scissor(Some(requested), self.target_scissor, width, height) {
-                        Some([rx, ry, rw, rh]) => {
-                            pass.set_scissor_rect(rx, ry, rw, rh);
+                    match resolve_scissor(Some(requested), target_scissor, width, height) {
+                        Some(rect) => {
+                            set_scissor(pass, rect);
                             can_draw = true;
                         }
                         None => can_draw = false,
@@ -699,7 +723,7 @@ impl BatchDraw<'_> {
             }
 
             if active_kind != Some(b.kind) {
-                pass.set_pipeline(pipeline_for_kind(b.kind, self.pipelines));
+                pass.set_pipeline(pipeline_for_kind(b.kind, self.pipelines, variant));
                 if needs_fallback_bind_group(b.kind) {
                     pass.set_bind_group(0, self.fallback, &[]);
                 }
@@ -711,8 +735,8 @@ impl BatchDraw<'_> {
         }
 
         // Restore the scissor baseline at the end of the dispatch.
-        if let Some([sx, sy, sw, sh]) = resolve_scissor(None, self.target_scissor, width, height) {
-            pass.set_scissor_rect(sx, sy, sw, sh);
+        if let Some(rect) = resolve_scissor(None, target_scissor, width, height) {
+            set_scissor(pass, rect);
         }
     }
 }
@@ -760,36 +784,47 @@ fn needs_fallback_bind_group(kind: u16) -> bool {
     matches!(kind, 15..=17)
 }
 
-/// Return a reference to the pipeline for the given cmd_kind.
+/// Whether a command kind can be drawn into a view. A view draws a surface at any place of an atlas
+/// and its bytes must not depend on the place (see `shaders/frame_exact.wgsl`): the kinds with an
+/// exact variant can; circles, polygons and beziers (interpolated varyings only) and the backdrop,
+/// mask and self-filter kinds (which read other targets) cannot.
+fn view_draws_kind(kind: u16) -> bool {
+    !matches!(kind, 3 | 4 | 5 | 15 | 16 | 17 | 19)
+}
+
+/// Return a reference to the pipeline for the given cmd_kind, in the variant of the target the
+/// draw goes to (exact for a view, interpolated otherwise). The kinds a view refuses have only the
+/// interpolated one.
 fn pipeline_for_kind<'a>(
     kind: u16,
     reg: &'a pipelines::PipelineRegistry,
+    variant: pipelines::Variant,
 ) -> &'a wgpu::RenderPipeline {
     match kind {
         // Slice 5a — ported pipelines
-        0 => &reg.shape_rect(),
-        1 => &reg.shape_rect(),
-        2 => &reg.shape_rect_corners(),
-        3 => &reg.circle(),
-        4 => &reg.polygon(),
-        5 => &reg.bezier(),
-        6 => &reg.glow(),
-        9 => &reg.image(),
-        10 => &reg.image_transform(),
-        12 => &reg.gradient_linear(),
-        13 => &reg.gradient_radial(),
+        0 => reg.shape_rect(variant),
+        1 => reg.shape_rect(variant),
+        2 => reg.shape_rect_corners(variant),
+        3 => reg.circle(),
+        4 => reg.polygon(),
+        5 => reg.bezier(),
+        6 => reg.glow(variant),
+        9 => reg.image(variant),
+        10 => reg.image_transform(variant),
+        12 => reg.gradient_linear(variant),
+        13 => reg.gradient_radial(variant),
         // Slice 5b — NEW GPU pipelines (DEC-012)
-        14 => &reg.gradient_conic(),
-        15 => &reg.backdrop_blur(),
-        16 => &reg.backdrop_filter(),
-        17 => &reg.image_mask(),
+        14 => reg.gradient_conic(variant),
+        15 => reg.backdrop_blur(),
+        16 => reg.backdrop_filter(),
+        17 => reg.image_mask(),
         // Phase 2b Slice 4 — MSDF glyph pipeline
-        18 => &reg.glyph(),
+        18 => reg.glyph(variant),
         // Phase 4+ — analytic box-shadow pipeline
-        20 => &reg.shadow(),
-        21 => &reg.shape_rect(),
-        22 => &reg.shape_rect_emul(),
-        _ => &reg.shape_rect(),
+        20 => reg.shadow(variant),
+        21 => reg.shape_rect(variant),
+        22 => reg.shape_rect_emul(variant),
+        _ => reg.shape_rect(variant),
     }
 }
 

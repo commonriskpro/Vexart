@@ -5,6 +5,7 @@ use crate::composite::target;
 use crate::error::{Error, Result};
 use crate::paint::instances::{BridgeImageInstance, BridgeImageTransformInstance};
 use crate::composite::ops::ClippedRegion;
+use crate::paint::pipelines::Variant;
 use crate::paint::{Color, PaintContext};
 use bytemuck::bytes_of;
 
@@ -82,7 +83,7 @@ pub(crate) fn composite_render_image_layer(
     let bind_group = images.get(&image).map_or(&*fallback_bind_group, |img| &img.bind_group);
     let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-pass", wgpu::LoadOp::Clear(clear.to_wgpu()));
-    pass.set_pipeline(wgpu.pipelines.image());
+    pass.set_pipeline(wgpu.pipelines.image(Variant::Interpolated));
     pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
     pass.set_bind_group(0, bind_group, &[]);
     draw_in_scissor(&mut pass, scissor, size, 0..1);
@@ -102,6 +103,9 @@ pub(crate) fn composite_render_image_transform_layer(
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
+    if let Some(frame) = pctx.targets.frame(target).filter(|frame| frame.is_view) {
+        return render_image_transform_into_view(pctx, frame, image, instance);
+    }
     let (size, scissor) = target_size_and_scissor(pctx, target)?;
     let instance_bytes = bytes_of(instance);
     let offset = pctx.alloc_vertex_space(instance_bytes.len());
@@ -111,10 +115,43 @@ pub(crate) fn composite_render_image_transform_layer(
     let bind_group = images.get(&image).map_or(&*fallback_bind_group, |img| &img.bind_group);
     let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     let mut pass = rec.begin_pass(recorder, &wgpu.device, "vexart-composite-transform-pass", wgpu::LoadOp::Clear(clear.to_wgpu()));
-    pass.set_pipeline(wgpu.pipelines.image_transform());
+    pass.set_pipeline(wgpu.pipelines.image_transform(Variant::Interpolated));
     pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
     pass.set_bind_group(0, bind_group, &[]);
     draw_in_scissor(&mut pass, scissor, size, 0..1);
+    Ok(())
+}
+
+/// `composite_render_image_transform_layer` into a view: the quad is in the view's clip space, the
+/// draw goes into the open layer's shared pass (the view has no pass of its own, and a pass of its
+/// own would close the one its neighbours share) under the view's scissor.
+fn render_image_transform_into_view(
+    pctx: &mut PaintContext,
+    frame: target::Frame,
+    image: u64,
+    instance: &BridgeImageTransformInstance,
+) -> Result<()> {
+    if pctx.targets.get(frame.owner).is_none_or(|rec| rec.active_layer.is_none()) {
+        return Err(Error::invalid("a view is drawn while its parent has an open layer: the parent has none"));
+    }
+    let instance_bytes = bytes_of(instance);
+    let offset = pctx.alloc_vertex_space(instance_bytes.len());
+    pctx.stage_upload(offset, instance_bytes);
+
+    let PaintContext { targets, recorder, wgpu, images, fallback_bind_group, vertex_buffer, .. } = pctx;
+    let bind_group = images.get(&image).map_or(&*fallback_bind_group, |img| &img.bind_group);
+    let rec = targets.get_mut(frame.owner).ok_or(Error::InvalidHandle)?;
+    let extent = (rec.width, rec.height);
+    let Some(layer) = rec.active_layer.as_mut() else { return Err(Error::InvalidHandle) };
+    let pass = recorder.shared_pass(&wgpu.device, frame.owner, &rec.view, extent, &frame, || layer.take_first_load_op());
+    // A scissor that leaves nothing draws nothing.
+    if let Some([sx, sy, sw, sh]) = frame.baseline() {
+        pass.set_scissor_rect(sx, sy, sw, sh);
+        pass.set_pipeline(wgpu.pipelines.image_transform(Variant::Exact));
+        pass.set_vertex_buffer(0, vertex_buffer.slice(offset as u64..(offset + instance_bytes.len()) as u64));
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
     Ok(())
 }
 

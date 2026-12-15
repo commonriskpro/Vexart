@@ -8,8 +8,9 @@ pub(crate) fn create(
     device: &Device,
     format: TextureFormat,
     cache: Option<&wgpu::PipelineCache>,
+    variant: super::Variant,
 ) -> RenderPipeline {
-    create_entry(device, format, cache, "fs_main")
+    create_entry(device, format, cache, "fs_main", variant)
 }
 
 pub(crate) fn create_entry(
@@ -17,15 +18,16 @@ pub(crate) fn create_entry(
     format: TextureFormat,
     cache: Option<&wgpu::PipelineCache>,
     fs_entry: &'static str,
+    variant: super::Variant,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-shape-rect-shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/shape_rect.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(super::shader_source(include_str!("../shaders/shape_rect.wgsl"), variant).into()),
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("vexart-shape-rect-pipeline"),
-        layout: None,
+        layout: Some(&super::frame_layout(device, "vexart-shape-rect-pipeline-layout", variant)),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),

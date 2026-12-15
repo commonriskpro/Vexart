@@ -394,12 +394,13 @@ impl ActiveLayerRecord {
         device: &wgpu::Device,
         target: u64,
         view: &wgpu::TextureView,
+        extent: (u32, u32),
     ) {
         if !self.first_pass || matches!(self.first_load, LoadMode::Load) {
             return;
         }
         let load = self.take_first_load_op();
-        recorder.shared_pass(device, target, view, || load);
+        recorder.shared_pass(device, target, view, extent, &Frame::whole(target, extent), || load);
         recorder.close_pass();
     }
 
@@ -427,9 +428,69 @@ pub(crate) fn clamp_scissor(scissor: [u32; 4], target_width: u32, target_height:
     Some([sx, sy, clamped_w, clamped_h])
 }
 
-/// Registry that owns all TargetRecord values by opaque u64 handle.
+/// A rectangle of a target's texture that draws can be directed to (`Context::create_target_view`).
+/// It owns no texture: the draws land in the parent's open layer, so every view of one parent
+/// shares that layer's render pass.
+pub(crate) struct ViewRecord {
+    /// The plain target whose texture the view aliases.
+    parent: u64,
+    /// `[x, y, width, height]` in the parent's texels.
+    rect: [u32; 4],
+    /// The view's scissor, in the view's own coordinates (the parent's scissor does not apply).
+    scissor: Option<[u32; 4]>,
+}
+
+/// Where the draws into a handle land: the texture they are recorded against, the window of it
+/// that is the handle's own coordinate frame, and the scissor they start from. A plain target is
+/// the whole of its texture; a view is its rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    /// The plain target that owns the texture (the handle itself unless it is a view).
+    pub(crate) owner: u64,
+    /// Top-left corner of the window in the texture.
+    pub(crate) origin: [u32; 2],
+    /// Size of the window: the resolution the draws are laid out for.
+    pub(crate) size: (u32, u32),
+    /// The scissor the draws start from, in window coordinates.
+    pub(crate) scissor: Option<[u32; 4]>,
+    pub(crate) is_view: bool,
+}
+
+impl Frame {
+    /// The whole of the texture of the plain target `owner` (handle 0: the default target).
+    pub(crate) fn whole(owner: u64, size: (u32, u32)) -> Self {
+        Self { owner, origin: [0, 0], size, scissor: None, is_view: false }
+    }
+
+    /// The window as `[x, y, width, height]` in the texture: the viewport of the draws.
+    pub(crate) fn window(&self) -> [u32; 4] {
+        [self.origin[0], self.origin[1], self.size.0, self.size.1]
+    }
+
+    /// A rectangle of window coordinates moved to the texture's. A rectangle already cut to the
+    /// window stays inside it.
+    pub(crate) fn absolute(&self, rect: [u32; 4]) -> [u32; 4] {
+        [rect[0] + self.origin[0], rect[1] + self.origin[1], rect[2], rect[3]]
+    }
+
+    /// The scissor rectangle draws start from, in the texture's coordinates: the frame's scissor
+    /// cut to the window, or the whole window. `None` when nothing is left (nothing is drawn).
+    pub(crate) fn baseline(&self) -> Option<[u32; 4]> {
+        let local = match self.scissor {
+            Some(scissor) => clamp_scissor(scissor, self.size.0, self.size.1)?,
+            None if self.size.0 == 0 || self.size.1 == 0 => return None,
+            None => [0, 0, self.size.0, self.size.1],
+        };
+        Some(self.absolute(local))
+    }
+}
+
+/// Registry that owns all TargetRecord values by opaque u64 handle, and the views onto them.
 pub(crate) struct TargetRegistry {
     targets: HashMap<u64, TargetRecord>,
+    /// Views by handle (the same handle space as `targets`). A view never outlives its parent:
+    /// removing the parent removes them.
+    views: HashMap<u64, ViewRecord>,
     next_handle: AtomicU64,
 }
 
@@ -443,6 +504,7 @@ impl TargetRegistry {
     pub(crate) fn new() -> Self {
         Self {
             targets: HashMap::new(),
+            views: HashMap::new(),
             next_handle: AtomicU64::new(1), // 0 = null / default, start at 1
         }
     }
@@ -536,9 +598,78 @@ impl TargetRegistry {
         self.targets.insert(handle, record);
     }
 
-    /// Remove a target and return the TargetRecord if it existed.
+    /// Remove a target and return the TargetRecord if it existed. The views onto it go with it:
+    /// a handle never aliases a texture that was given back.
     pub(crate) fn remove(&mut self, handle: u64) -> Option<TargetRecord> {
-        self.targets.remove(&handle)
+        let record = self.targets.remove(&handle)?;
+        self.views.retain(|_, view| view.parent != handle);
+        Some(record)
+    }
+
+    /// Register a view of the rectangle `rect` (`[x, y, width, height]`) of target `parent`.
+    /// The parent must be a plain target and the rectangle non-empty and inside it.
+    pub(crate) fn create_view(&mut self, parent: u64, rect: [u32; 4]) -> crate::error::Result<u64> {
+        use crate::error::Error;
+        if self.views.contains_key(&parent) {
+            return Err(Error::invalid("a view cannot be the parent of a view"));
+        }
+        let record = self.targets.get(&parent).ok_or(Error::InvalidHandle)?;
+        let [x, y, w, h] = rect;
+        let inside = w > 0
+            && h > 0
+            && x.checked_add(w).is_some_and(|right| right <= record.width)
+            && y.checked_add(h).is_some_and(|bottom| bottom <= record.height);
+        if !inside {
+            return Err(Error::invalid("a view is a non-empty rectangle inside its parent"));
+        }
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.views.insert(handle, ViewRecord { parent, rect, scissor: None });
+        Ok(handle)
+    }
+
+    /// Remove a view. Returns whether `handle` was one.
+    pub(crate) fn remove_view(&mut self, handle: u64) -> bool {
+        self.views.remove(&handle).is_some()
+    }
+
+    /// The scissor of a view (`None` for anything else, including a plain target).
+    pub(crate) fn view_scissor_mut(&mut self, handle: u64) -> Option<&mut Option<[u32; 4]>> {
+        self.views.get_mut(&handle).map(|view| &mut view.scissor)
+    }
+
+    /// Where draws into `handle` land (see [`Frame`]); `None` for a handle that names nothing.
+    pub(crate) fn frame(&self, handle: u64) -> Option<Frame> {
+        if let Some(record) = self.targets.get(&handle) {
+            return Some(Frame {
+                owner: handle,
+                origin: [0, 0],
+                size: (record.width, record.height),
+                scissor: record.active_layer.as_ref().and_then(|layer| layer.scissor).or(record.scissor),
+                is_view: false,
+            });
+        }
+        let view = self.views.get(&handle)?;
+        self.targets.get(&view.parent)?;
+        Some(Frame { owner: view.parent, origin: [view.rect[0], view.rect[1]], size: (view.rect[2], view.rect[3]), scissor: view.scissor, is_view: true })
+    }
+
+    /// The target whose texture draws into `handle` change: the handle itself, or a view's parent.
+    pub(crate) fn owner(&self, handle: u64) -> u64 {
+        self.views.get(&handle).map_or(handle, |view| view.parent)
+    }
+
+    /// The texture a handle is read from, and the rectangle of it: a plain target is all of its
+    /// own, a view is its rectangle of the parent's.
+    pub(crate) fn source_region(&self, handle: u64) -> Option<(u64, [u32; 4])> {
+        let frame = self.frame(handle)?;
+        let [x, y, w, h] = frame.window();
+        Some((frame.owner, [x, y, w, h]))
+    }
+
+    /// Number of live views (tests).
+    #[cfg(test)]
+    pub(crate) fn view_count(&self) -> usize {
+        self.views.len()
     }
 
     /// Remove and drop a target. Returns true if the handle existed.
@@ -599,7 +730,7 @@ impl TargetRegistry {
             .take()
             .ok_or_else(|| Error::invalid("target has no active layer"))?;
         // A clear no draw took must still happen before anything reads the target.
-        layer.resolve_pending_clear(recorder, device, handle, &rec.view);
+        layer.resolve_pending_clear(recorder, device, handle, &rec.view, (rec.width, rec.height));
         recorder.close_pass_of(handle);
         Ok(EndedLayer { retained: std::mem::take(&mut layer.retained_sources), backdrop_sets: std::mem::take(&mut layer.backdrop_sets) })
     }

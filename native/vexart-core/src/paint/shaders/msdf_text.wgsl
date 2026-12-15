@@ -17,9 +17,12 @@
 
 struct VSOut {
   @builtin(position) position: vec4<f32>,
+  // Interpolated variant: the atlas UV.
   @location(0) uv: vec2<f32>,
   @location(1) color: vec4<f32>,
   @location(2) @interpolate(flat) mode: u32,
+  // Exact variant: `atlas uv = pixel * map.xy + map.zw` (`quad_map`, `quad_coord`).
+  @location(3) @interpolate(flat) map: vec4<f32>,
 }
 
 @vertex
@@ -46,13 +49,15 @@ fn vs_main(
   let ndc_x = pos_size.x + local.x * pos_size.z;
   let ndc_y = pos_size.y + local.y * pos_size.w;
 
-  // Atlas UV: top-left is (uv_rect.x, uv_rect.y), size is (uv_rect.z, uv_rect.w).
-  let uv_x = uv_rect.x + local.x * uv_rect.z;
-  let uv_y = uv_rect.y + local.y * uv_rect.w;
-
   var out: VSOut;
   out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-  out.uv = vec2<f32>(uv_x, uv_y);
+  if (EXACT) {
+    // The atlas rectangle the quad shows is `uv_rect`.
+    out.map = quad_map(pos_size, uv_rect.zw, uv_rect.xy);
+  } else {
+    // Atlas UV: top-left is (uv_rect.x, uv_rect.y), size is (uv_rect.z, uv_rect.w).
+    out.uv = vec2<f32>(uv_rect.x + local.x * uv_rect.z, uv_rect.y + local.y * uv_rect.w);
+  }
   out.color = color;
   out.mode = ids.y;  // 0 = bitmap, 1 = MSDF
   return out;
@@ -64,7 +69,15 @@ fn median3(r: f32, g: f32, b: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-  let sampled = textureSample(t_atlas, s_atlas, in.uv);
+  // Atlas UV: the exact variant derives it from the fragment's pixel (see `frame_exact.wgsl`), so a
+  // glyph is sampled at the same place wherever its frame is, and samples a fixed level.
+  let uv = quad_coord(in.position, in.map, in.uv);
+  var sampled: vec4<f32>;
+  if (EXACT) {
+    sampled = textureSampleLevel(t_atlas, s_atlas, uv, 0.0);
+  } else {
+    sampled = textureSample(t_atlas, s_atlas, uv);
+  }
 
   var alpha: f32;
   if (in.mode == 1u) {
@@ -72,7 +85,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let sd = median3(sampled.r, sampled.g, sampled.b);
     // Atlas is 1024x1024 with SDF_RANGE = 4.0 texels (see font/msdf_atlas.rs).
     let unit_range = vec2<f32>(4.0 / 1024.0, 4.0 / 1024.0);
-    let screen_tex_size = vec2<f32>(1.0) / max(fwidth(in.uv), vec2<f32>(1e-6));
+    // How fast the atlas UV changes per pixel: the exact variant knows it (`uv_rect / quad`, the
+    // quad is axis-aligned), the other measures it from the neighbouring fragments.
+    var rate: vec2<f32>;
+    if (EXACT) {
+      rate = abs(in.map.xy);
+    } else {
+      rate = fwidth(in.uv);
+    }
+    let screen_tex_size = vec2<f32>(1.0) / max(rate, vec2<f32>(1e-6));
     let screen_px_range = max(0.5 * dot(unit_range, screen_tex_size), 1.0);
     let screen_px_dist = screen_px_range * (sd - 0.5);
     // Tight ~0.9px AA transition so stems reach full 1.0 coverage at small sizes.

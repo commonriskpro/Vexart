@@ -8,15 +8,16 @@ pub(crate) fn create(
     device: &Device,
     format: TextureFormat,
     cache: Option<&wgpu::PipelineCache>,
+    variant: super::Variant,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-gradient-linear-shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/gradient_linear.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(super::shader_source(include_str!("../shaders/gradient_linear.wgsl"), variant).into()),
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("vexart-gradient-linear-pipeline"),
-        layout: None,
+        layout: Some(&super::frame_layout(device, "vexart-gradient-linear-pipeline-layout", variant)),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),

@@ -48,15 +48,22 @@ fn dispatch_grouped(
     glyphs: &[crate::paint::instances::MsdfGlyphInstance],
     scratch: &mut GlyphDispatchScratch,
 ) -> Result<()> {
-    // 1. Resolve the target's size, whether it has an open layer, and its scissor. A target
-    // without an open layer (or the default target) is drawn in a pass of its own that loads.
-    let (has_layer, target_scissor, target_dims) = match (target != 0).then(|| pctx.targets.get(target)).flatten() {
-        Some(rec) => (
-            rec.active_layer.is_some(),
-            rec.active_layer.as_ref().and_then(|l| l.scissor).or(rec.scissor),
-            (rec.width, rec.height),
-        ),
-        None => (false, None, (pctx.target_texture.width(), pctx.target_texture.height())),
+    // 1. Resolve where the glyphs land (the whole texture, or the window of a view), whether the
+    // layer is open, and its scissor. A target without an open layer (or the default target) is
+    // drawn in a pass of its own that loads; a view has no pass of its own, so its parent's layer
+    // must be open.
+    let (has_layer, frame) = match (target != 0).then(|| pctx.targets.frame(target)).flatten() {
+        Some(frame) => {
+            let has_layer = pctx.targets.get(frame.owner).is_some_and(|rec| rec.active_layer.is_some());
+            if frame.is_view && !has_layer {
+                return Err(Error::invalid("a view is drawn while its parent has an open layer: the parent has none"));
+            }
+            (has_layer, frame)
+        }
+        None => {
+            let size = (pctx.target_texture.width(), pctx.target_texture.height());
+            (false, crate::composite::target::Frame::whole(0, size))
+        }
     };
 
     // Group glyphs by atlas_id: text batches almost always arrive ordered already (one atlas
@@ -92,13 +99,9 @@ fn dispatch_grouped(
     // between two passes on one attachment disappears), or into a pass of its own.
     let PaintContext { targets, recorder, wgpu, atlases, fallback_bind_group, target_view, vertex_buffer, .. } = pctx;
     let draw_all = |pass: &mut wgpu::RenderPass<'_>| {
-        pass.set_pipeline(wgpu.pipelines.glyph());
+        pass.set_pipeline(wgpu.pipelines.glyph(crate::paint::pipelines::Variant::for_view(frame.is_view)));
         // Every dispatch sets its own scissor, so none needs restoring here.
-        let window = match target_scissor {
-            Some(s) => crate::composite::target::clamp_scissor(s, target_dims.0, target_dims.1),
-            None => Some([0, 0, target_dims.0, target_dims.1]),
-        };
-        let Some([sx, sy, sw, sh]) = window else { return };
+        let Some([sx, sy, sw, sh]) = frame.baseline() else { return };
         pass.set_scissor_rect(sx, sy, sw, sh);
         for draw in &scratch.draws {
             pass.set_vertex_buffer(0, vertex_buffer.slice(draw.offset as u64..(draw.offset + draw.size) as u64));
@@ -108,11 +111,12 @@ fn dispatch_grouped(
         }
     };
     if has_layer {
-        let rec = targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+        let rec = targets.get_mut(frame.owner).ok_or(Error::InvalidHandle)?;
+        let extent = (rec.width, rec.height);
         let Some(layer) = rec.active_layer.as_mut() else {
             return Err(Error::invalid("text dispatch: target has no active layer"));
         };
-        let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
+        let pass = recorder.shared_pass(&wgpu.device, frame.owner, &rec.view, extent, &frame, || layer.take_first_load_op());
         draw_all(pass);
     } else {
         let view = (target != 0).then(|| targets.get(target)).flatten().map_or(&*target_view, |rec| &rec.view);

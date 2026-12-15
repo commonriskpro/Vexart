@@ -15,16 +15,17 @@ pub(crate) fn create(
     format: TextureFormat,
     image_bgl: &BindGroupLayout,
     cache: Option<&wgpu::PipelineCache>,
+    variant: super::Variant,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-msdf-text-shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/msdf_text.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(super::shader_source(include_str!("../shaders/msdf_text.wgsl"), variant).into()),
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("vexart-msdf-text-pipeline-layout"),
         bind_group_layouts: &[Some(image_bgl)],
-        immediate_size: 0,
+        immediate_size: variant.immediate_size(),
     });
 
     // MsdfGlyphInstance layout (64 bytes = 16 f32):

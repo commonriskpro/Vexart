@@ -727,3 +727,13 @@ fn the_upload_buffer_decays_after_small_frames_and_dropping_releases_unsubmitted
     assert_eq!(ctx.recorder.open_target(), Some(target));
     drop(ctx);
 }
+
+#[test]
+fn test_a_view_draws_the_kinds_that_measure_a_fragment_from_its_pixel_and_refuses_the_rest() {
+    for kind in [0, 1, 2, 6, 9, 10, 12, 13, 14, 18, 20, 21, 22] {
+        assert!(super::view_draws_kind(kind), "kind {kind}");
+    }
+    for kind in [3, 4, 5, 15, 16, 17, 19] {
+        assert!(!super::view_draws_kind(kind), "kind {kind}");
+    }
+}

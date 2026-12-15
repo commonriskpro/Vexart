@@ -2,6 +2,8 @@
 // The frame's command recording: one command encoder that every GPU operation of a presentation
 // records into, submitted once.
 
+use crate::composite::target::Frame;
+
 /// What the GPU-facing side of a context has done since it was created: submissions, passes and
 /// uploads. Counters, never reset; a caller measures a frame by differencing two readings.
 ///
@@ -38,6 +40,12 @@ impl GpuStats {
 struct OpenPass {
     /// The target the pass draws into.
     target: u64,
+    /// The viewport the pass is in: `[x, y, width, height]` in the target's texels. Draws into a
+    /// view of the target move it to the view's rectangle; the rest keep it on the whole texture.
+    viewport: [u32; 4],
+    /// The window the immediate data (the frame the exact shader variant reads) was last set to,
+    /// if it was: only draws into a view set it.
+    framed: Option<[u32; 4]>,
     pass: wgpu::RenderPass<'static>,
 }
 
@@ -119,13 +127,21 @@ impl FrameRecorder {
         self.encoder(device).begin_compute_pass(desc)
     }
 
-    /// The pass the draws into `target` share. It stays open across calls until something else is
-    /// recorded; `load` says how a pass that has to be opened starts (it is only called then).
+    /// The pass the draws into `target` share, with its viewport on the window of `frame` (the
+    /// whole of the `extent` texture for a plain target, a view's rectangle for a view). It stays
+    /// open across calls until something else is recorded; `load` says how a pass that has to be
+    /// opened starts (it is only called then).
+    ///
+    /// The viewport and, for a view, the frame the exact shader variant reads (`set_frame`) are the
+    /// state this keeps right for the caller. The scissor is the caller's to set before it draws
+    /// (every caller does: the one left by the previous draw belongs to another window).
     pub(crate) fn shared_pass(
         &mut self,
         device: &wgpu::Device,
         target: u64,
         view: &wgpu::TextureView,
+        extent: (u32, u32),
+        frame: &Frame,
         load: impl FnOnce() -> wgpu::LoadOp<wgpu::Color>,
     ) -> &mut wgpu::RenderPass<'static> {
         if self.open.as_ref().is_some_and(|open| open.target != target) {
@@ -151,8 +167,18 @@ impl FrameRecorder {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            OpenPass { target, pass }
+            OpenPass { target, viewport: [0, 0, extent.0, extent.1], framed: None, pass }
         });
+        let window = frame.window();
+        if open.viewport != window {
+            let [x, y, w, h] = window;
+            open.pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+            open.viewport = window;
+        }
+        if frame.is_view && open.framed != Some(window) {
+            super::pipelines::set_frame(&mut open.pass, window);
+            open.framed = Some(window);
+        }
         &mut open.pass
     }
 

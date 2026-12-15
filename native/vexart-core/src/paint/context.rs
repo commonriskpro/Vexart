@@ -90,6 +90,15 @@ impl WgpuContext {
         // mappable memory, skipping the staging copy (see `ReadbackPath::Mappable`).
         let readback_path = crate::composite::readback::ReadbackPath::for_features(adapter.features());
         required_features |= readback_path.required_features();
+        // The exact variant of the paint shaders, which draws into target views, reads the frame a
+        // pass draws into (origin and size of its window) as immediate data (see
+        // `shaders/frame_exact.wgsl`). The interpolated variant, which everything else is drawn
+        // with, does not need it; the feature is still required of the device (see
+        // `Context::create_target_view`).
+        if !adapter.features().contains(wgpu::Features::IMMEDIATES) {
+            return Err(Error::GpuInit("the WGPU adapter lacks immediate data (push constants)".into()));
+        }
+        required_features |= wgpu::Features::IMMEDIATES;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vexart-device"),

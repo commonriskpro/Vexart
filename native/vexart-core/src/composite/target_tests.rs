@@ -178,8 +178,8 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
     .expect("no adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("test"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults(),
+        required_features: wgpu::Features::IMMEDIATES,
+        required_limits: wgpu::Limits { max_immediate_size: 16, ..wgpu::Limits::downlevel_defaults() },
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: Default::default(),
@@ -202,12 +202,12 @@ fn test_active_layer_finish_pass_unlocks_encoder() {
     // later ones load.
     assert_eq!(recorder.open_target(), None);
     assert!(layer.first_pass);
-    recorder.shared_pass(&device, handle, &target_rec.view, || layer.take_first_load_op());
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &Frame::whole(handle, (64, 64)), || layer.take_first_load_op());
     assert_eq!(recorder.open_target(), Some(handle));
     assert!(!layer.first_pass, "the first pass took the clear");
 
     // The pass is shared: asking again records into the same one (the load closure is not called).
-    recorder.shared_pass(&device, handle, &target_rec.view, || unreachable!("the pass is already open"));
+    recorder.shared_pass(&device, handle, &target_rec.view, (64, 64), &Frame::whole(handle, (64, 64)), || unreachable!("the pass is already open"));
     assert_eq!(recorder.pass_counts(), (1, 0));
 
     // Closing it unlocks the encoder for a pass of another kind, and the next shared pass loads.

@@ -376,7 +376,65 @@ impl Context {
         composite::target_create(paint, width, height).map(TargetId)
     }
 
-    /// Destroy a target and return its texture to the pool.
+    /// Create a view of the rectangle `x, y, width, height` of `parent` (a target made by
+    /// [`create_target`](Self::create_target)): a handle that draws land in that rectangle of the
+    /// parent's texture, laid out as if it were a target of `width` x `height` of its own. Views
+    /// of one parent draw in the parent's one render pass, so many small surfaces cost the passes
+    /// of one big one: lay them out side by side in a parent, clear it once with a layer, draw
+    /// each surface into its view, end the layer and filter them all
+    /// ([`filter_surfaces`](Self::filter_surfaces) reads a view's rectangle).
+    ///
+    /// A view keeps what it draws to its rectangle: the viewport is the rectangle, so geometry
+    /// beyond it is clipped, and the scissor is cut to it. Cells may touch (no gutter is needed).
+    ///
+    /// **What is the same bytes.** A surface drawn in a view has the same bytes wherever its
+    /// rectangle is: at any origin, in an atlas of any size, beside any neighbours. That is not
+    /// the bytes it has in a target of its own, nor in the main target: those are drawn with the
+    /// interpolated build of the paint shaders (a fragment reads its place in its quad from a
+    /// varying, which the rasterizer interpolates with a precision that follows the quad's absolute
+    /// position, so the same draw would differ by rounding from place to place of an atlas), and a
+    /// view with the exact build (a fragment's place derived from its whole pixel minus the
+    /// view's origin). The two draw the same picture and differ where rounding breaks a tie the
+    /// other way (a stroke exactly half a pixel wide, the hard edge of a texel). A caller that
+    /// wants a surface's pixels to depend on the surface alone must therefore choose between a view
+    /// and a target of its own by the surface alone, never by the frame, the batch or the count.
+    ///
+    /// A draw into a view must give the quad's size in pixels in the instance's size lanes
+    /// (`ShapeRect::size`, the gradient and shadow sizes): the exact build locates the shape by it,
+    /// the interpolated one scales the quad to it.
+    ///
+    /// The exact build reads the window of the view as immediate data, so views need an adapter
+    /// with `Features::IMMEDIATES`; [`Context::new`] fails without one (every Metal adapter has it).
+    ///
+    /// What a view can be given: [`submit`](Self::submit) and [`dispatch`](Self::dispatch),
+    /// [`render_text`](Self::render_text) and [`render_text_batch`](Self::render_text_batch),
+    /// [`render_image_transform_layer`](Self::render_image_transform_layer), and
+    /// [`set_scissor`](Self::set_scissor) / [`reset_scissor`](Self::reset_scissor) (in the view's
+    /// own coordinates; the parent's scissor does not apply to its views), all only while the
+    /// parent has an open layer: a view has no layer or pass of its own, and `begin_layer` on it
+    /// is an error. [`filter_surfaces`](Self::filter_surfaces) takes a view once its parent's layer
+    /// has ended, and [`destroy_target`](Self::destroy_target) forgets it.
+    ///
+    /// A view refuses the draw kinds that have no exact build (circles, polygons and beziers) and the
+    /// ones that read other targets (backdrop blur and filter, image mask, self filter) with an
+    /// error.
+    ///
+    /// What it cannot: be read back or presented, be the source or the destination of a copy or a
+    /// composite, host a backdrop or a filtered surface drawn into it (`draw_backdrop`,
+    /// `draw_filtered_surface`, `capture_backdrops`, `update_uniform`, ...), or be the parent of a
+    /// view. Every such call fails with [`Error::InvalidHandle`]; nothing is drawn wrongly. A
+    /// surface that needs one of them is drawn in a target of its own.
+    ///
+    /// The rectangle must be non-empty and inside the parent. Views are released with
+    /// `destroy_target` (the view's, which leaves the parent as it is), and at the latest when the
+    /// parent is destroyed, which invalidates every view of it.
+    pub fn create_target_view(&mut self, parent: TargetId, x: u32, y: u32, width: u32, height: u32) -> Result<TargetId> {
+        let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
+        composite::target_create_view(paint, parent.0, [x, y, width, height]).map(TargetId)
+    }
+
+    /// Destroy a target and return its texture to the pool, with every view of it. Destroying a
+    /// view only forgets the view.
     pub fn destroy_target(&mut self, target: TargetId) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::target_destroy(paint, target.0)
@@ -443,7 +501,7 @@ impl Context {
         self.paint.as_ref().map_or_else(GpuStats::default, |paint| paint.gpu_stats())
     }
 
-    /// Set the hardware scissor rectangle of a target.
+    /// Set the hardware scissor rectangle of a target (of a view: in the view's coordinates).
     pub fn set_scissor(&mut self, target: TargetId, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         composite::target_set_scissor(paint, target.0, x, y, width, height)
@@ -721,11 +779,15 @@ impl Context {
     /// drawn with [`draw_filtered_surface`](Self::draw_filtered_surface), in paint order, and the
     /// set is released with [`release_backdrops`](Self::release_backdrops).
     ///
-    /// Every surface's layer must have ended (its draws are submitted). A surface's pixels do not
+    /// A surface is a target, or a view of one ([`create_target_view`](Self::create_target_view)): the
+    /// rectangle of its parent. Surfaces drawn into views of one parent are read from that one
+    /// texture, each from its own rectangle, and come out as they do from a target of their own.
+    ///
+    /// Every surface's layer (a view's parent's) must have ended (its draws are submitted). A surface's pixels do not
     /// depend on its parent, so any surfaces may share a call, whatever they overlap or whatever is
     /// drawn between them; a surface whose own subtree holds filtered surfaces must be filtered
-    /// after those. The snapshot copies a surface whole, so the target may be destroyed as soon as
-    /// this returns. A filter that applies nothing is an error (draw that surface itself).
+    /// after those. The snapshot copies a surface whole, so the target (and the views of it, once
+    /// every one of them was filtered) may be destroyed as soon as this returns. A filter that applies nothing is an error (draw that surface itself).
     pub fn filter_surfaces(&mut self, surfaces: &[SurfaceFilter]) -> Result<BackdropSetId> {
         let paint = Self::gpu(&mut self.paint, self.image_handle_floor)?;
         let jobs: Vec<(u64, BackdropFilter)> = surfaces.iter().map(|s| (s.target.0, s.filter)).collect();
@@ -843,7 +905,9 @@ impl Context {
 /// Something other than `Context::recompose` may write `target`: the partial-emission ledger
 /// can no longer vouch for its pixels.
 fn invalidate(paint: &mut PaintContext, target: TargetId) {
-    if let Some(record) = paint.targets.get_mut(target.0) {
+    // Drawing into a view writes its parent.
+    let owner = paint.targets.owner(target.0);
+    if let Some(record) = paint.targets.get_mut(owner) {
         record.ledger.invalidate();
     }
 }

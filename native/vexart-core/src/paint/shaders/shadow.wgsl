@@ -1,10 +1,13 @@
 struct VSOut {
   @builtin(position) position: vec4<f32>,
+  // Interpolated variant: the position in the quad, 0 to 1.
   @location(0) uv: vec2<f32>,
   @location(1) color: vec4<f32>,
   @location(2) radii: vec4<f32>,
   @location(3) params0: vec4<f32>,
   @location(4) params1: vec4<f32>,
+  // Exact variant: the centre of the shadow's box, in the frame's pixels.
+  @location(5) @interpolate(flat) center: vec2<f32>,
 }
 
 // Box shadow: the Gaussian blur of a rounded rectangle, in closed form, with no loops.
@@ -107,7 +110,16 @@ fn vs_main(
   let uv = quad[vertex_index];
   var out: VSOut;
   out.position = vec4<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w, 0.0, 1.0);
-  out.uv = uv;
+  if (EXACT) {
+    // The quad starts at min(0, offset) - pad (see `fs_main`), so the shifted shadow box starts at
+    // max(offset, 0) + pad from its top-left.
+    let size = params0.xy;
+    let offset = params0.zw;
+    let pad = ceil(1.5 * max(params1.x, 0.0)) + 1.0;
+    out.center = frame_point(rect.xy) + vec2<f32>(max(offset.x, 0.0) + pad, max(offset.y, 0.0) + pad) + size * 0.5;
+  } else {
+    out.uv = uv;
+  }
   out.color = color;
   out.radii = radii;
   out.params0 = params0;
@@ -130,7 +142,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // offset - min(0, offset) + pad = max(offset, 0) + pad from the quad's top-left.
   let shadow_origin = vec2<f32>(max(offset.x, 0.0) + pad, max(offset.y, 0.0) + pad);
   let shadow_center = shadow_origin + size * 0.5;
-  let p = in.uv * expanded - shadow_center;
+  var p: vec2<f32>;
+  if (EXACT) {
+    p = frame_pixel(in.position) - in.center;
+  } else {
+    p = in.uv * expanded - shadow_center;
+  }
   let alpha = blurred_round_rect(p, size * 0.5, in.radii, sigma, INV_SQRT_2 / sigma);
   if (alpha <= MIN_ALPHA) {
     discard;

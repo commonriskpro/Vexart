@@ -1,11 +1,14 @@
 struct VSOut {
   @builtin(position) position: vec4<f32>,
+  // Interpolated variant: the position in the quad, 0 to 1.
   @location(0) uv: vec2<f32>,
   @location(1) fill_color: vec4<f32>,
   @location(2) stroke_color: vec4<f32>,
   @location(3) radii: vec4<f32>,
   @location(4) params0: vec4<f32>,
   @location(5) params1: vec4<f32>,
+  // Exact variant: the centre of the quad, in the frame's pixels.
+  @location(6) @interpolate(flat) center: vec2<f32>,
 }
 
 fn corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
@@ -42,7 +45,11 @@ fn vs_main(
   let uv = quad[vertex_index];
   var out: VSOut;
   out.position = vec4<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w, 0.0, 1.0);
-  out.uv = uv;
+  if (EXACT) {
+    out.center = frame_point(rect.xy) + vec2<f32>(params0.w, params1.x) * 0.5;
+  } else {
+    out.uv = uv;
+  }
   out.fill_color = fill_color;
   out.stroke_color = stroke_color;
   out.radii = radii;
@@ -61,7 +68,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   //   params1 = (boxH, 0, 0, 0)
   // So the rect size is (params0.w, params1.x), NOT params1.xy.
   let size = vec2<f32>(in.params0.w, in.params1.x);
-  let p = in.uv * size - size * 0.5;
+  var p: vec2<f32>;
+  if (EXACT) {
+    p = frame_pixel(in.position) - in.center;
+  } else {
+    p = in.uv * size - size * 0.5;
+  }
   let half_size = size * 0.5;
   let sd = sd_round_rect_corners(p, half_size, in.radii);
   let aa = 1.0;

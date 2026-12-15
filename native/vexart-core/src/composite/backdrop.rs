@@ -255,7 +255,7 @@ pub(super) fn record_quad(pctx: &mut PaintContext, target: u64, set: u64, atlas:
     if layer.backdrop_sets.last() != Some(&set) {
         layer.backdrop_sets.push(set);
     }
-    let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, || layer.take_first_load_op());
+    let pass = recorder.shared_pass(&wgpu.device, target, &rec.view, (width, height), &crate::composite::target::Frame::whole(target, (width, height)), || layer.take_first_load_op());
     let window = match baseline {
         Some(s) => crate::composite::target::clamp_scissor(s, width, height),
         None => Some([0, 0, width, height]),

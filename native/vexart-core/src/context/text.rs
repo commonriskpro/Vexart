@@ -257,10 +257,8 @@ fn target_dims(pctx: &PaintContext, target: TargetId, fallback_when_missing: boo
     if target.0 == 0 {
         return missing;
     }
-    let found = pctx
-        .targets
-        .get(target.0)
-        .map(|t| (t.width as f32, t.height as f32));
+    // A view is laid out at its own size: the viewport maps clip space to its window.
+    let found = pctx.targets.frame(target.0).map(|f| (f.size.0 as f32, f.size.1 as f32));
     let (w, h) = found.unwrap_or(missing);
     if fallback_when_missing {
         (if w <= 0.0 { 1920.0 } else { w }, if h <= 0.0 { 1080.0 } else { h })

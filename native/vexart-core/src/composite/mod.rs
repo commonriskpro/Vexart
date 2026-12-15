@@ -19,7 +19,7 @@ pub(crate) mod target_ops;
 
 // Re-export target lifecycle and layer/scissor operations
 pub(crate) use target_ops::{
-    target_begin_layer, target_create, target_destroy, target_end_layer,
+    target_begin_layer, target_create, target_create_view, target_destroy, target_end_layer,
     target_reset_scissor, target_set_scissor,
 };
 

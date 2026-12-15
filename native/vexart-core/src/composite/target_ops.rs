@@ -29,10 +29,22 @@ pub(crate) fn target_create(pctx: &mut PaintContext, width: u32, height: u32) ->
     Ok(handle)
 }
 
-/// Destroy an offscreen target, releasing GPU memory.
+/// Create a view of a rectangle of `parent` and return its handle. See `Context::create_target_view`.
+pub(crate) fn target_create_view(pctx: &mut PaintContext, parent: u64, rect: [u32; 4]) -> Result<u64> {
+    if parent == 0 {
+        return Err(Error::invalid("target handle must be non-zero"));
+    }
+    pctx.targets.create_view(parent, rect)
+}
+
+/// Destroy an offscreen target, releasing GPU memory; for a view, forget the view (the parent's
+/// texture is untouched). The views of a destroyed target go with it.
 pub(crate) fn target_destroy(pctx: &mut PaintContext, handle: u64) -> Result<()> {
     if handle == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
+    }
+    if pctx.targets.remove_view(handle) {
+        return Ok(());
     }
     if let Some(rec) = pctx.targets.remove(handle) {
         // A pass of the frame that draws into the target ends before its texture goes to the pool.
@@ -99,6 +111,10 @@ pub(crate) fn target_set_scissor(
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
     }
+    if let Some(scissor) = pctx.targets.view_scissor_mut(target) {
+        *scissor = Some([x, y, width, height]);
+        return Ok(());
+    }
     let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     rec.set_scissor(x, y, width, height);
     Ok(())
@@ -108,6 +124,10 @@ pub(crate) fn target_set_scissor(
 pub(crate) fn target_reset_scissor(pctx: &mut PaintContext, target: u64) -> Result<()> {
     if target == 0 {
         return Err(Error::invalid("target handle must be non-zero"));
+    }
+    if let Some(scissor) = pctx.targets.view_scissor_mut(target) {
+        *scissor = None;
+        return Ok(());
     }
     let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
     rec.clear_scissor();

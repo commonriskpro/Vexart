@@ -32,7 +32,9 @@ use bytemuck::bytes_of;
 /// One finished offscreen surface and the filter applied to all of its pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceFilter {
-    /// The surface's target. Its layer must have been ended (its draws recorded).
+    /// The surface's target, or a view of one (`Context::create_target_view`): the surface is
+    /// then the view's rectangle. The target's layer (a view's parent's) must have been ended (its
+    /// draws recorded).
     pub target: TargetId,
     /// The filter. One that applies nothing is an error: draw such a surface itself.
     pub filter: BackdropFilter,
@@ -63,7 +65,9 @@ pub(crate) fn filter(pctx: &mut PaintContext, surfaces: &[(u64, BackdropFilter)]
     let mut jobs: Vec<FilterJob> = Vec::with_capacity(surfaces.len());
     let mut sources = Vec::with_capacity(surfaces.len());
     for &(target, filter) in surfaces {
-        let rec = pctx.targets.get_mut(target).ok_or(Error::InvalidHandle)?;
+        // A plain target is read whole; a view is its rectangle of its parent's texture.
+        let (owner, region) = pctx.targets.source_region(target).ok_or(Error::InvalidHandle)?;
+        let rec = pctx.targets.get_mut(owner).ok_or(Error::InvalidHandle)?;
         if rec.active_layer.is_some() {
             return Err(Error::invalid("a surface is filtered after its layer has ended"));
         }
@@ -71,9 +75,10 @@ pub(crate) fn filter(pctx: &mut PaintContext, surfaces: &[(u64, BackdropFilter)]
         if blur.is_none() && color.is_none() {
             return Err(Error::invalid("a surface filter that applies nothing: draw the surface itself"));
         }
+        // The texture the job reads is the owner's whole; the job's region of it is the surface.
         let size = (rec.width, rec.height);
         let bind_group = rec.ensure_sample_bind_group(&pctx.wgpu.device, &pctx.wgpu.image_bind_group_layout, &pctx.wgpu.cached_sampler).clone();
-        jobs.push(FilterJob { source: [0, 0, size.0, size.1], blur, color });
+        jobs.push(FilterJob { source: region, blur, color });
         sources.push((bind_group, size));
     }
 

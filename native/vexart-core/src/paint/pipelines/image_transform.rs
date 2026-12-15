@@ -10,6 +10,7 @@ pub(crate) fn create(
     format: TextureFormat,
     image_bgl: &BindGroupLayout,
     cache: Option<&wgpu::PipelineCache>,
+    variant: super::Variant,
 ) -> RenderPipeline {
     create_with_blend(
         device,
@@ -20,6 +21,7 @@ pub(crate) fn create(
         "vexart-image-transform-pipeline",
         "vexart-image-transform-pipeline-layout",
         "fs_main",
+        variant,
     )
 }
 
@@ -41,6 +43,7 @@ pub(crate) fn create_premultiplied(
         "vexart-image-transform-premultiplied-pipeline",
         "vexart-image-transform-premultiplied-pipeline-layout",
         "fs_premultiplied",
+        super::Variant::Interpolated,
     )
 }
 
@@ -63,6 +66,7 @@ pub(crate) fn create_replace(
         "vexart-image-transform-replace-pipeline",
         "vexart-image-transform-replace-pipeline-layout",
         "fs_premultiplied",
+        super::Variant::Interpolated,
     )
 }
 
@@ -84,6 +88,7 @@ pub(crate) fn create_region(
         "vexart-image-transform-region-pipeline-layout",
         ("vs_region", "fs_region"),
         true,
+        super::Variant::Interpolated,
     )
 }
 
@@ -97,8 +102,9 @@ fn create_with_blend(
     pipeline_label: &'static str,
     layout_label: &'static str,
     fragment_entry: &'static str,
+    variant: super::Variant,
 ) -> RenderPipeline {
-    build(device, format, image_bgl, cache, blend, pipeline_label, layout_label, ("vs_main", fragment_entry), false)
+    build(device, format, image_bgl, cache, blend, pipeline_label, layout_label, ("vs_main", fragment_entry), false, variant)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -112,16 +118,17 @@ fn build(
     layout_label: &'static str,
     (vertex_entry, fragment_entry): (&'static str, &'static str),
     region: bool,
+    variant: super::Variant,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vexart-image-transform-shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image_transform.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(super::shader_source(include_str!("../shaders/image_transform.wgsl"), variant).into()),
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(layout_label),
         bind_group_layouts: &[Some(image_bgl)],
-        immediate_size: 0,
+        immediate_size: variant.immediate_size(),
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

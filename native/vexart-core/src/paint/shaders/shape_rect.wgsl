@@ -1,10 +1,13 @@
 struct VSOut {
   @builtin(position) position: vec4<f32>,
+  // Interpolated variant: the position in the quad, 0 to 1.
   @location(0) uv: vec2<f32>,
   @location(1) fill_color: vec4<f32>,
   @location(2) stroke_color: vec4<f32>,
   @location(3) params0: vec4<f32>,
   @location(4) params1: vec4<f32>,
+  // Exact variant: the centre of the quad, in the frame's pixels.
+  @location(5) @interpolate(flat) center: vec2<f32>,
 }
 
 fn sd_round_rect(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
@@ -32,7 +35,11 @@ fn vs_main(
   let uv = quad[vertex_index];
   var out: VSOut;
   out.position = vec4<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w, 0.0, 1.0);
-  out.uv = uv;
+  if (EXACT) {
+    out.center = frame_point(rect.xy) + params1.xy * 0.5;
+  } else {
+    out.uv = uv;
+  }
   out.fill_color = fill_color;
   out.stroke_color = stroke_color;
   out.params0 = params0;
@@ -46,7 +53,12 @@ fn shade(in: VSOut) -> vec4<f32> {
   let has_fill = in.params0.z;
   let has_stroke = in.params0.w;
   let size = in.params1.xy;
-  let p = in.uv * size - size * 0.5;
+  var p: vec2<f32>;
+  if (EXACT) {
+    p = frame_pixel(in.position) - in.center;
+  } else {
+    p = in.uv * size - size * 0.5;
+  }
   let half_size = size * 0.5;
   let sd = sd_round_rect(p, half_size, radius);
   let aa = 1.0;

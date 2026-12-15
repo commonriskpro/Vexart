@@ -6,12 +6,15 @@
 
 struct VSOut {
   @builtin(position) position: vec4<f32>,
+  // Interpolated variant: the quad's own coordinate.
   @location(0) uv: vec2<f32>,
   @location(1) box: vec2<f32>,
   @location(2) radius: f32,
   @location(3) from_color: vec4<f32>,
   @location(4) to_color: vec4<f32>,
   @location(5) start_angle: f32,
+  // Exact variant: `uv = pixel * map.xy + map.zw` (`quad_map`, `quad_coord`).
+  @location(6) @interpolate(flat) map: vec4<f32>,
 }
 
 fn rounded_mask(local: vec2<f32>, size: vec2<f32>, radius: f32) -> f32 {
@@ -45,7 +48,11 @@ fn vs_main(
   let uv = quad[vertex_index];
   var out: VSOut;
   out.position = vec4<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w, 0.0, 1.0);
-  out.uv = uv;
+  if (EXACT) {
+    out.map = quad_map(rect, vec2<f32>(1.0), vec2<f32>(0.0));
+  } else {
+    out.uv = uv;
+  }
   out.box = box_radius.xy;
   out.radius = box_radius.z;
   out.from_color = from_color;
@@ -56,14 +63,15 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-  let mask = rounded_mask(in.uv * in.box, in.box, in.radius);
+  let uv = quad_coord(in.position, in.map, in.uv);
+  let mask = rounded_mask(uv * in.box, in.box, in.radius);
   if (mask <= 0.0) {
     discard;
   }
 
   // Compute angle from center [0,1] UV, offset by start_angle, normalise to [0,1].
-  let dx = in.uv.x - 0.5;
-  let dy = in.uv.y - 0.5;
+  let dx = uv.x - 0.5;
+  let dy = uv.y - 0.5;
   let angle = atan2(dy, dx) - in.start_angle;
   let pi2 = 6.283185307179586; // 2 * PI
   // Normalise angle to [0, 1]
