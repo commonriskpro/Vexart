@@ -27,6 +27,95 @@
 
 use crate::paint::Op;
 
+/// The size of the view a surface is drawn in, or `None` when it is drawn onto a target of its own.
+///
+/// A view is drawn with the exact variant of the engine's paint shaders and a target of its own
+/// with the interpolated one, so the two are not byte for byte the same picture. Which one a
+/// surface gets therefore decides its pixels, and it must be a function of the surface alone: its
+/// size and the ops inside it (`ops`, from after its `Op::Push` up to its `Op::Pop`), never the
+/// frame's size, the surfaces beside it, how many there are, nor what the atlas holds. Then a
+/// surface has the same pixels whether the frame is repainted whole or in part, and whatever else
+/// is on screen with it.
+///
+/// A surface is drawn in a view when all it holds is plain draws and pictures: a nested surface,
+/// a backdrop or a clip needs a pass or a texture of its own, which a view has not. A surface with
+/// no area has nothing to draw in a view.
+pub(crate) fn view_size(push: Op, mut ops: impl Iterator<Item = Op>) -> Option<(u32, u32)> {
+    let Op::Push { w, h } = push else { return None };
+    let plain = ops.all(|op| matches!(op, Op::Draw | Op::Image { .. }));
+    (plain && w > 0 && h > 0).then_some((w, h))
+}
+
+/// A cell of an atlas page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cell {
+    /// The page (one atlas target) the cell is in.
+    pub(crate) page: usize,
+    /// `[x, y, w, h]` in the page.
+    pub(crate) rect: [u32; 4],
+}
+
+/// Where the surfaces of a group sit in the cells of atlas targets: `cells[i]` is the cell of
+/// `sizes[i]`, or `None` exactly when `sizes[i]` is `None` (see [`view_size`]); `pages` are the
+/// atlas sizes.
+///
+/// The atlas is the engine's view feature ([`vexart_core::Context::create_target_view`]): every
+/// surface of a filter batch is drawn into its cell of one target in one render pass, instead of
+/// one target and pass each. Cells touch: a view clips what is drawn in it to its rectangle and
+/// every filter pass reads only its own surface's rectangle, so nothing is needed between them.
+/// Cells are laid out in shelves (rows) in order, before anything is drawn, in pages no wider and
+/// no taller than `limit` (the larger side of the main target, so an atlas is not a bigger texture
+/// than the frame already needs). A surface that does not fit what is left of a page starts the
+/// next page, and one larger than `limit` has a page of its own of exactly its size: where a
+/// surface goes decides only which texture it is drawn in, never whether it is drawn in a view,
+/// because that would make its pixels depend on its neighbours.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Atlas {
+    pub(crate) cells: Vec<Option<Cell>>,
+    pub(crate) pages: Vec<(u32, u32)>,
+}
+
+impl Atlas {
+    pub(crate) fn pack(sizes: &[Option<(u32, u32)>], limit: u32) -> Self {
+        let mut atlas = Self { cells: Vec::with_capacity(sizes.len()), pages: Vec::new() };
+        // The shelf cursor of the page being filled: where the next cell goes on the current shelf,
+        // the top of the shelf and its height. `None` when the next cell opens a page.
+        let mut cursor: Option<(u32, u32, u32)> = None;
+        for size in sizes {
+            let Some(&(w, h)) = size.as_ref() else {
+                atlas.cells.push(None);
+                continue;
+            };
+            if w > limit || h > limit {
+                atlas.cells.push(Some(Cell { page: atlas.pages.len(), rect: [0, 0, w, h] }));
+                atlas.pages.push((w, h));
+                cursor = None;
+                continue;
+            }
+            // On the current shelf, else on a new shelf below it, else on a new page.
+            let spot = cursor.and_then(|(x, y, shelf)| {
+                if x + w <= limit && y + h <= limit {
+                    Some((x, y, shelf))
+                } else if y + shelf + h <= limit {
+                    Some((0, y + shelf, 0))
+                } else {
+                    None
+                }
+            });
+            let (x, y, shelf) = spot.unwrap_or_else(|| {
+                atlas.pages.push((0, 0));
+                (0, 0, 0)
+            });
+            let page = atlas.pages.len() - 1;
+            atlas.cells.push(Some(Cell { page, rect: [x, y, w, h] }));
+            let extent = &mut atlas.pages[page];
+            *extent = (extent.0.max(x + w), extent.1.max(y + h));
+            cursor = Some((x + w, y, shelf.max(h)));
+        }
+        atlas
+    }
+}
+
 /// A filtered surface that is drawn as part of a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Member {
@@ -148,6 +237,113 @@ impl SurfaceBatches {
 mod tests {
     use super::*;
     use vexart_core::BackdropFilter;
+
+    fn overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    /// A deterministic spread of sizes, some of them `None`.
+    fn sizes(n: u32, seed: u32) -> Vec<Option<(u32, u32)>> {
+        (0..n).map(|i| (!(i + seed).is_multiple_of(7)).then_some((20 + ((i + seed) * 37) % 90, 10 + ((i + seed) * 53) % 70))).collect()
+    }
+
+    #[test]
+    fn test_cells_fill_shelves_and_do_not_overlap_or_leave_their_page() {
+        let sizes = sizes(40, 0);
+        let atlas = Atlas::pack(&sizes, 200);
+        assert!(atlas.pages.len() > 1, "forty surfaces of this size do not fit one page of 200");
+        let placed: Vec<Cell> = atlas.cells.iter().flatten().copied().collect();
+        for (i, a) in placed.iter().enumerate() {
+            let (pw, ph) = atlas.pages[a.page];
+            assert!(a.rect[0] + a.rect[2] <= pw && a.rect[1] + a.rect[3] <= ph && pw <= 200 && ph <= 200);
+            for b in placed[i + 1..].iter().filter(|b| b.page == a.page) {
+                assert!(!overlap(a.rect, b.rect), "{a:?} overlaps {b:?}");
+            }
+        }
+        // Each page is exactly as big as what is in it, and each cell has the size asked for.
+        for (page, &(pw, ph)) in atlas.pages.iter().enumerate() {
+            let own: Vec<&Cell> = placed.iter().filter(|c| c.page == page).collect();
+            assert_eq!(pw, own.iter().map(|c| c.rect[0] + c.rect[2]).max().unwrap_or(0));
+            assert_eq!(ph, own.iter().map(|c| c.rect[1] + c.rect[3]).max().unwrap_or(0));
+        }
+        for (cell, size) in atlas.cells.iter().zip(&sizes) {
+            assert_eq!(cell.map(|c| (c.rect[2], c.rect[3])), *size);
+        }
+    }
+
+    #[test]
+    fn test_a_surface_larger_than_the_limit_has_a_page_of_exactly_its_size() {
+        let atlas = Atlas::pack(&[Some((10, 10)), None, Some((300, 5)), Some((5, 300)), Some((10, 10))], 100);
+        assert_eq!(
+            atlas.cells,
+            vec![
+                Some(Cell { page: 0, rect: [0, 0, 10, 10] }),
+                None,
+                Some(Cell { page: 1, rect: [0, 0, 300, 5] }),
+                Some(Cell { page: 2, rect: [0, 0, 5, 300] }),
+                Some(Cell { page: 3, rect: [0, 0, 10, 10] }),
+            ]
+        );
+        assert_eq!(atlas.pages, vec![(10, 10), (300, 5), (5, 300), (10, 10)]);
+    }
+
+    #[test]
+    fn test_a_full_page_starts_the_next_one_and_keeps_taking_cells() {
+        let atlas = Atlas::pack(&[Some((60, 60)), Some((60, 60)), Some((60, 60)), Some((30, 30))], 100);
+        // One per shelf, a shelf of 60 does not fit twice in 100: a page each, and the small one
+        // goes after the third on its page.
+        let pages: Vec<usize> = atlas.cells.iter().flatten().map(|c| c.page).collect();
+        assert_eq!(pages, vec![0, 1, 2, 2]);
+        assert_eq!(atlas.cells[3], Some(Cell { page: 2, rect: [60, 0, 30, 30] }));
+    }
+
+    #[test]
+    fn test_an_empty_group_has_no_atlas() {
+        assert_eq!(Atlas::pack(&[], 100), Atlas::default());
+        assert_eq!(Atlas::pack(&[None], 100), Atlas { cells: vec![None], pages: vec![] });
+    }
+
+    /// Whether a surface is drawn in a view is decided by the surface alone: whatever else is in
+    /// the batch, in whatever order, however many, however small the page limit (which follows the
+    /// frame's size), a surface that is `Some` in the sizes is in a cell and one that is `None` is not.
+    /// That is what keeps a surface's pixels the same in a partial frame and a whole one.
+    #[test]
+    fn test_the_choice_between_a_view_and_a_target_of_its_own_depends_on_the_surface_only() {
+        for limit in [1, 7, 64, 100, 257, 4096] {
+            for n in [0, 1, 2, 5, 40] {
+                for seed in 0..4 {
+                    let asked = sizes(n, seed);
+                    let atlas = Atlas::pack(&asked, limit);
+                    for (cell, size) in atlas.cells.iter().zip(&asked) {
+                        assert_eq!(cell.is_some(), size.is_some(), "limit {limit}, {n} surfaces, seed {seed}");
+                    }
+                    // Each surface alone gets the same answer as in the batch.
+                    for size in &asked {
+                        assert_eq!(Atlas::pack(&[*size], limit).cells[0].is_some(), size.is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_what_a_surface_holds_decides_whether_it_is_drawn_in_a_view_and_nothing_else_does() {
+        let push = Op::Push { w: 30, h: 20 };
+        let image = Op::Image { rect: [0.0; 4], image: vexart_core::ImageId::from_raw(1), fit: [0.0; 2], radius: 0.0, opacity: 1.0 };
+        let pop = Op::Pop { corners: [[0.0; 2]; 4], radii: [0.0; 4], filter: None, opacity: 1.0 };
+        let plain = [Op::Draw, image, Op::Draw];
+        assert_eq!(view_size(push, plain.into_iter()), Some((30, 20)));
+        assert_eq!(view_size(push, std::iter::empty()), Some((30, 20)), "an empty surface is plain");
+        // The same ops surrounded by anything else give the same answer: the function sees only the surface.
+        assert_eq!(view_size(push, plain.into_iter().chain([Op::Draw])), Some((30, 20)));
+        // A nested surface, or anything else that needs a pass or a texture of its own, is not in a view.
+        assert_eq!(view_size(push, [Op::Draw, push, Op::Draw, pop].into_iter()), None);
+        assert_eq!(view_size(push, [Op::Draw, pop].into_iter()), None);
+        // Nothing to draw in a surface without area; and only a push starts one.
+        assert_eq!(view_size(Op::Push { w: 0, h: 20 }, plain.into_iter()), None);
+        assert_eq!(view_size(Op::Push { w: 30, h: 0 }, plain.into_iter()), None);
+        assert_eq!(view_size(Op::Draw, plain.into_iter()), None);
+    }
 
     const BLUR: BackdropFilter = BackdropFilter { blur: 8.0, ..BackdropFilter::IDENTITY };
 

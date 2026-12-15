@@ -7,7 +7,7 @@ use crate::events::Input;
 use crate::input::{MouseCoords, Parser};
 use crate::pacing::FramePacing;
 use crate::paint::{Op, PaintScratch};
-use crate::surfaces::SurfaceBatches;
+use crate::surfaces::{view_size, Atlas, Cell, SurfaceBatches};
 use crate::reactive::{self, create_root, Pending, RootHandle};
 use crate::style::*;
 use crate::tree::{Change, Node, NodeId, Tree};
@@ -799,22 +799,61 @@ impl App {
         Ok(())
     }
 
-    /// Draw the surfaces of group `group` onto targets of their own and filter them together.
-    /// Each surface is drawn exactly as it would be alone (they do not depend on `run`'s surface),
-    /// before whatever its parent draws after the first of them.
+    /// Draw the surfaces of group `group` and filter them together. The surfaces that hold only plain
+    /// draws and pictures ([`view_size`]) are drawn into cells of atlas targets, one render pass per
+    /// atlas page (see [`Atlas`]); the others onto targets of their own. Each is drawn from nothing,
+    /// so its pixels do not depend on `run`'s surface, nor on its cell or its neighbours, and which of
+    /// the two a surface gets depends on the surface alone: the engine draws a view and a target of
+    /// its own with shader variants that differ by rounding, so a choice that followed the frame or
+    /// the batch would make a surface's pixels change with what is drawn beside it.
     fn filter_group(&mut self, group: usize, run: &mut DrawRun) -> Result<()> {
         let mut kids = std::mem::take(&mut run.kids);
         kids.clear();
+        let pushes: Vec<usize> = self.batches.group(group).to_vec();
+        let sizes: Vec<Option<(u32, u32)>> = pushes
+            .iter()
+            .map(|&push| {
+                let member = self.batches.member(push)?;
+                let segments = self.scratch.segments();
+                view_size(segments[push].op, segments[push + 1..member.pop].iter().map(|s| s.op))
+            })
+            .collect();
+        // The larger side of the main target bounds a page, so an atlas is not bigger than the frame.
+        let Atlas { cells, pages } = Atlas::pack(&sizes, self.width.max(self.height));
         let mut result = Ok(());
-        for k in 0..self.batches.group(group).len() {
-            let push = self.batches.group(group)[k];
+        let mut targets: Vec<Option<TargetId>> = vec![None; pushes.len()];
+        let mut standalone: Vec<TargetId> = Vec::new();
+        // Surfaces that need a target of their own first: a page's pass stays one pass.
+        for (k, &push) in pushes.iter().enumerate() {
+            if cells[k].is_some() {
+                continue;
+            }
             let Some(member) = self.batches.member(push) else { continue };
-            let Op::Pop { filter: Some(filter), .. } = self.scratch.segments()[member.pop].op else { continue };
             match self.draw_surface(push, member.pop, run) {
-                Ok(target) => kids.push(SurfaceFilter { target, filter }),
+                Ok(target) => {
+                    targets[k] = Some(target);
+                    standalone.push(target);
+                }
                 Err(e) => {
                     result = Err(e);
                     break;
+                }
+            }
+        }
+        let mut atlases: Vec<TargetId> = Vec::new();
+        let mut views: Vec<TargetId> = Vec::new();
+        for (page, &(pw, ph)) in pages.iter().enumerate() {
+            if result.is_err() {
+                break;
+            }
+            result = self.draw_page(page, (pw, ph), (&pushes, &cells), run, (&mut atlases, &mut views, &mut targets));
+        }
+        if result.is_ok() {
+            for (k, &push) in pushes.iter().enumerate() {
+                let Some(member) = self.batches.member(push) else { continue };
+                let Op::Pop { filter: Some(filter), .. } = self.scratch.segments()[member.pop].op else { continue };
+                if let Some(target) = targets[k] {
+                    kids.push(SurfaceFilter { target, filter });
                 }
             }
         }
@@ -822,20 +861,62 @@ impl App {
             Ok(()) => self.core.filter_surfaces(&kids),
             Err(e) => Err(e),
         };
-        // The batch copied the surfaces whole: their textures are free again.
-        for kid in kids.drain(..) {
+        // The batch read the surfaces whole: their textures are free again.
+        for view in views {
+            let _ = self.core.destroy_target(view);
+        }
+        for target in atlases.into_iter().chain(standalone) {
             if set.is_ok() {
-                let _ = self.core.destroy_target(kid.target);
+                let _ = self.core.destroy_target(target);
             } else {
-                run.deferred.push(kid.target);
+                run.deferred.push(target);
             }
         }
+        kids.clear();
         run.kids = kids;
         if run.surface_sets.len() <= group {
             run.surface_sets.resize(group + 1, None);
         }
         run.surface_sets[group] = Some(set?);
         Ok(())
+    }
+
+    /// Draw the surfaces of atlas page `page` (of `extent` pixels) into their cells, in one render
+    /// pass. The atlas is pushed on `atlases` and each view on `views` as it is made (the caller frees
+    /// them whatever happens here), and a view is also the `targets` entry of its surface.
+    fn draw_page(
+        &mut self,
+        page: usize,
+        extent: (u32, u32),
+        (pushes, cells): (&[usize], &[Option<Cell>]),
+        run: &mut DrawRun,
+        (atlases, views, targets): (&mut Vec<TargetId>, &mut Vec<TargetId>, &mut [Option<TargetId>]),
+    ) -> Result<()> {
+        let atlas = self.core.create_target(extent.0, extent.1)?;
+        atlases.push(atlas);
+        self.core.begin_layer(atlas, LoadMode::Clear(Color::TRANSPARENT))?;
+        let mut drawn = Ok(());
+        for (k, &push) in pushes.iter().enumerate() {
+            let Some(Cell { page: cell_page, rect: [cx, cy, w, h] }) = cells[k] else { continue };
+            if cell_page != page {
+                continue;
+            }
+            let Some(member) = self.batches.member(push) else { continue };
+            drawn = self.core.create_target_view(atlas, cx, cy, w, h).and_then(|view| {
+                views.push(view);
+                targets[k] = Some(view);
+                let outer = (run.target, run.scissor, run.size);
+                (run.target, run.scissor, run.size) = (view, None, (w, h));
+                let drawn = self.draw_range(push + 1..member.pop, run);
+                (run.target, run.scissor, run.size) = outer;
+                drawn
+            });
+            if drawn.is_err() {
+                break;
+            }
+        }
+        let ended = self.core.end_layer(atlas);
+        drawn.and(ended)
     }
 
     /// Draw segments `push + 1..pop` (the content of the surface opened at `push`) onto a target
