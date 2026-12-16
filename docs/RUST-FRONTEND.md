@@ -39,7 +39,7 @@ session across that were evaluated on 2026-12-09.
 ### Live code patching with `subsecond` (not shipped)
 
 `subsecond` is the runtime hot-patching engine of the Dioxus project (v0.7.10; MIT OR Apache-2.0; edition 2024, so
-Rust 1.85+, we pin 1.95; the docs list macOS x86_64/arm64, Linux x86_64/aarch64, Windows, Android, iOS simulator and
+Rust 1.85+, we pin 1.100.1; the docs list macOS x86_64/arm64, Linux x86_64/aarch64, Windows, Android, iOS simulator and
 wasm). The app wraps its entry points in `subsecond::call` and registers a handler; a patch is applied with
 `subsecond::apply_patch(JumpTable)`, after which calls are detoured to the new code and the stack unwinds to the nearest
 `call`. What it does **not** contain is the part that makes a patch: the "ThinLink" linker wrapper that captures the

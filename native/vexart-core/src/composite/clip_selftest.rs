@@ -137,7 +137,7 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
         // one, what the frame recorded is submitted, so the two stay in order.
         pctx.submit_recorded();
         let src_view = &pctx.targets.get(src)?.view;
-        draw_pixels(pctx, src_view, &pctx.wgpu.pipelines.shape_rect(Variant::Interpolated), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        draw_pixels(pctx, src_view, pctx.wgpu.pipelines.shape_rect(Variant::Interpolated), &buffer, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
         let i1 = copy_region_to_image(pctx, src, 0, 0, SIDE, SIDE).ok()?;
         target_begin_layer(pctx, crop, LoadMode::Clear(Color::TRANSPARENT)).ok()?;
         composite_render_image_layer(pctx, crop, i1, 0.0, 0.0, SIDE as f32, SIDE as f32, 0, Color::TRANSPARENT).ok()?;
@@ -158,7 +158,7 @@ pub(crate) fn clip_chain_emulation_exact(pctx: &mut PaintContext) -> bool {
             target_end_layer(pctx, dest_ref).ok()?;
             pctx.submit_recorded();
             let emul_view = &pctx.targets.get(dest_emul)?.view;
-            draw_pixels(pctx, emul_view, &pctx.wgpu.pipelines.shape_rect_emul(Variant::Interpolated), &buffer, wgpu::LoadOp::Load);
+            draw_pixels(pctx, emul_view, pctx.wgpu.pipelines.shape_rect_emul(Variant::Interpolated), &buffer, wgpu::LoadOp::Load);
             let a = read_texture(pctx, &pctx.targets.get(dest_ref)?.texture)?;
             let b = read_texture(pctx, &pctx.targets.get(dest_emul)?.texture)?;
             all_equal &= a == b;

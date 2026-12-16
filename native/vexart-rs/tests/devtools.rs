@@ -259,10 +259,17 @@ mod process {
     use std::process::{Child, Command, Stdio};
     use vexart_rs::devtools::client::Client;
 
+    /// `target/<profile>`: the parent of the `deps` (classic layout) or `build` (cargo's newer
+    /// build-dir layout) directory that holds this test executable.
+    fn profile_dir() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let marker = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "deps" || n == "build")).expect("target/<profile>/{deps,build}");
+        marker.parent().unwrap().to_path_buf()
+    }
+
     /// `target/<profile>/examples/devtools_app`, built on demand when a single test target was asked for.
     fn fixture() -> PathBuf {
-        let exe = std::env::current_exe().unwrap();
-        let profile = exe.parent().and_then(|d| d.parent()).unwrap();
+        let profile = profile_dir();
         static BUILD: std::sync::Once = std::sync::Once::new();
         BUILD.call_once(|| {
             let mut cargo = Command::new(env!("CARGO"));

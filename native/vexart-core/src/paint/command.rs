@@ -229,7 +229,7 @@ mod tests;
 const _: () = {
     let mut i = 0;
     while i < wire::KINDS.len() {
-        assert!(wire::KINDS[i].stride % BATCH_ALIGNMENT == 0);
+        assert!(wire::KINDS[i].stride.is_multiple_of(BATCH_ALIGNMENT));
         i += 1;
     }
 };

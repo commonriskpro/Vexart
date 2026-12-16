@@ -384,16 +384,14 @@ pub(crate) fn layout_lines_into(
     let total_width = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
     let total_height = line_count as f32 * eff_line_height;
 
-    let metrics = LayoutMetrics {
+    LayoutMetrics {
         total_width,
         total_height,
         max_content_width,
         min_content_width,
         line_count,
         glyph_count,
-    };
-
-    metrics
+    }
 }
 
 /// Compute layout metrics and optionally write line records to a buffer.

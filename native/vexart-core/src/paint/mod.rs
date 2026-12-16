@@ -795,11 +795,11 @@ fn view_draws_kind(kind: u16) -> bool {
 /// Return a reference to the pipeline for the given cmd_kind, in the variant of the target the
 /// draw goes to (exact for a view, interpolated otherwise). The kinds a view refuses have only the
 /// interpolated one.
-fn pipeline_for_kind<'a>(
+fn pipeline_for_kind(
     kind: u16,
-    reg: &'a pipelines::PipelineRegistry,
+    reg: &pipelines::PipelineRegistry,
     variant: pipelines::Variant,
-) -> &'a wgpu::RenderPipeline {
+) -> &wgpu::RenderPipeline {
     match kind {
         // Slice 5a — ported pipelines
         0 => reg.shape_rect(variant),

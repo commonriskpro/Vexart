@@ -308,7 +308,7 @@ impl MsdfAtlasManager {
         // we still record metrics so advance/layout works correctly.
         let shape: Option<Shape<Contour>> = load_shape_from_face(&face, glyph_id);
 
-        let has_contours = shape.as_ref().map_or(false, |s| {
+        let has_contours = shape.as_ref().is_some_and(|s| {
             !s.contours.is_empty() && s.contours.iter().any(|c| !c.segments.is_empty())
         });
 

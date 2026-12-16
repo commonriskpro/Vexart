@@ -30,8 +30,9 @@ fn a_scaffolded_app_depends_on_the_local_crate_and_compiles() {
     // repository's own target directory (the dependencies are already compiled there).
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::fs::copy(root.join("Cargo.lock"), app.join("Cargo.lock")).unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().and_then(|d| d.parent()).unwrap().to_path_buf();
+    // The `vexart` binary sits directly in `target/<profile>/`; this test binary does not (newer
+    // cargo layouts keep test executables under `target/<profile>/build/`).
+    let profile_dir = std::path::Path::new(VEXART).parent().unwrap().to_path_buf();
     let mut check = Command::new(env!("CARGO"));
     check.args(["check", "--offline"]).current_dir(&app).env("CARGO_TARGET_DIR", profile_dir.parent().unwrap());
     // The same profile as this test binary (`release`, `fast`), so the compiled dependencies are reused.

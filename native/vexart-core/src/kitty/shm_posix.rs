@@ -45,19 +45,26 @@ pub(crate) unsafe fn posix_mmap_shared(
     size: NonZeroUsize,
     fd: &OwnedFd,
 ) -> Result<NonNull<c_void>, nix::errno::Errno> {
-    mmap(
-        None,
-        size,
-        ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-        MapFlags::MAP_SHARED,
-        fd,
-        0,
-    )
+    // SAFETY: `addr` is `None`, so the kernel picks a fresh range and no existing mapping is
+    // replaced; `fd` is a live descriptor owned by the caller; the new mapping's lifetime is
+    // the caller's (it must `posix_munmap` it).
+    unsafe {
+        mmap(
+            None,
+            size,
+            ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+            MapFlags::MAP_SHARED,
+            fd,
+            0,
+        )
+    }
 }
 
 
 pub(crate) unsafe fn posix_munmap(addr: NonNull<c_void>, size: usize) -> Result<(), nix::errno::Errno> {
-    munmap(addr, size)
+    // SAFETY: the caller passes a mapping returned by `posix_mmap_shared` with its original
+    // size, not yet unmapped, and no reference into it outlives this call.
+    unsafe { munmap(addr, size) }
 }
 
 // ─── Handle registry ──────────────────────────────────────────────────────

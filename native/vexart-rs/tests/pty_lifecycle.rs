@@ -8,10 +8,17 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// `target/<profile>`: the parent of the `deps` (classic layout) or `build` (cargo's newer
+/// build-dir layout) directory that holds this test executable.
+fn profile_dir() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("test exe");
+    let marker = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "deps" || n == "build")).expect("target/<profile>/{deps,build}");
+    marker.parent().expect("target/<profile>").to_path_buf()
+}
+
 /// `target/<profile>/examples/<name>`, found from the test executable's own path.
 fn example(name: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let profile = exe.parent().and_then(|d| d.parent()).expect("target/<profile>");
+    let profile = profile_dir();
     let path = profile.join("examples").join(name);
     // `cargo test` builds examples only for a whole-package run: build them here (once) when a
     // single test target was asked for.
