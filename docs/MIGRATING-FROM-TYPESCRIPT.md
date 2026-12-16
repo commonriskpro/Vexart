@@ -65,7 +65,7 @@ lto = "thin"
 strip = true
 ```
 
-Requirements: Rust 1.95 (the workspace pins `rust-version = "1.95.0"`), edition 2021, a GPU adapter (WGPU; Metal on macOS)
+Requirements: Rust 1.100.1 (the workspace pins `rust-version = "1.100.1"`), edition 2021, a GPU adapter (WGPU; Metal on macOS)
 and a Kitty-graphics terminal. Keep the release profile on `panic = "unwind"` (the default): `error_boundary` can only
 contain a panic where the profile unwinds (`error::CAN_CONTAIN_PANICS`).
 
